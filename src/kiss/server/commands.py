@@ -178,6 +178,9 @@ _PROMPTS_TAKEN_KEPT = 512
 # a thread of its own (``_CommandsMixin._cmd_office_open``).
 _OFFICE_OPENS_MAX = 8
 
+# What a daemon without the private package answers to ``googleSync``.
+_NO_GOOGLE_SYNC = "This installation has no sync with Google."
+
 
 def _link_echo(cmd: dict[str, Any]) -> dict[str, str]:
     """Return the fields an ``officeLink`` / ``connectLink`` echoes of *cmd*.
@@ -5196,12 +5199,23 @@ class _CommandsMixin:
         and ``_OFFICE_OPENS_MAX`` in all (``_google_syncs``).  A command
         beyond that starts none and is answered at once with an
         ``error`` that says so.
+
+        With the ``op`` ``pending`` the command starts no sync: a page
+        that just opened asks what the earlier syncs left for a page to
+        make documents of.  It is answered at once with ``ok`` and those
+        ``files`` (``singularity.connect.google_sync.pending``), also
+        while a sync runs, and neither Google nor the office is asked.
         """
         user = sender_of(cmd).user
         job = (str_field(cmd, "connId"), user)
         proof = cmd.get("pass")
         reply = {"type": "googleSynced", "app": str_field(cmd, "app")}
         reply |= {key: cmd[key] for key in ("bridge", "id") if isinstance(cmd.get(key), str)}
+        if cmd.get("op") == "pending":
+            engine = singularity.module("connect.google_sync")
+            answer = engine.pending() if engine else {"ok": False, "error": _NO_GOOGLE_SYNC}
+            self._connect_tell({**reply, **answer}, job)
+            return
         with self._state_lock:
             if user in self._google_syncs:
                 busy = "A sync with Google is already running."
@@ -5238,7 +5252,7 @@ class _CommandsMixin:
         try:
             engine = singularity.module("connect.google_sync")
             if engine is None:
-                answer["error"] = "This installation has no sync with Google."
+                answer["error"] = _NO_GOOGLE_SYNC
             else:
                 answer = engine.sync(job[1], reply["app"], proof)
         finally:
@@ -5247,19 +5261,37 @@ class _CommandsMixin:
             self._connect_tell({**reply, **answer}, job)
 
     def _cmd_google_sync_note(self, cmd: dict[str, Any]) -> None:
-        """Keep which documents of KISS Office the sender's page made of the sender's Google files.
+        """Keep what the sender's page did with the files that the syncs stored for it.
 
-        The page sends this after a ``googleSynced`` event whose
-        ``files`` it made documents of: ``natives`` has, by the id of
-        each Google file, the document made of it, and ``revisions``
-        the ``modified`` that the event said of the file.  The next
-        sync asks for none of them again until the file changes at
-        Google; a document without its revision it asks for again
-        (``singularity.connect.google_sync.note``).  Nothing is replied.
+        The page sends this while it makes documents of KISS Office of
+        the ``files`` of a ``googleSynced`` event.  Each of ``making``,
+        ``editions``, ``unmade``, ``natives``, ``revisions``,
+        ``changed``, ``kept``, ``gone`` and ``failed`` says something
+        by the id of a Google file: the document that the page is about
+        to make, the state in which it left that document, that it gave
+        it up, the one it made, of which content and in which state,
+        which stored file stays beside it, that the stored file is no
+        more, that it could not be read
+        (``singularity.connect.google_sync.note``).
+
+        Replies with a ``googleSyncNoted`` event on the sender's
+        connection, for the sender alone, once the note is kept: it has
+        the ``bridge`` and the ``id`` of the command when the command
+        has them, and what the sync answers: ``ok``, whether the note is
+        kept; ``refused``, the files that another page of the user makes
+        the document of; ``replaced``, the documents that a page began
+        and did not finish, and ``editions``, the state in which that
+        page said it left each.  The page goes on only then, so that
+        whatever ends the page finds its last step written.  An
+        installation without the sync keeps nothing and replies nothing.
         """
         engine = singularity.module("connect.google_sync")
-        if engine is not None:
-            engine.note(str_field(cmd, "app"), cmd.get("natives"), cmd.get("revisions"))
+        if engine is None:
+            return
+        reply: dict[str, Any] = {"type": "googleSyncNoted"}
+        reply |= {key: cmd[key] for key in ("bridge", "id") if isinstance(cmd.get(key), str)}
+        reply |= engine.note(str_field(cmd, "app"), cmd)
+        self._connect_tell(reply, (str_field(cmd, "connId"), sender_of(cmd).user))
 
     def _cmd_office_ai(self, cmd: dict[str, Any]) -> None:
         """Answer a request of the AI bridge of KISS Office: a chat with one of the sender's models.

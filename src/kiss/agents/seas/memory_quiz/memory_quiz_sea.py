@@ -534,7 +534,10 @@ def quiz_tasks(
         gaps = [record for record in records if record["outcome"] == CONSTRUCTION_GAP]
         note = ""
         if write and gaps:
-            name = store_gaps(memories[domain].indexes[domain].memory, task, gaps, job_id)
+            index = memories[domain].indexes[domain]
+            name = store_gaps(index.memory, task, gaps, job_id)
+            if name:
+                index.try_sync([name])  # a search of a large memory finds it at once
             page = name if domain == GENERAL or not name else f"{domain}/{name}"
             note = f"; wrote `{page}`" if page else "; its page of unverified facts exists already"
             stored += [page] if page else []

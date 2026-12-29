@@ -9,7 +9,7 @@ local to this context; no app has a special clock for a test.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -17,7 +17,9 @@ from playwright.sync_api import Browser, Locator, Page, expect
 
 from kiss.agents.sorcar import web_stealth
 from kiss.core import singularity
+from kiss.server import web_server
 from kiss.server.office import office_link
+from kiss.tests.server.conftest import write_trajectory
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
     harness,  # noqa: F401
@@ -34,6 +36,7 @@ DOCUMENT = ("#f4f5f9", "#1b1c22", "#0a0b0f", "#e8e9ee")
 SDLC = ("#faf9f6", "#27272a", "#121214", "#e4e4e7")
 HIGH = ("#ffffff", "#000000", "#000000", "#ffffff")
 PRIVATE = pytest.mark.skipif(not singularity.installed(), reason="needs the private apps")
+_JOB = "job_2026_03_11_06_58_00_1"
 # Every look a page of the context applies, from its first paint on (theme.js
 # dispatches kiss-theme after each), so a look that was repaired later is seen.
 _RECORD = """
@@ -45,6 +48,24 @@ window.addEventListener('kiss-theme', () => window.__looks.push(
 _TOLD = """() => {
   window.__told = new Promise(done => addEventListener('storage', done, {once: true}));
 }"""
+
+
+@pytest.fixture(scope="module", autouse=True)
+def jobs(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """The daemons of this module list the jobs of a directory of its own: one job.
+
+    ``/trajectories/`` asks its daemon for the jobs at each load, and the daemon's are
+    those of the checkout the suite runs from, with all that earlier runs left there:
+    240,362 directories on one machine.  Four loads then had four threads of the daemon
+    listing them for a minute and more after the tests, longer than the harness waits
+    for the daemon's threads when it stops.
+    """
+    root = tmp_path_factory.mktemp("jobs")
+    write_trajectory(root, _JOB, "Agent A")
+    with pytest.MonkeyPatch.context() as patch:
+        # ``resolve``: called with no argument, as the daemon calls it, it gives the directory.
+        patch.setattr(web_server, "get_jobs_root", root.resolve)
+        yield root
 
 
 def _colours(body: Locator, palette: tuple[str, ...], light: bool) -> None:
@@ -126,6 +147,18 @@ def test_daemon_app_theme(
         _colours(body, palette, True)
     finally:
         context.close()
+
+
+def test_the_trajectory_viewer_lists_the_jobs_of_this_module(
+    browser: Browser, harness: ExplorerHarness,  # noqa: F811
+) -> None:
+    """The daemon shows the job of :func:`jobs`, and none of the checkout the suite runs from."""
+    page = browser.new_page(ignore_https_errors=True)
+    try:
+        page.goto(harness.base_url + "/trajectories/")
+        expect(page.locator("#jobs-list .list-item-title")).to_have_text([_JOB])
+    finally:
+        page.close()
 
 
 @PRIVATE

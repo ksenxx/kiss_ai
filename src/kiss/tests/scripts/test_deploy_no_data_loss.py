@@ -2187,6 +2187,156 @@ class CarryOverTablesTest(unittest.TestCase):
         self.assertEqual(Path(f"{kept}-wal").read_bytes(), wal)
         self.assertEqual(self._models(self.new), {"gpt-5.6-sol": 7})
 
+    def _add_tasks(self, path: Path, tasks: list[tuple[object, ...]]) -> None:
+        """Add task rows ``(id, timestamp, cost, tokens, steps, model_costs)`` to a database."""
+        con = sqlite3.connect(path)
+        con.executemany(
+            "INSERT INTO task_history(id, timestamp, task, cost, tokens, steps, model_costs)"
+            " VALUES (?, ?, 't', ?, ?, ?, ?)", tasks)
+        con.commit()
+        con.close()
+
+    def _rows(self, table: str, columns: str) -> list[tuple[object, ...]]:
+        """Return *columns* of every row of a table of the new database, in their order."""
+        con = sqlite3.connect(f"file:{self.new}?mode=ro", uri=True)
+        try:
+            return con.execute(f"SELECT {columns} FROM {table} ORDER BY {columns}").fetchall()
+        finally:
+            con.close()
+
+    def test_what_a_task_cost_is_never_lowered_by_the_replacement(self) -> None:
+        """The new database's copy of a task says what it cost when the copy was made.
+
+        The replaced database went on charging its row (a side call that
+        ended after the task): each of the three sums is raised to the
+        larger one, and the split by model comes with them from a row that
+        is behind in none.  A row that began at another moment is another
+        task under a reused id, and no task comes back by being carried.
+        A sum that is not behind stays as it is stored, whatever a foreign
+        tool stored ("odd": counts that are no whole numbers), and such a
+        count is not taken for the whole number below it: the row that
+        says 1 token is behind the one that says 1.5, and so is its split.
+        """
+        self._make(self.old, {})
+        self._make(self.new, {})
+        self._add_tasks(self.old, [
+            ("late", 1.0, 5.0, 500, 5, "of 5"), ("ahead", 1.0, 1.0, 100, 1, "of 1"),
+            ("mixed", 1.0, 5.0, 100, 1, "of 5"), ("reused", 1.0, 9.0, 900, 9, "of 9"),
+            ("only the old one's", 1.0, 7.0, 700, 7, "of 7"), ("odd", 1.0, 2.0, 1, 3, "of 2"),
+        ])
+        self._add_tasks(self.new, [
+            ("late", 1.0, 1.0, 100, 1, "of 1"), ("ahead", 1.0, 3.0, 300, 3, "of 3"),
+            ("mixed", 1.0, 1.0, 400, 4, "of 1"), ("reused", 2.0, 2.0, 200, 2, "of 2"),
+            ("odd", 1.0, 1.0, 1.5, 2.75, "of 1"),
+        ])
+
+        first = self._carry()
+
+        self.assertEqual(
+            self._rows("task_history", "id, cost, tokens, steps, model_costs"),
+            [("ahead", 3.0, 300, 3, "of 3"), ("late", 5.0, 500, 5, "of 5"),
+             ("mixed", 5.0, 400, 4, "of 1"), ("odd", 2.0, 1.5, 3, "of 1"),
+             ("reused", 2.0, 200, 2, "of 2")])
+        self.assertIn("3 counter(s) raised", first.stdout)
+        self.assertIn("0 counter(s) raised", self._carry().stdout)
+        # A replaced database from before rows held their split still says what they cost.
+        con = sqlite3.connect(self.old)
+        con.execute("ALTER TABLE task_history DROP COLUMN model_costs")
+        con.execute("UPDATE task_history SET cost = 9 WHERE id = 'ahead'")
+        con.commit()
+        con.close()
+        self._carry()
+        self.assertEqual(
+            self._rows("task_history", "id, cost, model_costs")[0], ("ahead", 9.0, "of 3"))
+
+    def test_the_account_of_sub_agents_on_other_machines_comes_back_whole(self) -> None:
+        """What a task was charged for a sub-agent elsewhere is the replaced daemon's own record.
+
+        Without the record a later charge to the sub-agent is never passed
+        on to its parent, and the late charges a row holds are dropped by
+        the next snapshot of its ledger.  A record is the baseline of what
+        its daemon charges next, true beside that daemon's totals only: it
+        comes back where the new database holds the same chain and says
+        more of none of its rows ("p").  A task the new database's daemon
+        keeps a record of is that daemon's, its totals and charges too
+        ("q").  A task the new database says more of was charged since by
+        somebody else, and the old baseline would charge it again
+        ("ahead", which keeps its own list of charges, and "under", whose
+        parent is); so would the baseline of a task whose parent is not
+        there and may come later, charged ("orphan").  A task that began
+        at another moment is another task under a reused id ("r"), and
+        the account of a database whose rows do not say when they began
+        is nobody's to give.
+        """
+        self._make(self.old, {})
+        self._make(self.new, {})
+        tasks: list[tuple[object, ...]] = [
+            ("p", 1.0, 5.0, 500, 5, ""), ("under", 1.0, 1.0, 100, 1, ""),
+            ("orphan", 1.0, 1.0, 100, 1, ""),
+        ]
+        self._add_tasks(self.old, [
+            *tasks, ("q", 1.0, 6.0, 600, 6, ""), ("ahead", 1.0, 7.0, 700, 7, ""),
+            ("top", 1.0, 3.0, 300, 3, ""), ("gone", 1.0, 1.0, 100, 1, ""),
+            ("r", 1.0, 1.0, 100, 1, ""),
+        ])
+        self._add_tasks(self.new, [
+            *tasks, ("q", 1.0, 2.0, 200, 2, ""), ("ahead", 1.0, 9.0, 700, 7, ""),
+            ("top", 1.0, 3.0, 300, 4, ""), ("r", 2.0, 1.0, 100, 1, ""),
+        ])
+        for path in (self.old, self.new):
+            con = sqlite3.connect(path)
+            con.execute("UPDATE task_history SET parent_task_id = 'top' WHERE id = 'under'")
+            con.execute("UPDATE task_history SET parent_task_id = 'away' WHERE id = 'orphan'")
+            con.commit()
+            con.close()
+        record = (
+            "INSERT INTO remote_subtasks(task_id, parent_task_id, machine, model, cost, tokens,"
+            " steps, timestamp) VALUES (?, ?, 'gpu', 'm', ?, ?, ?, 1.0)"
+        )
+        charge = (
+            "INSERT INTO remote_charges(task_id, parent_task_id, cost, tokens, steps, settled)"
+            " VALUES (?, ?, ?, 100, 1, 1)"
+        )
+        con = sqlite3.connect(self.old)
+        con.executemany(record, [
+            ("x", "p", 3.0, 300, 3), ("y", "q", 4.0, 400, 4), ("z", "gone", 1.0, 100, 1),
+            ("w", "r", 1.0, 100, 1), ("u", "ahead", 2.0, 200, 2), ("v", "under", 1.0, 100, 1),
+            ("s", "orphan", 1.0, 100, 1),
+        ])
+        con.executemany(charge, [
+            ("x", "p", 1.0), ("x", "p", 0.5), ("y", "q", 2.0), ("z", "gone", 1.0),
+            ("w", "r", 1.0), ("u", "ahead", 1.5),
+        ])
+        con.commit()
+        con.close()
+        con = sqlite3.connect(self.new)
+        con.execute(record, ("y", "q", 2.0, 200, 2))
+        con.execute(charge, ("other", "ahead", 0.25))
+        con.commit()
+        con.close()
+
+        self._carry()
+        self._carry()
+
+        records = [("x", "p", 3.0, 300, 3), ("y", "q", 2.0, 200, 2)]
+        self.assertEqual(
+            self._rows("remote_subtasks", "task_id, parent_task_id, cost, tokens, steps"), records)
+        self.assertEqual(
+            self._rows("remote_charges", "parent_task_id, cost, task_id, settled"),
+            [("ahead", 0.25, "other", 1), ("p", 0.5, "x", 1), ("p", 1.0, "x", 1)])
+        self.assertEqual(
+            self._rows("task_history", "id, cost, steps"),
+            [("ahead", 9.0, 7), ("orphan", 1.0, 1), ("p", 5.0, 5), ("q", 2.0, 2), ("r", 1.0, 1),
+             ("top", 3.0, 4), ("under", 1.0, 1)])
+        con = sqlite3.connect(self.old)
+        con.execute("ALTER TABLE task_history RENAME COLUMN timestamp TO began")
+        con.execute(record, ("late", "p", 1.0, 100, 1))
+        con.commit()
+        con.close()
+        self._carry()
+        self.assertEqual(
+            self._rows("remote_subtasks", "task_id, parent_task_id, cost, tokens, steps"), records)
+
     def test_a_carry_over_that_fails_says_so(self) -> None:
         """Reporting success would leave the counters only in the backup."""
         self._make(self.old, {"claude-opus-5": 40})
@@ -2493,6 +2643,47 @@ class ReplacementNeverLosesTest(unittest.TestCase):
         con.close()
         self.assertEqual(tallies, {"claude-opus-5": 40, "gpt-5.6-sol": 2})
         self.assertEqual((laptop_jobs, server_jobs), (["laptop-job"], ["server-job"]))
+
+    def test_what_the_servers_tasks_cost_is_not_rolled_back(self) -> None:
+        """This machine's copy of a server task says what it cost when it was brought here.
+
+        The server went on charging the task's row, and its database then
+        could not be merged into: it is replaced by this machine's, which
+        holds the earlier sum.  What the replaced database said of the
+        task comes back over it, with the server's record of the task's
+        sub-agent on a third machine and the late charge the row holds.
+        """
+        self._make_db(self.local_db, ["L1"])
+        self._make_db(self.remote_db, ["R1"], work_dir=_SERVER)
+        first = self._sync()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        con = sqlite3.connect(self.remote_db)
+        con.execute(
+            "UPDATE task_history SET cost = 5, tokens = 500, steps = 5, model_costs = 'of 5'"
+            " WHERE id = 'R1'")
+        con.execute(
+            "INSERT INTO remote_subtasks(task_id, parent_task_id, machine, cost, timestamp)"
+            " VALUES ('X', 'R1', 'gpu', 3, 1.0)")
+        con.execute(
+            "INSERT INTO remote_charges(task_id, parent_task_id, cost, tokens, steps, settled)"
+            " VALUES ('X', 'R1', 1, 100, 1, 1)")
+        con.commit()
+        con.close()
+        self.remote_db.chmod(0o444)
+
+        result = self._sync()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self._backups()), 1)
+        con = sqlite3.connect(f"file:{self.remote_db}?mode=ro", uri=True)
+        spent = con.execute(
+            "SELECT id, cost, tokens, steps, model_costs FROM task_history ORDER BY id").fetchall()
+        account = con.execute(
+            "SELECT r.task_id, r.cost, c.cost FROM remote_subtasks r"
+            " JOIN remote_charges c ON c.parent_task_id = r.parent_task_id").fetchall()
+        con.close()
+        self.assertEqual(spent, [("L1", 0.0, 0, 0, ""), ("R1", 5.0, 500, 5, "of 5")])
+        self.assertEqual(account, [("X", 3.0, 1.0)])
 
     def test_a_running_task_stops_the_replacement(self) -> None:
         """Stopping the web app for the swap would kill it mid-step.

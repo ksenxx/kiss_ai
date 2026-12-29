@@ -57,27 +57,49 @@ class _SlowHeadersHandler(BaseHTTPRequestHandler):
     clock: _Clock
 
     def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
-        """Answer ``streamGenerateContent`` with delayed headers and silence."""
+        """Answer ``streamGenerateContent`` with delayed headers and silence.
+
+        A client that was stopped before the headers has closed its socket by
+        the time they are written: there is nobody to answer then, and the
+        request ends without the traceback ``socketserver`` prints for a
+        handler that raised.
+        """
         self.clock.request_at = time.monotonic()
         self.clock.request_seen.set()
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         time.sleep(HEADER_DELAY)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-        self.clock.headers_at = time.monotonic()
-        self.clock.headers_sent.set()
-        body = chunk([function_call_part("noop", {})])
-        self.wfile.write(f"data: {json.dumps(body)}\r\n\r\n".encode())
-        self.wfile.flush()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.clock.headers_at = time.monotonic()
+            self.clock.headers_sent.set()
+            body = chunk([function_call_part("noop", {})])
+            self.wfile.write(f"data: {json.dumps(body)}\r\n\r\n".encode())
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            return
         self.clock.release.wait(timeout=60.0)
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         """Silence the default stderr access log."""
 
 
-class _DaemonServer(ThreadingHTTPServer):
-    daemon_threads = True
+class _JoinedServer(ThreadingHTTPServer):
+    """A server whose ``server_close()`` waits for its request threads.
+
+    The handler sleeps ``HEADER_DELAY`` before it answers, longer than a test
+    whose Stop lands before the headers takes.  A daemon request thread
+    (``ThreadingHTTPServer``'s default, which ``server_close()`` does not
+    join) therefore outlived its test: it woke in the next test of the
+    process, wrote to the closed socket, printed a ``BrokenPipeError``
+    traceback into that test's stderr and ended there, with its socket, so
+    that a test which counts threads and descriptors around a call
+    (``test_claude_code_usage``) saw one of each go.  Request threads that
+    are not daemons are joined by ``server_close()`` (``block_on_close``).
+    """
+
+    daemon_threads = False
 
 
 @pytest.fixture
@@ -85,7 +107,7 @@ def endpoint(monkeypatch: pytest.MonkeyPatch) -> Generator[_Clock]:
     """A loopback Gemini endpoint with slow headers, wired into the SDK."""
     clock = _Clock()
     handler = type("_ClockedHandler", (_SlowHeadersHandler,), {"clock": clock})
-    server = _DaemonServer(("127.0.0.1", 0), handler)
+    server = _JoinedServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", f"http://127.0.0.1:{server.server_port}")
     try:

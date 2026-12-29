@@ -64,9 +64,15 @@ def admit(
         ``card`` (:func:`~kiss.agents.sorcar.machines.own_card`),
         ``tunnel``, ``port`` and ``cert``
         (:func:`~kiss.agents.sorcar.machines.own_address`),
-        ``machines`` (the names the new machines got here), ``users``
-        (the addresses added) and ``refused`` (``"address: reason"``
-        for each one not added).
+        ``machines`` (the names the new machines got here), ``peers``
+        (the cards of the other machines with a key that are
+        registered here, the ones that the request added apart: an
+        adding machine that is not registering this one again in
+        place of its entry adds the ones it lacks, when it has room
+        for them, and asks this one to tell them its own,
+        ``machineIntroduce`` with ``spread``), ``users`` (the
+        addresses added) and ``refused`` (``"address: reason"`` for
+        each one not added).
 
     Raises:
         kiss.agents.sorcar.machines.MachineError: The request is
@@ -87,9 +93,18 @@ def admit(
             "the enrolment request is for another machine than the one that signed the link"
         )
     names = machines.register_cards(peers, sender=adder)
+    # Read once the request is registered: of two machines that add this one at
+    # the same time, the second is named the first.  An entry without a key (an
+    # older version's) has no card to give.
+    others = [
+        machine for machine in machines.load_machines()
+        if machine.key not in ("", adder["key"]) and machine.name not in names
+    ]
     added, refused = let_in(emails, request.get("owner"), request.get("providers"))
     address = machines.own_address()
     return {
         "card": machines.own_card(), "tunnel": address["tunnel"], "port": address["port"],
-        "cert": address["cert"], "machines": names, "users": added, "refused": refused,
+        "cert": address["cert"], "machines": names,
+        "peers": [machines.card_of(machine) for machine in others],
+        "users": added, "refused": refused,
     }

@@ -85,6 +85,10 @@ dependencies = [
     # This machine's load (CPU, memory, disk I/O), which the Machines pane
     # draws (kiss.server.machine_load).
     "psutil>=7.2.2",
+    # Text of PDF files and cells of Excel workbooks for the knowledge memory
+    # (kiss.agents.seas.git_extract_knowledge.git_knowledge_extract).
+    "pypdf>=7.4.2",
+    "openpyxl>=3.1.5",
     # 50.0.0 closes PYSEC-2026-35/36/3552/3553/3554 and GHSA-537c-gmf6-5ccf.
     # 49.0+ publishes arm64-only macOS wheels, so Intel Macs stay on the
     # newest release with universal2 wheels (48.x) instead of falling back

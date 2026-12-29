@@ -178,16 +178,15 @@ _TOOL_CARDS_JS = """() => {
   document.querySelectorAll('.ev.tc.collapsed > .tc-h').forEach(h => h.click());
 }"""
 # The text pinned at 4.5:1: a tool card's coloured text, the dim
-# argument text and its faint label on the card's sunken fill, the
-# faint label of a side-panel section, and the Stop glyph of a step
-# that is running.
+# argument text and its faint label on the card's sunken fill, and
+# the Stop glyph of a step that is running.  (No section of the side
+# panel has a header, whose faint label was one more.)
 _PINNED_TEXT = (
     ".diff-hl-del",
     ".diff-hl-add",
     ".tc-b .tp",
     ".tc-arg",
     ".tc-arg-name",
-    "#meta-panel .meta-section-toggle > span",
     ".tc[data-start-ms]:not([data-time-done]) > .panel-stop-btn",
 )
 

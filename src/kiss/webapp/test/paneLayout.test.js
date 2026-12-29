@@ -30,6 +30,14 @@
 //     a double click restores the first order; every pane keeps the
 //     width it has through each of them;
 //   * the order and the widths are the user's across reloads;
+//   * the "_" of the side panel collapses it to the Apps icon of the
+//     top strip, which brings it back: the content pane has the
+//     panel's column meanwhile, the chat while no content tab is open,
+//     and the choice is the user's across reloads;
+//   * the side panel stays beside the content pane that fills the
+//     window (media/panelExpand.js), at the window's end on its side
+//     of the pane, and collapses and comes back there; a panel that
+//     takes the window or gives it back ends a drag that is held;
 //   * off the desktop layout #app keeps its stylesheet layout.
 //
 // jsdom lays nothing out: the widths are the ones the page works out
@@ -44,6 +52,7 @@ const {
   send,
   click,
   byId,
+  openChat,
   stubDesktop,
   queueRaf,
 } = require('./simplify2_harness');
@@ -54,12 +63,14 @@ const {makeRunner} = require('./ui_antipattern_harness');
 const windows = [];
 
 const ORDER_KEY = 'kiss-pane-order';
+const COLLAPSED_KEY = 'kiss-meta-collapsed';
 
 /**
  * A remote page in a window `width` px wide.  `stored` is what
  * localStorage holds before the page loads; `url: null` opens an
  * opaque origin, whose localStorage throws; `capture: false` leaves
- * jsdom without pointer capture, as for a press made by a script.
+ * jsdom without pointer capture, as for a press made by a script;
+ * `extraScripts` names further scripts of the page (panelExpand.js).
  * The page's animation frames wait for `raf.run()` (queueRaf).
  */
 function makePanePage(opts) {
@@ -69,12 +80,14 @@ function makePanePage(opts) {
     stored = {},
     url = 'https://localhost/',
     capture = true,
+    extraScripts = [],
   } = opts || {};
   let stubs;
   let raf;
   const page = makePage({
     bodyClass: 'remote-chat',
     url,
+    extraScripts,
     sourceUrl: 'panelayout-main.js',
     beforeScripts: win => {
       win.innerWidth = width;
@@ -87,6 +100,19 @@ function makePanePage(opts) {
   });
   windows.push(page.win);
   return Object.assign(page, stubs, {raf});
+}
+
+/**
+ * A desktop page whose panels can fill the window
+ * (media/panelExpand.js), with a chat and a file of it open beside
+ * the chat; `stored` is what localStorage holds before the page loads.
+ */
+function makeExpandPage(stored) {
+  const page = makePanePage({extraScripts: ['panelExpand.js'], stored});
+  send(page.win, {type: 'daemonStatus', connected: true});
+  openChat(page.win);
+  openFile(page.win);
+  return page;
 }
 
 function setWindowWidth(win, width) {
@@ -732,6 +758,275 @@ async function main() {
     }
   });
 
+  await test('the "_" collapses the side panel to the Apps icon, which brings it back: the content pane has its column, the chat while no tab is open', () => {
+    const {win} = makePanePage();
+    const body = win.document.body;
+    const collapse = byId(win, 'meta-collapse-btn');
+    const apps = byId(win, 'meta-apps-btn');
+    assert.ok(!body.classList.contains('meta-collapsed'));
+    // No content tab is open: the chat has the panel's column and its
+    // handle's, and the strip runs over the two panes that are left.
+    click(win, collapse);
+    assert.ok(body.classList.contains('meta-collapsed'));
+    assert.strictEqual(layout(win), 'sidebar:280 | chat');
+    assert.deepStrictEqual(areaRows(win)[0], Array(3).fill('top'));
+    assert.strictEqual(stored(win, COLLAPSED_KEY), '1');
+    // The keyboard is on the button that undoes the press.
+    assert.strictEqual(win.document.activeElement, apps);
+    // A content tab opened now has the panel's column and its
+    // handle's, 285px, on top of the 413px it has beside the panel:
+    // the chat is as wide as it is with the panel on screen, and gives
+    // the pane's handle the same 52px.
+    openFile(win);
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:698');
+    assert.deepStrictEqual(range(win, 'content'), [280, 698, 698 + 52]);
+    click(win, apps);
+    assert.ok(!body.classList.contains('meta-collapsed'));
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:413 | meta:280');
+    assert.strictEqual(stored(win, COLLAPSED_KEY), null);
+    assert.strictEqual(win.document.activeElement, collapse);
+    // With a tab open the content pane takes the room at once, and
+    // the chat has it when the last tab closes.
+    click(win, collapse);
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:698');
+    closeFile(win);
+    assert.strictEqual(layout(win), 'sidebar:280 | chat');
+
+    // A collapsed panel is no place to move to: it stays right behind
+    // the pane before it, the chat here, and is there when it is back.
+    const chat = grip(win, 'chat');
+    key(win, chat, 'ArrowRight');
+    assert.strictEqual(layout(win), 'sidebar:280 | chat');
+    assert.strictEqual(announced(win), '');
+    key(win, chat, 'ArrowLeft');
+    assert.strictEqual(layout(win), 'chat | sidebar:280');
+    assert.strictEqual(announced(win), 'Chat: place 1 of 2');
+    assert.strictEqual(stored(win, ORDER_KEY), 'chat,content,meta,sidebar');
+    click(win, apps);
+    assert.strictEqual(layout(win), 'chat | meta:280 | sidebar:280');
+
+    // A pane widened beside the collapsed panel may leave the panel
+    // no room: the panel that comes back has its width, and the pane
+    // gives back what the chat cannot.
+    click(win, collapse);
+    drag(win, handle(win, 'sidebar'), 1118, 498);
+    assert.strictEqual(layout(win), 'chat | sidebar:900');
+    click(win, apps);
+    assert.strictEqual(layout(win), 'chat | meta:280 | sidebar:750');
+  });
+
+  await test("a width given to the content pane beside a collapsed side panel leaves the panel its column; the collapsed panel is the user's across reloads", () => {
+    const {win} = makePanePage();
+    const collapse = byId(win, 'meta-collapse-btn');
+    const apps = byId(win, 'meta-apps-btn');
+    const content = handle(win, 'content');
+    openFile(win);
+    click(win, collapse);
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:698');
+    // The handle is on the pane's left edge: the left arrow widens
+    // the pane.  What is kept is its width beside the panel, without
+    // the 285px the panel lends it.
+    key(win, content, 'ArrowLeft');
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:714');
+    assert.strictEqual(stored(win, 'kiss-content-w'), '429');
+    click(win, apps);
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:429 | meta:280');
+    click(win, collapse);
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:714');
+    // A pane dragged narrower than the panel's column has less than
+    // nothing beside the panel: it keeps its least width there, and
+    // is as narrow again once the panel is collapsed.
+    drag(win, content, 400, 834);
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:280');
+    assert.strictEqual(stored(win, 'kiss-content-w'), '-5');
+    click(win, apps);
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:280 | meta:280');
+    click(win, collapse);
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:280');
+
+    // A reloaded page finds the panel collapsed: no column, and no
+    // width written on a panel that has no box.
+    const reloaded = makePanePage({
+      stored: {[COLLAPSED_KEY]: '1', 'kiss-content-w': '-5'},
+    });
+    const kept = reloaded.win;
+    assert.ok(kept.document.body.classList.contains('meta-collapsed'));
+    assert.strictEqual(layout(kept), 'sidebar:280 | chat');
+    assert.strictEqual(inlineStyle(kept, 'meta-panel', '--meta-w'), '');
+    openFile(kept);
+    assert.strictEqual(layout(kept), 'sidebar:280 | chat | content:280');
+    // A double click gives the pane its share back, with the loan.
+    dblclick(kept, handle(kept, 'content'));
+    assert.strictEqual(layout(kept), 'sidebar:280 | chat | content:698');
+    assert.strictEqual(stored(kept, 'kiss-content-w'), null);
+    // The window narrows under 900px, where the panel is a drawer as
+    // ever; the wide window finds it collapsed again.
+    reloaded.fireChange(false);
+    assert.strictEqual(inlineStyle(kept, 'app', 'grid-template-columns'), '');
+    reloaded.fireChange(true);
+    assert.strictEqual(layout(kept), 'sidebar:280 | chat | content:698');
+    // The Apps icon brings the panel back, its width written on it.
+    click(kept, byId(kept, 'meta-apps-btn'));
+    assert.strictEqual(stored(kept, COLLAPSED_KEY), null);
+    assert.strictEqual(layout(kept), 'sidebar:280 | chat | content:413 | meta:280');
+    assert.strictEqual(inlineStyle(kept, 'meta-panel', '--meta-w'), '280px');
+
+    // A window too narrow for what its panes ask for (1100px) gives
+    // each side panel 201px of the 220px it wants.  The collapsed
+    // panel lends the column it had and its handle's, 206px: the chat
+    // and the history panel are as wide as they were, and a width
+    // given by hand is kept without that loan.  A press on the Apps
+    // icon or on the "_" moves the panel's column and its handle's
+    // and no other: every pane keeps the width it has, where a fit
+    // from the preferences, as the window's next size makes, gives
+    // each side panel 209px.
+    const narrow = makePanePage({width: 1100}).win;
+    openFile(narrow);
+    assert.strictEqual(layout(narrow), 'sidebar:201 | chat | content:323 | meta:201');
+    click(narrow, byId(narrow, 'meta-collapse-btn'));
+    assert.strictEqual(layout(narrow), 'sidebar:201 | chat | content:529');
+    key(narrow, handle(narrow, 'content'), 'ArrowRight');
+    assert.strictEqual(layout(narrow), 'sidebar:201 | chat | content:513');
+    assert.strictEqual(stored(narrow, 'kiss-content-w'), '307');
+    click(narrow, byId(narrow, 'meta-apps-btn'));
+    assert.strictEqual(layout(narrow), 'sidebar:201 | chat | content:307 | meta:201');
+    click(narrow, byId(narrow, 'meta-collapse-btn'));
+    assert.strictEqual(layout(narrow), 'sidebar:201 | chat | content:513');
+    setWindowWidth(narrow, 1100);
+    assert.strictEqual(layout(narrow), 'sidebar:209 | chat | content:521');
+    // The same for a tab opened beside a panel that is collapsed.
+    const late = makePanePage({width: 1100, stored: {[COLLAPSED_KEY]: '1'}}).win;
+    openFile(late);
+    assert.strictEqual(layout(late), 'sidebar:201 | chat | content:529');
+    // The panes are fitted as beside the open panel, the collapsed
+    // one at its place among them: of two side panels that tie for
+    // the last px of a 900px window, each has the px it has there.
+    const tied = makePanePage({
+      width: 900,
+      stored: {[ORDER_KEY]: 'meta,sidebar,chat,content', [COLLAPSED_KEY]: '1'},
+    }).win;
+    openFile(tied);
+    assert.strictEqual(layout(tied), 'sidebar:123 | chat | content:407');
+    click(tied, byId(tied, 'meta-apps-btn'));
+    assert.strictEqual(layout(tied), 'meta:122 | sidebar:123 | chat | content:280');
+  });
+
+  await test('the side panel stays beside the content pane that fills the window: the "_" collapses it there and the Apps icon brings it back', () => {
+    const {win} = makeExpandPage();
+    const pane = byId(win, 'content-pane');
+    const chat = byId(win, 'app');
+    const collapse = byId(win, 'meta-collapse-btn');
+    const apps = byId(win, 'meta-apps-btn');
+    // The panel is the last pane: its column and its handle's are the
+    // ones the pane leaves (remote-codex.css), and no column moves.
+    click(win, pane.querySelector('#content-tab-bar .kiss-expand-btn'));
+    assert.strictEqual(win.PanelExpand.expanded(), pane);
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:413 | meta:280');
+    // Collapsed there, the panel lends its column as ever and the pane
+    // keeps the window; so it does when the Apps icon, which the strip
+    // over the pane shows, brings the panel back.
+    click(win, collapse);
+    assert.strictEqual(win.PanelExpand.expanded(), pane);
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:698');
+    assert.strictEqual(win.document.activeElement, apps);
+    click(win, apps);
+    assert.strictEqual(win.PanelExpand.expanded(), pane);
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:413 | meta:280');
+    assert.strictEqual(win.document.activeElement, collapse);
+    // The panel's handle, on its edge that faces the pane, sizes it
+    // there: the left arrow widens the panel.
+    key(win, handle(win, 'meta'), 'ArrowLeft');
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:397 | meta:296');
+
+    // Any other panel that fills the window gives it back at a press
+    // on the icon: the side panel would stand under it.
+    click(win, collapse);
+    win.PanelExpand.expand(chat);
+    assert.strictEqual(win.PanelExpand.expanded(), chat);
+    click(win, apps);
+    assert.strictEqual(win.PanelExpand.expanded(), null);
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:397 | meta:296');
+  });
+
+  await test("beside the content pane that fills the window the side panel is at the window's end on its side of the pane", () => {
+    // The panel stands left of the pane, between two others: it is
+    // the first pane meanwhile, its handle on its right edge, and
+    // back in its place when the pane gives the window back.
+    const left = makeExpandPage({[ORDER_KEY]: 'sidebar,meta,chat,content'}).win;
+    const leftPane = byId(left, 'content-pane');
+    assert.strictEqual(layout(left), 'sidebar:280 | meta:280 | chat | content:413');
+    left.PanelExpand.expand(leftPane);
+    assert.strictEqual(layout(left), 'meta:280 | sidebar:280 | chat | content:413');
+    assert.ok(handle(left, 'meta').classList.contains('pane-handle-after'));
+    // A panel that is collapsed has no column there either.
+    click(left, byId(left, 'meta-collapse-btn'));
+    assert.strictEqual(layout(left), 'sidebar:280 | chat | content:698');
+    click(left, byId(left, 'meta-apps-btn'));
+    assert.strictEqual(layout(left), 'meta:280 | sidebar:280 | chat | content:413');
+    // The pane that fills the window is what stands across the
+    // panel's handle: it gives the room the panel takes, as far as it
+    // has any, and not the Chats panel, whose column is the next.
+    key(left, handle(left, 'meta'), 'ArrowRight');
+    assert.strictEqual(layout(left), 'meta:296 | sidebar:280 | chat | content:397');
+    assert.strictEqual(handle(left, 'meta').getAttribute('aria-valuemax'), '413');
+    left.PanelExpand.close();
+    assert.strictEqual(layout(left), 'sidebar:280 | meta:296 | chat | content:397');
+
+    // Right of the pane it is the last one, its handle on its left
+    // edge, though it stands left of the chat among the panes.
+    const right = makeExpandPage({[ORDER_KEY]: 'content,meta,chat,sidebar'}).win;
+    const rightPane = byId(right, 'content-pane');
+    assert.strictEqual(layout(right), 'content:413 | meta:280 | chat | sidebar:280');
+    assert.ok(handle(right, 'meta').classList.contains('pane-handle-after'));
+    right.PanelExpand.expand(rightPane);
+    assert.strictEqual(layout(right), 'content:413 | chat | sidebar:280 | meta:280');
+    assert.ok(!handle(right, 'meta').classList.contains('pane-handle-after'));
+    right.PanelExpand.close();
+    assert.strictEqual(layout(right), 'content:413 | meta:280 | chat | sidebar:280');
+  });
+
+  await test('a panel that takes the window or gives it back ends the drag of a handle or of a grip; off the desktop layout it writes no grid', () => {
+    const {win, raf, fireChange} = makeExpandPage();
+    const body = win.document.body;
+    const pane = byId(win, 'content-pane');
+    // The pane takes the window while a grip is held, whose pane had
+    // passed its neighbour (the Meetings tab is given the window back
+    // when a call ends): the move is given up.
+    const top = grip(win, 'chat');
+    pointer(win, top, 'pointerdown', {clientX: 500, pointerId: 22});
+    pointer(win, top, 'pointermove', {clientX: 100, pointerId: 22});
+    assert.strictEqual(layout(win), 'chat | sidebar:280 | content:413 | meta:280');
+    win.PanelExpand.expand(pane);
+    assert.ok(!top.classList.contains('dragging'));
+    assert.ok(!body.classList.contains('pane-moving'));
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:413 | meta:280');
+    assert.strictEqual(stored(win, ORDER_KEY), null);
+
+    // The pane gives the window back (Escape) while the pointer is
+    // down on the side panel's handle beside it: the drag ends with
+    // the widths it reached, and the pointer sizes nothing after that.
+    const edge = handle(win, 'meta');
+    pointer(win, edge, 'pointerdown', {clientX: 1118, pointerId: 21});
+    pointer(win, edge, 'pointermove', {clientX: 1098, pointerId: 21});
+    raf.run();
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:393 | meta:300');
+    win.PanelExpand.close();
+    assert.ok(!body.classList.contains('sidebar-resizing'));
+    assert.strictEqual(stored(win, 'kiss-meta-w'), '300');
+    pointer(win, edge, 'pointermove', {clientX: 1000, pointerId: 21});
+    pointer(win, edge, 'pointerup', {clientX: 1000, pointerId: 21});
+    assert.strictEqual(raf.frames.length, 0, 'no drag, no frame');
+    assert.strictEqual(layout(win), 'sidebar:280 | chat | content:393 | meta:300');
+
+    // Under 900px the panes are drawers and screens: the pane that
+    // fills the window there writes nothing on #app.
+    fireChange(false);
+    win.PanelExpand.expand(pane);
+    assert.strictEqual(win.PanelExpand.expanded(), pane);
+    assert.strictEqual(inlineStyle(win, 'app', 'grid-template-columns'), '');
+    win.PanelExpand.close();
+  });
+
   await test('a page that can store nothing, or capture no pointer, still moves and sizes its panes', () => {
     // An opaque origin: localStorage throws on every use.
     const {win} = makePanePage({url: null, capture: false});
@@ -741,6 +1036,11 @@ async function main() {
     drag(win, grip(win, 'meta'), 1260, 100);
     assert.strictEqual(layout(win), 'meta:280 | sidebar:300 | chat');
     key(win, grip(win, 'meta'), 'ArrowRight');
+    assert.strictEqual(layout(win), 'sidebar:300 | meta:280 | chat');
+    // So does the side panel collapse and come back.
+    click(win, byId(win, 'meta-collapse-btn'));
+    assert.strictEqual(layout(win), 'sidebar:300 | chat');
+    click(win, byId(win, 'meta-apps-btn'));
     assert.strictEqual(layout(win), 'sidebar:300 | meta:280 | chat');
   });
 

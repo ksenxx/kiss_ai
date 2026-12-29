@@ -285,6 +285,10 @@ def test_write_stores_the_facts_not_stored_in_one_new_page_per_task(
     # where each fact came from and claims no evidence: no `verified`, a review date instead.
     assert MemoryDir(memory_root).page_names() == [page]
     assert MemoryDir(memory_root / domain).page_names() == [f"quiz-{in_repo[:12]}"]
+    # Both have their index rows already: a search of a large memory finds them at once.
+    indexes = MemoryTools(memory_root, domains={domain: ""}).indexes
+    assert page in indexes["general"].frontmatters()
+    assert f"quiz-{in_repo[:12]}" in indexes[domain].frontmatters()
     stored = MemoryDir(memory_root).read(page)
     assert stored.title == "Unverified facts from the task: Move staging postgres"
     assert stored.body.endswith(

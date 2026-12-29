@@ -376,7 +376,8 @@ conversation:
 > Check my GitHub auth; if it's missing, sign me in and store the credential.
 
 You do not have to type such a prompt yourself. The **Connectors** app
-(opened from **Apps** in the right sidebar; window title **Connectors (legacy)**)
+(opened inline in the right sidebar from **Apps**, under a **← Apps** back button;
+window title **Connectors (legacy)**)
 shows a grid of logo tiles, one per channel agent (a service that has no logo shows its
 initials), under a status line that reads "N of M connected": connected services come
 first, in their brand's colour; the others are greyed out, with a warning dot when the
@@ -523,6 +524,12 @@ tried in this order and the first that works is used:
    (`web_stealth.external_app_guard`). That question is tied to the tab and takes
    every click and key from the page until it is answered, which is what kept a Slack
    sign-in from completing there.
+
+Code that calls a connector's sign-in tool with nobody there to sign in (a sync in the
+background) runs it under `kiss.core.browser_handoff.no_pages()`. Inside that block
+`open_for_user` answers `NOT_OPENED` (an empty string) without opening or recording the
+page, so the same page opens as usual for whoever signs in next. The block covers the
+calling context only: the calling thread and what runs with a copy of its context.
 
 A page that no connector opens goes the same way. With the browser tools on, the agent
 calls `open_in_user_browser(url)` for any other sign-in, consent or authorization page a
@@ -1358,7 +1365,7 @@ link from the channel login.)
 
 The built-in cron agent understands plain-language schedules (wall-clock times are the
 local time of the machine the daemon runs on, unless a timestamp carries its own
-offset; the job listing shows next-run times in that zone too, and the **Schedule** app (opened from **Apps** in the right sidebar)
+offset; the job listing shows next-run times in that zone too, and the **Schedule** app (opened inline in the right sidebar from **Apps**, under a **← Apps** back button)
 shows them in the zone of whoever is looking, with the zone's name); the
 kiss-web daemon ticks the scheduler automatically, and a job's result can be delivered to any
 gateway-capable channel (25 of the 32 messaging channels; a `[SILENT]` or `NO_REPLY`
@@ -1442,7 +1449,16 @@ chain (a
 and BSD, where macOS hides the environment of its own programs; Windows has no such
 sweep). When the scheduler's host itself is exiting, only the command's own process
 group is killed (`cron_agent._kill_command_group`): what moved to a session of its own,
-such as an installer that restarts the daemon, is left running. The job's `PATH` is the
+such as an installer that restarts the daemon, is left running. The command runs under
+the same shell as the agent's `Bash` tool (`useful_tools._popen_kwargs` and `_with_env`):
+`bash` where one is found (`processes.find_bash()`, which on Windows locates Git Bash
+and skips `System32\bash.exe`), otherwise the platform shell (`shell=True`) on POSIX and
+PowerShell (`pwsh` or `powershell`, with `-NoProfile -Command`) on Windows. On Windows with Git
+Bash, the command text is passed in the `KISS_BASH_COMMAND` environment variable and run
+via `eval "unset KISS_BASH_COMMAND;" "$KISS_BASH_COMMAND"` (so the variable is removed
+before the command starts and child processes never see it), avoiding MSYS argument
+handling that drops one backslash of every two and cuts an argument at 8,186 characters.
+The job's `PATH` is the
 scheduler's own
 followed by the scripts folder of the scheduler's interpreter
 (`cron_agent._command_path`), so the `kiss-<channel>` launcher of a gateway tick is

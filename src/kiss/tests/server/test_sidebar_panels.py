@@ -51,6 +51,7 @@ thread pool shut down under the task, reaches it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import functools
 import json
@@ -64,7 +65,7 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
@@ -109,6 +110,34 @@ def _expire_apps_cache() -> None:
     """
     sidebar_panels._apps_attempted_at = sidebar_panels._apps_started_at = -math.inf
     sidebar_panels._apps_cache = []
+
+
+@contextlib.contextmanager
+def _takes_no_new_file(folder: Path) -> Iterator[None]:
+    """Keep *folder* from taking a new file for the block; the files in it stay writable.
+
+    POSIX takes the write permission of the folder away.  A folder's mode
+    refuses nothing on Windows: there a rule of the folder denies every
+    account a new file or folder in it.
+    """
+    everyone = "*S-1-1-0"
+    if sys.platform == "win32":
+        subprocess.run(
+            ["icacls", str(folder), "/deny", f"{everyone}:(WD,AD)"],
+            check=True, capture_output=True, timeout=60,
+        )
+    else:
+        folder.chmod(0o555)
+    try:
+        yield
+    finally:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["icacls", str(folder), "/remove:d", everyone],
+                check=True, capture_output=True, timeout=60,
+            )
+        else:
+            folder.chmod(0o755)
 
 
 def _apply_into(replies: list[dict[str, Any]], *action: str) -> None:
@@ -1763,13 +1792,10 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
                 (shown,) = self._ask({"type": "getRecommendations"})
             # A store the daemon cannot write keeps the sentence, and the
             # command is answered by nothing, not by an error.
-            files[0].parent.chmod(0o555)
-            try:
+            with _takes_no_new_file(files[0].parent):
                 (unwritable,) = self._ask(
                     seen | {"task": fifty[5]}, {"type": "getRecommendations"}, replies=1,
                 )
-            finally:
-                files[0].parent.chmod(0o755)
         finally:
             for path, text in zip(files, saved):
                 if text is None:

@@ -55,6 +55,20 @@ holding it: a repeat of the run does not carry it again.  Nothing else
 is ever lowered or deleted, so running it twice changes nothing the
 second time.
 
+What a task cost is not lost either.  The new database's row of a task
+of the old one is a copy, and a copy says what its task cost when it
+was made: the machine a task ran on goes on charging its row for what
+ends after the task.  So the ``tokens``, ``cost`` and ``steps`` of a
+task both databases hold are raised to the larger of the two values,
+the split by model (``model_costs``) with them (:func:`raise_spend`).
+The rows the new database's own daemon charges on are left to it
+(:func:`note_self_charged`), and the old machine's account of the
+sub-agents its tasks ran on other machines comes back only whole
+(:func:`note_whole_accounts`): what each parent was charged for one
+(``remote_subtasks``), beside the totals that charge is in.  The late
+charges a row holds (``remote_charges``) come back for a row the new
+database holds none of.
+
 Every table carried over is in the history file, so either database may
 be one file or the two the web app splits it into (``history.db`` with
 its events in ``events.db``).  Only the deletions touch events: they are
@@ -256,6 +270,18 @@ RECORD_ENDED = (
     ' AND m."object_id" = o."object_id" AND m."grantee" = o."grantee")'
 )
 NUMERIC_TYPES = ("INT", "REAL", "FLOA", "DOUB", "NUM", "DEC")
+# The columns of a task row that say what the task cost.
+SPEND_COLUMNS = ("tokens", "cost", "steps")
+# The row ``o`` of the old database's ``remote_subtasks`` or ``remote_charges``
+# is of a task the new database holds too: under one id, begun at the same
+# moment (a reused id is another task, as for ``raise_spend``).
+PARENT_IS_THERE = (
+    ' AND EXISTS (SELECT 1 FROM main."task_history" t JOIN old."task_history" p'
+    ' ON p."id" = t."id" AND p."timestamp" = t."timestamp"'
+    ' WHERE t."id" = o."parent_task_id")'
+)
+# The ids of the task rows the daemon of ``main`` charges on (``note_self_charged``).
+SELF_CHARGED = 'SELECT id FROM temp."_self_charged"'
 # How long after it began a sub-task younger than its parent's deletion is
 # recorded as deleted (``spread_deletions``): late enough to be after its
 # start in a REAL of epoch seconds, early enough that a task of the same id
@@ -398,6 +424,166 @@ def carry_over_table(
         f" WHERE {' OR '.join(larger_in_old.values())}"
     ).rowcount
     return max(inserted, 0), max(raised, 0)
+
+
+def spend(alias: str) -> list[str]:
+    """Return the SQL of each of the :data:`SPEND_COLUMNS` of the task row *alias* names, a number.
+
+    SQLite stores what it is given: NULL counts as 0 here, and text a
+    foreign tool wrote into the column as the number it begins with (0
+    where it begins with none).  A number is read as it is stored: a
+    count that is no whole number would, cut to one, pass for equal to
+    a smaller count.
+
+    Args:
+        alias: Alias of the row, with its dot (``t.``), or empty for the
+            row of the statement.
+    """
+    return [f"CAST(COALESCE({alias}{quote(column)}, 0) AS NUMERIC)" for column in SPEND_COLUMNS]
+
+
+def note_self_charged(con: sqlite3.Connection) -> None:
+    """List the task rows the daemon of ``main`` charges on, in ``temp._self_charged``.
+
+    A daemon asks the machines its tasks ran sub-agents on what those
+    cost by now, and charges the growth over its record of each
+    (``remote_subtasks``) to the row of the record's parent and to the
+    rows above it (``persistence._charge_remote_subtask``).  What such a
+    row says is that daemon's account, the record its baseline: raised
+    to what another database says of the task, the row would be charged
+    the same growth a second time when the daemon asks.  The ids are
+    read with :data:`SELF_CHARGED`.
+
+    Args:
+        con: Connection to the database, in a transaction.
+    """
+    con.execute('CREATE TEMP TABLE IF NOT EXISTS "_self_charged" (id TEXT PRIMARY KEY)')
+    if all(
+        "parent_task_id" in {name for name, _, _ in _columns(con, "main", table)}
+        for table in ("remote_subtasks", "task_history")
+    ):
+        con.execute(
+            'INSERT OR IGNORE INTO temp."_self_charged" WITH RECURSIVE held(id) AS ('
+            'SELECT "parent_task_id" FROM main."remote_subtasks"'
+            ' WHERE "parent_task_id" IS NOT NULL'
+            ' UNION SELECT t."parent_task_id" FROM main."task_history" t'
+            ' JOIN held h ON t."id" = h.id WHERE COALESCE(t."parent_task_id", \'\') != \'\')'
+            " SELECT id FROM held"
+        )
+
+
+def note_whole_accounts(con: sqlite3.Connection) -> str:
+    """List the tasks whose records of sub-agents elsewhere come back, in ``temp._whole_accounts``.
+
+    What a daemon recorded of a remote sub-agent (``remote_subtasks``)
+    is the baseline it charges growth over, to the record's parent and
+    to the rows above it: it is true only beside the totals of those
+    rows as that daemon left them.  So the old database's records of a
+    parent come back as a whole account or not at all: for a parent
+    whose chain in the new database (itself and every row its parent
+    links name above it) is all there and in the old one too, begun at
+    the same moments, with no row the new database's daemon charges on
+    (:func:`note_self_charged`) and none the new database says more of
+    in ``tokens``, ``cost`` or ``steps``.  Those rows are the old one's
+    once :func:`raise_spend` has run, and the records beside them are
+    the old daemon's account as it stood.  A row the new database says
+    more of was charged by somebody else since, and a row it lacks may
+    come by a later sync with that charge in it: a baseline from before
+    would charge the growth again, so such a chain stays as it is,
+    without a record.
+
+    Args:
+        con: Connection to the new database with the old one attached
+            as ``old``, :func:`note_self_charged` called.
+
+    Returns:
+        The SQL, led by ``AND``, that the parent of the row ``o`` of the
+        old database's ``remote_subtasks`` is one of them.
+    """
+    con.execute('CREATE TEMP TABLE IF NOT EXISTS "_whole_accounts" (id TEXT PRIMARY KEY)')
+    old_tasks = {name for name, _, _ in _columns(con, "old", "task_history")}
+    new_tasks = {name for name, _, _ in _columns(con, "main", "task_history")}
+    if {"id", "timestamp", *SPEND_COLUMNS} <= old_tasks & new_tasks and (
+        "parent_task_id" in new_tasks
+        and "parent_task_id" in {name for name, _, _ in _columns(con, "old", "remote_subtasks")}
+    ):
+        not_behind = " AND ".join(
+            f"{said} >= {held}" for said, held in zip(spend("p."), spend("m."))
+        )
+        con.execute(
+            'INSERT OR IGNORE INTO temp."_whole_accounts" WITH RECURSIVE above(root, id) AS ('
+            'SELECT "parent_task_id", "parent_task_id" FROM old."remote_subtasks"'
+            ' WHERE "parent_task_id" IS NOT NULL'
+            ' UNION SELECT a.root, m."parent_task_id" FROM above a'
+            ' JOIN main."task_history" m ON m."id" = a.id'
+            ' WHERE COALESCE(m."parent_task_id", \'\') != \'\')'
+            ' SELECT t."id" FROM main."task_history" t'
+            ' WHERE t."id" IN (SELECT root FROM above) AND t."id" NOT IN ('
+            'SELECT a.root FROM above a LEFT JOIN main."task_history" m ON m."id" = a.id'
+            f" WHERE a.id IN ({SELF_CHARGED}) OR NOT EXISTS ("
+            'SELECT 1 FROM old."task_history" p WHERE p."id" = m."id"'
+            f' AND p."timestamp" = m."timestamp" AND {not_behind}))'
+        )
+    return ' AND o."parent_task_id" IN (SELECT id FROM temp."_whole_accounts")'
+
+
+def raise_spend(con: sqlite3.Connection, schema: str, table: str, only: str = "") -> int:
+    """Raise what the task rows of ``main`` say their tasks cost to what another table says.
+
+    A finished task's row is charged on by the machine it ran on (a side
+    call that ends after its task, each further call of a day's row of
+    the office's spend), so of two rows of one task the one that says
+    more was read later.  Each of ``tokens``, ``cost`` and ``steps`` is
+    raised to the larger value and none is lowered: a value that is not
+    behind stays as it is stored.  The split by model
+    (``model_costs``) comes with them from a row that is behind in none
+    of the three, as the web app takes a machine's split of a remote
+    sub-agent's spend (``persistence._charge_remote_subtask``).  Two rows
+    are of one task where they began at the same moment (a row keeps its
+    ``timestamp`` wherever it is copied): under a reused id they are two
+    tasks.  A database from before one of the columns has nothing to
+    raise, or to raise from.
+
+    Args:
+        con: Connection to the database, the other table attached.
+        schema: The schema of the other table.
+        table: The other table: a row per task with its ``id``, its
+            ``timestamp`` and the three columns, and ``model_costs``
+            where it says the split.
+        only: SQL led by ``AND`` that the row ``t`` of ``main`` and the
+            row ``d`` of the other table must meet; empty for every task.
+
+    Returns:
+        The number of task rows raised.
+    """
+    mine = {name for name, _, _ in _columns(con, "main", "task_history")}
+    theirs = {name for name, _, _ in _columns(con, schema, table)}
+    if not {"id", "timestamp", *SPEND_COLUMNS} <= mine & theirs:
+        return 0
+    ahead = " OR ".join(f"{said} > {held}" for said, held in zip(spend("d."), spend("t.")))
+    split = 'd."model_costs"' if "model_costs" in theirs else "''"
+    # CROSS JOIN pins the loop order: one seek per row of the other table.
+    said_more = con.execute(
+        f"SELECT {', '.join(spend('d.'))}, {split}, t.rowid"
+        f' FROM {quote(schema)}.{quote(table)} d CROSS JOIN main."task_history" t'
+        f' ON t."id" = d."id" WHERE t."timestamp" = d."timestamp" AND ({ahead}){only}'
+    ).fetchall()
+    # The parameters are a row of *said_more*; every expression reads the row as it was.
+    held = spend("")
+    assignments = [
+        f"{quote(column)} = CASE WHEN ?{n + 1} > {held[n]} THEN ?{n + 1} ELSE {quote(column)} END"
+        for n, column in enumerate(SPEND_COLUMNS)
+    ]
+    if "model_costs" in mine:
+        behind_in_none = " AND ".join(f"?{n + 1} >= {held[n]}" for n in range(len(held)))
+        assignments.append(
+            f'"model_costs" = CASE WHEN ?4 != \'\' AND {behind_in_none}'
+            ' THEN ?4 ELSE "model_costs" END'
+        )
+    con.executemany(
+        f'UPDATE main."task_history" SET {", ".join(assignments)} WHERE rowid = ?5', said_more
+    )
+    return len(said_more)
 
 
 def carry_over_chat_column(con: sqlite3.Connection, column: str, unset: str) -> int:
@@ -1254,12 +1440,34 @@ def carry_over(old_database: str, new_database: str) -> tuple[int, int, int]:
                     raised += lifted
                 for column, unset in CARRIED_CHAT_COLUMNS.items():
                     inserted += carry_over_chat_column(con, column, unset)
+                note_self_charged(con)
+                raised += raise_spend(
+                    con, "old", "task_history", f' AND t."id" NOT IN ({SELF_CHARGED})'
+                )
                 deleted = apply_deletions(con)
                 added, lifted = carry_over_shares(con)
                 inserted += added
                 raised += lifted
                 carry_over_chat_owners(con)
                 inserted += carry_over_write_requests(con)
+                # The old machine's account of its tasks' sub-agents on other
+                # machines, for the tasks that are there once the deletions
+                # are carried out: a record with the whole chain it charges,
+                # and a row's late charges, its own list, for a row the new
+                # database holds none of and its daemon does not charge on.
+                if all(
+                    "timestamp" in {name for name, _, _ in _columns(con, schema, "task_history")}
+                    for schema in ("main", "old")
+                ):
+                    inserted += carry_over_table(
+                        con, "remote_subtasks", ("task_id",), note_whole_accounts(con),
+                        raise_numbers=False,
+                    )[0]
+                    inserted += carry_over_table(
+                        con, "remote_charges", ("parent_task_id",),
+                        PARENT_IS_THERE + f' AND o."parent_task_id" NOT IN ({SELF_CHARGED})',
+                        raise_numbers=False,
+                    )[0]
         finally:
             con.execute("DETACH DATABASE old")
     finally:

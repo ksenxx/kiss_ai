@@ -431,20 +431,21 @@ def _open_file(page: Page, received: list[str], name: str) -> dict[str, Any]:
     seen = received_so_far(page, received)
     page.locator("#explorer-tree .explorer-row.is-file", has_text=name).click(timeout=PAGE_MS)
     await_frame(page, received, "fileContent", seen, name=name)
-    # The Explorer is an app in a content tab of its own: the view awaited is the file's.
+    # The Explorer is an app of the side panel and has no content tab: the one view beside
+    # the chat is the file's.
     expect(
-        page.locator("body.content-pane-open .content-tab-view:not(.kapp-tab-view):visible")
+        page.locator("body.content-pane-open .content-tab-view:visible")
     ).to_be_visible(timeout=PAGE_MS)
     return _chat(page)
 
 
 def _close_file(page: Page) -> dict[str, Any]:
-    """Close the content tabs beside the chat (the file's and the Explorer app's) with their
-    close buttons and return the chat once their pane has gone and the chat has settled.
-    Closing a tab is the page's alone (``PAGE_MS``): it asks its daemon nothing."""
-    closes = page.locator("#content-tab-list .chat-tab-close")
-    for _ in range(closes.count()):
-        closes.first.click()
+    """Close the content tab beside the chat, the file's, with its close button and return
+    the chat once the tab's pane has gone and the chat has settled.  The Explorer stays open
+    in the side panel: it has no tab to close.  Closing a tab is the page's alone
+    (``PAGE_MS``): it asks its daemon nothing."""
+    # A locator's click is strict: a second content tab would fail it.
+    page.locator("#content-tab-list .chat-tab-close").click()
     expect(page.locator("body.content-pane-open")).to_have_count(0, timeout=PAGE_MS)
     return _chat(page)
 

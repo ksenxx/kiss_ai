@@ -52,13 +52,14 @@ from concurrent.futures import wait
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
+from types import CodeType
 from typing import Any
 
 import pytest
 from websockets.sync.connection import Connection
 
 from kiss.agents.seas.machine import machine_sea
-from kiss.agents.sorcar import machine_inbox
+from kiss.agents.sorcar import machine_channel, machine_inbox
 from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar.local_endpoint import (
     LocalEndpoint,
@@ -66,6 +67,7 @@ from kiss.agents.sorcar.local_endpoint import (
     read_endpoint,
     write_endpoint,
 )
+from kiss.core import pqc, tls_certs
 from kiss.core.config import remote_url_file
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.utils import atomic_write_text
@@ -310,6 +312,244 @@ def test_machines_added_one_after_the_other_all_reach_each_other(daemon: Daemons
     there = _name_there()
     assert _machines_at("b") == {there: (a.url, "reachable"), "c": (c.url, "reachable")}
     assert _machines_at("c") == {there: (a.url, "reachable"), "b": (b.url, "reachable")}
+
+
+def _act_at(daemon: RemoteDaemon, action: str, name: str, **fields: str) -> str:
+    """Do the ``machineAction`` *action* on the machine *name* on the daemon's own page.
+
+    Returns:
+        What the page is told that the action did; empty when it is told nothing more.
+    """
+    with _page(daemon) as page:
+        page.send(json.dumps({"type": "machineAction", "action": action, "name": name, **fields}))
+        done = next(event for event in _events(page, "machines") if event["action"] == action)
+    assert not done["error"], done
+    return str(done.get("info") or "")
+
+
+def _add_at(daemon: RemoteDaemon, name: str, other: RemoteDaemon) -> str:
+    """Add the machine *other* as *name* on the daemon's own page; return what the page is told."""
+    return _act_at(daemon, "add", name, address=other.url, machinePassword=PASSWORD)
+
+
+def _reached_from(name: str) -> dict[str, str]:
+    """Ask the machine *name* how each machine registered on it answers it, by its address."""
+    return dict(_machines_at(name).values())
+
+
+def _reaches(name: str, urls: set[str]) -> bool:
+    """Whether the machines registered on the machine *name* are those at *urls*, and answer it."""
+    return _reached_from(name) == dict.fromkeys(urls, "reachable")
+
+
+def _queues_nothing(daemon: RemoteDaemon) -> bool:
+    """Whether the registry in the daemon's home queues no card for any of its machines."""
+    try:
+        registry = json.loads((daemon.home / mach.MACHINES_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # the daemon is writing it
+        return False
+    return not registry.get("introductions")
+
+
+def _spreads(local: dict[str, Any]) -> bool:
+    """Whether ``_send_cards`` is about to ask a machine to tell the cards to its machines."""
+    return bool(local["spread"])
+
+
+def _registers_theirs(local: dict[str, Any]) -> bool:
+    """Whether ``register_cards`` is about to register the machines of a machine that was added."""
+    return not local["tell"]
+
+
+def _told_at_last(daemon: RemoteDaemon, key: str) -> bool:
+    """Dial the machines that A owes cards once more; whether the daemon's registry holds *key*."""
+    mach.tell_owed()
+    return _knows(daemon, key)
+
+
+@pytest.mark.parametrize(
+    "over_ssh", [False, pytest.param(True, marks=needs_sshd)], ids=["by password", "over ssh"],
+)
+def test_adding_a_machine_adds_its_machines_here_and_this_machine_there(
+    daemon: Daemons, sshd: Sshds, over_ssh: bool,
+) -> None:
+    """A has D and B has C: A adds B, and each machine of one side has every one of the other.
+
+    B's reply names C.  A registers C, asks B to tell C the cards of A and of D, which B does
+    once it has answered, and names C to D.  A machine that dialled one of the other side
+    before that one was told is dialled anew a moment later: all of them reach each other.
+    """
+    a, b, c, d = daemon("a"), daemon("b"), daemon("c"), daemon("d")
+    of_d = mach.add_and_introduce("d", d.url, PASSWORD).machine
+    assert "Added c:" in _add_at(b, "c", c)
+
+    address = sshd(b.home).login if over_ssh else b.url
+    added = mach.add_and_introduce("b", address, "" if over_ssh else PASSWORD)
+
+    assert (added.introduced, added.queued, added.mesh, added.mesh_error) == (["d"], [], ["c"], "")
+    assert mach.added_summary(added) == (
+        f"Added b: dialled at {b.url}, key {added.machine.fingerprint()}. Introduced to d. "
+        "Also added the machines registered there: c."
+    )
+    assert [(m.name, m.url) for m in mach.load_machines()] == [
+        ("d", d.url), ("b", b.url), ("c", c.url),
+    ]
+    assert wait_for(partial(_knows, c, mach.own_card()["key"]), ANSWER_SECONDS)
+    assert wait_for(partial(_knows, c, of_d.key), ANSWER_SECONDS)
+    everyone = {a.url, b.url, c.url, d.url}
+    for name, machine in (("b", b), ("c", c), ("d", d)):
+        reached = wait_for(partial(_reaches, name, everyone - {machine.url}), ANSWER_SECONDS)
+        assert reached, (name, _reached_from(name))
+    assert mach.queued_introductions() == {}
+    assert wait_for(partial(_queues_nothing, b), ANSWER_SECONDS), "B queues cards that C took"
+
+
+def test_machines_that_find_no_room_here_are_added_by_adding_their_machine_again(
+    daemon: Daemons, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A has room for one machine and adds B, which has C: B is added alone, then with C.
+
+    A registers the machines of B before it asks B to tell them: without room for C it asks
+    nothing, and C does not hear of A.  B's reply names C each time, so the second add, with
+    room for C, ends what the first one began.  A's daemon does not run: nobody registers C
+    for A meanwhile.
+    """
+    b, c = daemon("b"), daemon("c")
+    assert "Added c:" in _add_at(b, "c", c)
+    monkeypatch.setattr(mach, "MAX_MACHINES", 1)
+
+    alone = mach.add_and_introduce("b", b.url, PASSWORD)
+
+    full = "the machine registry is full (1 machines): remove a machine that is no longer used"
+    assert (alone.mesh, alone.mesh_error) == ([], full)
+    assert mach.added_summary(alone) == (
+        f"Added b: dialled at {b.url}, key {alone.machine.fingerprint()}. Its machines and the "
+        f"machines registered here were not all introduced to each other: {full}. "
+        "Add b again to finish."
+    )
+    assert [m.name for m in mach.load_machines()] == ["b"]
+    assert not _knows(c, mach.own_card()["key"])
+    monkeypatch.setattr(mach, "MAX_MACHINES", 2)
+
+    again = mach.add_and_introduce("b", b.url, PASSWORD)
+
+    assert (again.mesh, again.mesh_error) == (["c"], "")
+    assert wait_for(partial(_knows, c, mach.own_card()["key"]), ANSWER_SECONDS)
+    assert _reached_from("c")[b.url] == "reachable"
+
+
+def test_a_machine_that_stops_before_it_tells_its_machines_tells_them_when_added_again(
+    daemon: Daemons,
+) -> None:
+    """B, which has C, stops before A asks it to tell C: C hears of A and D once B is added again.
+
+    A has registered C by then, and tells D about it.  B does not answer: C is told about
+    neither A nor D, and the user is told to add B again.  B, started again, names its
+    machines once more, A asks it once more, and it tells C.
+    """
+    b, c, d = daemon("b"), daemon("c"), daemon("d")
+    of_d = mach.add_and_introduce("d", d.url, PASSWORD).machine
+    assert "Added c:" in _add_at(b, "c", c)
+    with Pause(mach._send_cards.__code__, _spreads) as held:
+        add = _start(partial(mach.add_and_introduce, "b", b.url, PASSWORD))
+        assert held.paused.wait(ANSWER_SECONDS), "B was not asked to tell its machines"
+        b.stop()
+        held.release()
+        added = add.result(ANSWER_SECONDS)
+
+    assert (added.introduced, added.mesh) == (["d"], ["c"])
+    assert added.mesh_error.startswith(f"b ({b.url}) "), added.mesh_error
+    assert mach.added_summary(added).endswith(f"{added.mesh_error}. Add b again to finish.")
+    assert [m.name for m in mach.load_machines()] == ["d", "b", "c"]
+    assert mach.queued_introductions() == {}  # D was told about C
+    assert not _knows(c, mach.own_card()["key"]) and not _knows(c, of_d.key)
+
+    daemon("b", port=b.port)  # B is back: the same home, where it listened
+    again = mach.add_and_introduce("b", b.url, PASSWORD)
+
+    assert (again.mesh, again.mesh_error) == ([], "")
+    assert wait_for(partial(_knows, c, mach.own_card()["key"]), ANSWER_SECONDS)
+    assert wait_for(partial(_knows, c, of_d.key), ANSWER_SECONDS)
+
+
+def test_adding_a_machine_again_joins_the_machines_that_both_sides_have(daemon: Daemons) -> None:
+    """A has B, C and D, which all have each other; C and D remove each other; A adds B again.
+
+    B names C and D, which A has: A registers nobody, names each of the two to the other, and
+    asks B to do the same.  An add joins everything registered here with everything registered
+    there, whatever an earlier add or a removal left apart.  A's daemon starts once C and D
+    are apart: one that ran during the adds could name them to each other after the removal,
+    with a card that was queued when it dialled.
+    """
+    b, c, d = daemon("b"), daemon("c"), daemon("d")
+    mach.add_and_introduce("b", b.url, PASSWORD)
+    of_c = mach.add_and_introduce("c", c.url, PASSWORD).machine
+    of_d = mach.add_and_introduce("d", d.url, PASSWORD).machine
+    assert _act_at(c, "remove", "d") == ""  # D answered that it forgot C
+    assert not _knows(c, of_d.key) and not _knows(d, of_c.key)
+    a = daemon("a")
+
+    again = mach.add_and_introduce("b", b.url, PASSWORD)
+
+    assert (again.introduced, again.mesh, again.mesh_error) == (["c", "d"], [], "")
+    everyone = {a.url, b.url, c.url, d.url}
+    for name, machine in (("b", b), ("c", c), ("d", d)):
+        reached = wait_for(partial(_reaches, name, everyone - {machine.url}), ANSWER_SECONDS)
+        assert reached, (name, _reached_from(name))
+
+
+@pytest.mark.parametrize(
+    ("code", "matching"),
+    [(mach.register_cards.__code__, _registers_theirs), (mach._send_cards.__code__, _spreads)],
+    ids=["before its machines are registered here", "before it is asked to tell its machines"],
+)
+def test_a_machine_added_while_another_one_brings_its_machines_has_them_and_they_have_it(
+    daemon: Daemons, code: CodeType, matching: Callable[[dict[str, Any]], bool],
+) -> None:
+    """A adds B, which has C, and adds Z meanwhile: Z and C have each other in the end.
+
+    Z is registered before A has registered C: A reads its machines once C is registered,
+    names C to Z, and has B tell C about Z.  Or Z is registered after A has read them: the
+    add of Z names C to it, and queues its card for C, which takes no link of A's until B
+    has told it about A.
+    """
+    b, c, z = daemon("b"), daemon("c"), daemon("z")
+    assert "Added c:" in _add_at(b, "c", c)
+    with Pause(code, matching) as held:
+        add = _start(partial(mach.add_and_introduce, "b", b.url, PASSWORD))
+        assert held.paused.wait(ANSWER_SECONDS), "the add of B was not held"
+        of_z = mach.add_and_introduce("z", z.url, PASSWORD).machine
+        held.release()
+        added = add.result(ANSWER_SECONDS)
+
+    assert (added.mesh, added.mesh_error) == (["c"], "")
+    of_c = mach.find_machine("c")
+    assert of_c is not None
+    assert wait_for(partial(_knows, z, of_c.key), ANSWER_SECONDS)
+    assert wait_for(partial(_told_at_last, c, of_z.key), ANSWER_SECONDS)
+
+
+def test_cards_named_once_more_as_a_side_of_an_add_are_owed_to_the_other_machines(
+    daemon: Daemons,
+) -> None:
+    """A has B and D.  B's card, named to A as one side of an add, is owed to D, which is told.
+
+    Every card names a machine that A has: the registry is written for the queue alone.  B is
+    owed nothing, the card being its own, and neither is a key that no machine here has.  A's
+    own card, which the other side names when it has A under another name, is owed to nobody.
+    """
+    b, d = daemon("b"), daemon("d")
+    of_b = mach.add_and_introduce("b", b.url, PASSWORD).machine
+    of_d = mach.add_and_introduce("d", d.url, PASSWORD).machine
+    card = mach.card_of(of_b)
+
+    told = [of_d.key, of_b.key, "the key of no machine"]
+    assert mach.register_cards([card, mach.own_card()], tell=told) == []
+
+    assert mach.queued_introductions() == {of_d.key: [mach.checked_card(card)]}  # as it was read
+    mach.tell_owed()
+    assert mach.queued_introductions() == {}
+    assert _machines_at("d")["b"] == (b.url, "reachable")
 
 
 def _probe(tmp_path: Path, name: str, daemons: str, **args: str) -> dict[str, Any]:
@@ -870,27 +1110,168 @@ def test_the_pin_of_a_name_given_to_another_machine_outlives_the_removal_of_the_
 
 
 @needs_sshd
-def test_a_machine_that_cannot_be_dialled_is_added_and_the_user_is_sent_to_its_tunnel(
-    daemon: Daemons, sshd: Sshds,
+def test_a_machine_that_cannot_be_dialled_is_given_no_address_until_it_answers_at_one(
+    daemon: Daemons, sshd: Sshds, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The login works, the daemon listens where this machine cannot dial it: the add says so."""
+    """The login works, the daemon listens where this machine cannot dial it: the add says so.
+
+    The machine is registered by its key and its login, here and on the machine that was
+    added before: neither is given the address that did not answer.  Its tunnel comes up
+    (a name of its daemon, as above) and it is added again: both dial it there.
+    """
     addresses = sorted(_get_local_ips())
     if not addresses:
         pytest.skip("this host has no LAN address")
     b = daemon("b")  # listens on 127.0.0.1 alone
+    # C starts with the environment of this process, so this is its trust store too.
+    monkeypatch.setenv("SSL_CERT_FILE", str(b.home / "tls" / "ca.pem"))
+    c = daemon("c")
+    mach.add_and_introduce("c", c.url, PASSWORD)
     server = sshd(b.home, host=addresses[0])
 
     told = _refusal("far", server.login)
 
     url = f"https://{addresses[0]}:{b.port}"
-    [machine] = mach.load_machines()
-    assert machine == mach.Machine(name="far", url=url, ssh=server.login, key=machine.key)
+    [far] = [machine for machine in mach.load_machines() if machine.name == "far"]
+    assert far == mach.Machine(name="far", ssh=server.login, key=far.key)
+    assert not far.cert_file().exists()
     assert re.fullmatch(
         "far is added, but its daemon answered the enrolment and cannot be dialled at "
         rf"{re.escape(url)} \(.+\)\. Turn on a tunnel on that machine \(in its Settings\) and "
-        rf"add it again\. Added far: dialled at {re.escape(url)}, key {machine.fingerprint()}\.",
+        rf"add it again\. Registered far without an address, key {far.fingerprint()}\. "
+        r"Introduced to c\.",
         told,
     ), told
+    assert _machines_at("c")["far"][0] == ""
+    tunnel = f"https://localhost:{b.port}"
+    _publish_tunnel(b, tunnel)
+
+    added = mach.add_and_introduce("far", server.login)
+
+    assert (added.machine.url, added.introduced) == (tunnel, ["c"])
+    assert mach.added_summary(added).startswith(f"Added far: dialled at {tunnel}, key ")
+    assert _machines_at("c")["far"] == (tunnel, "reachable")
+
+
+def test_a_machine_that_got_a_tunnel_is_dialled_there_by_a_machine_that_is_told_what_it_signed(
+    daemon: Daemons, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B got a tunnel after A added B and C.  A adds B again: C dials B at its tunnel as well.
+
+    C holds the address that B had.  A passes on the card that B signed, and C takes B's
+    word for where it is.  As above, the tunnel URL is a name of B's daemon itself.
+    """
+    b = daemon("b")
+    # C starts with the environment of this process, so this is its trust store too.
+    monkeypatch.setenv("SSL_CERT_FILE", str(b.home / "tls" / "ca.pem"))
+    c = daemon("c")
+    mach.add_and_introduce("b", b.url, PASSWORD)
+    mach.add_and_introduce("c", c.url, PASSWORD)
+    assert _machines_at("c")["b"] == (b.url, "reachable")
+    tunnel = f"https://localhost:{b.port}"
+    _publish_tunnel(b, tunnel)
+
+    again = mach.add_and_introduce("b", b.url, PASSWORD)
+
+    assert (again.machine.url, again.introduced) == (tunnel, ["c"])
+    assert _machines_at("c")["b"] == (tunnel, "reachable")
+
+
+def test_a_machine_tells_the_machines_registered_on_it_where_its_tunnel_is(
+    daemon: Daemons, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A's daemon got a tunnel after A added B.  A announces it: B dials A there, with no add.
+
+    As above, the tunnel URL is a name of A's daemon itself, and B's trust store is the
+    certificate authority of A's daemon.  Without a tunnel, or a machine to tell, A
+    announces nothing: B keeps the address it was told when A added it.
+    """
+    a = daemon("a")  # "a" is the home of this process
+    # B starts with the environment of this process, so this is its trust store too.
+    monkeypatch.setenv("SSL_CERT_FILE", str(a.home / "tls" / "ca.pem"))
+    b = daemon("b")
+    there = _name_there()
+    assert mach.announce() == []
+    mach.add_and_introduce("b", b.url, PASSWORD)
+    assert mach.announce() == []
+    assert _machines_at("b") == {there: (a.url, "reachable")}
+    tunnel = f"https://localhost:{a.port}"
+    _publish_tunnel(a, tunnel)
+
+    assert mach.announce() == ["b"]
+
+    assert _machines_at("b") == {there: (tunnel, "reachable")}
+    # Nothing is pinned for a tunnel: B's trust store verifies it.
+    assert not (b.home / mach.MACHINE_CERTS_DIR / f"{there}.pem").exists()
+
+
+def _signed_card(
+    key: pqc.SignKey, url: str, at: str, signer: pqc.SignKey | None = None,
+) -> dict[str, str]:
+    """Return the card that the machine of *key* made at *at* for its tunnel *url*.
+
+    Signed as ``own_card`` signs one; by *signer* instead, when given: a card that the
+    machine did not sign.
+    """
+    signature = pqc.sign(signer or key, mach._signed_part(at, url), mach.CARD_CONTEXT)
+    return {
+        "name": "m", "url": url, "key": machine_channel.encoded(key.public), "at": at,
+        "sig": machine_channel.encoded(signature),
+    }
+
+
+def test_a_registered_address_changes_on_the_word_of_its_machine_alone(tmp_path: Path) -> None:
+    """What a machine signed moves it, whoever tells it; nothing else that is told does."""
+    key = pqc.new_sign_key()
+    first, second, third = (f"https://{name}.example" for name in ("one", "two", "three"))
+    assert mach.register_cards([_signed_card(key, first, "100")]) == ["m"]
+    newer = _signed_card(key, second, "200")
+
+    assert mach.register_cards([newer]) == []
+
+    [machine] = mach.load_machines()
+    assert (machine.url, machine.at) == (second, "200")
+    assert mach.card_of(machine) == newer  # passed on as the machine signed it
+    tls_certs.ensure_local_ca(tmp_path)
+    pem = (tmp_path / tls_certs.CA_CERT_FILE).read_text()
+    for told in (
+        _signed_card(key, first, "100"),  # what it signed before, told once more
+        {**_signed_card(key, second, "300"), "url": third},  # not the address it signed
+        _signed_card(key, f"{third} ", "300"),  # not signed in the spelling that is registered
+        {**_signed_card(key, third, "150"), "at": "300"},  # made to look newer
+        {**_signed_card(key, third, "300"), "cert": pem},  # a certificate: no card it signs
+        _signed_card(key, third, "300", signer=pqc.new_sign_key()),  # signed by another key
+        {"name": "m", "url": third, "key": newer["key"]},  # not signed
+    ):
+        assert mach.register_cards([told]) == []
+        [machine] = mach.load_machines()
+        assert mach.card_of(machine) == newer, told
+    # The machine itself, on a link that proved its key, is asked for no signature.
+    own = {"name": "m", "url": third, "key": newer["key"], "at": "50", "cert": pem}
+    assert mach.register_cards([], sender=own) == []
+    # The entry as it was read before: its signature is not of an address with that pin.
+    assert mach.card_of(machine) == {"name": "m", "url": second, "key": newer["key"], "cert": pem}
+    [machine] = mach.load_machines()
+    assert (machine.url, machine.at, machine.sig) == (third, "50", "")
+    # A machine that gave no address takes one from any card.  When it spoke last stays
+    # as it is: a card that it signed before then does not move it, a later one does.
+    quiet = pqc.new_sign_key()
+    mute = {"name": "q", "key": machine_channel.encoded(quiet.public), "at": "100"}
+    assert mach.register_cards([], sender=mute) == ["q"]
+    assert mach.register_cards([{"name": "q", "url": first, "key": mute["key"]}]) == []
+    assert mach.register_cards([_signed_card(quiet, second, "90")]) == []
+    machine = mach.load_machines()[1]
+    assert (machine.url, machine.at, machine.sig) == (first, "100", "")
+    later = {**_signed_card(quiet, second, "110"), "name": "q"}
+    assert mach.register_cards([later]) == []
+    assert mach.card_of(mach.load_machines()[1]) == later
+    for odd, refusal in (
+        ({**newer, "at": "soon"}, "does not say in digits when it was made"),
+        ({**newer, "at": 300}, "holds something that is not text"),
+        ({**newer, "sig": "A" * (mach.SIG_MAX_CHARS + 1)}, "is too long"),
+    ):
+        with pytest.raises(mach.MachineError, match=refusal):
+            mach.register_cards([odd])
 
 
 def _killed(daemon: RemoteDaemon, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1006,13 +1387,14 @@ def _answer(inbox: Path, reply: str, over: threading.Event) -> None:
     ("[1, 2]", NOT_A_DAEMON),
     ('{"card": CARD, "port": "x"}', NOT_A_DAEMON),
     ('{"card": CARD, "tunnel": "", "port": 65536}', NOT_A_DAEMON),
+    ('{"card": CARD, "tunnel": "", "port": 1, "peers": "all"}', NOT_A_DAEMON),
     (
         '{"card": CARD, "tunnel": "", "port": 0}',
         "{ssh} did not say where its Sorcar daemon is dialled",
     ),
 ], ids=[
     "no json", "no object", "a port that is no number", "a port that no daemon listens on",
-    "neither a tunnel nor a port",
+    "machines of its own that are no list", "neither a tunnel nor a port",
 ])
 def test_an_add_over_ssh_that_is_answered_with_no_reply_of_a_daemon_registers_nothing(
     daemon: Daemons, sshd: Sshds, reply: str, told: str,

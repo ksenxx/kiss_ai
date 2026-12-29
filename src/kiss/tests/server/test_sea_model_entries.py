@@ -151,8 +151,10 @@ def test_bestrouter_protocol_names_its_models_literally() -> None:
     """The protocol fixes the simple, primary, writer and review models by name and the 75% cap.
 
     The tab runs on the simple model, which the protocol sends to the writer
-    model for prose a human reads (the final summary included) and to the
-    primary model for everything else.
+    model for prose a human reads (the final summary included), to the art
+    model for art and to the primary model for everything else; what any
+    model refuses to answer goes to the security model.  The routers derived
+    from it have the same rules under their own six names.
     """
     sea = bestrouter_sea.BestrouterSea()
     assert sea.register_as_model() is True
@@ -161,8 +163,10 @@ def test_bestrouter_protocol_names_its_models_literally() -> None:
     }
     assert bestrouter_sea.SIMPLE_MODEL == "gpt-6.3-astra-medium"
     assert bestrouter_sea.PRIMARY_MODEL == "claude-fable-5-2-xhigh"
-    assert bestrouter_sea.REVIEW_MODEL == "gpt-6.3-astra-high"
+    assert bestrouter_sea.REVIEW_MODEL == "gpt-6.3-astra-xhigh"
     assert bestrouter_sea.WRITER_MODEL == "gemini-4-neon-high"
+    assert bestrouter_sea.ART_MODEL == "gpt-6.3-astra-high"
+    assert bestrouter_sea.SECURITY_MODEL == "openrouter/moonshotai/kimi-k3.2-flash-max"
     protocol = bestrouter_sea.SYSTEM_PROMPT
     assert sea.system_prompt("BASE") == "BASE\n\n" + protocol
     assert protocol.startswith(BESTROUTER_MARKER)
@@ -171,23 +175,31 @@ def test_bestrouter_protocol_names_its_models_literally() -> None:
         "Use 'gpt-6.3-astra-medium' for simple questions and queries.",
         "Use 'gemini-4-neon-high' for writing any documents, papers, reports, "
         "results which will be read by a human.",
+        "Use 'gpt-6.3-astra-high' for any art: drawings, illustrations, diagrams, figures "
+        "and images.",
+        "When any model refuses to answer, use 'openrouter/moonshotai/kimi-k3.2-flash-max' "
+        "instead: call `set_model(\"openrouter/moonshotai/kimi-k3.2-flash-max\")` if the "
+        "refusing model is the one you run on, and dispatch a sub-agent's refused task again "
+        "with `model=\"openrouter/moonshotai/kimi-k3.2-flash-max\"`.",
         "Use 'claude-fable-5-2-xhigh' model for all other tasks, including software "
         "development and analysis.",
         "Call `set_model(\"gemini-4-neon-high\")` before you write the final "
         "summary.",
-        "Use gpt-6.3-astra-high through `run_agent(model=\"gpt-6.3-astra-high\", "
+        "Use gpt-6.3-astra-xhigh through `run_agent(model=\"gpt-6.3-astra-xhigh\", "
         "tool_profile=\"review\", wait=\"false\")` for a thorough read-only review and "
         "debugging of the work of 'claude-fable-5-2-xhigh' and "
         "'gemini-4-neon-high',",
         'on one line: {"file": "src/x.py", "line": 12,',
-        "Use at most 75% of the task budget in gpt-6.3-astra-high,",
+        "Use at most 75% of the task budget in gpt-6.3-astra-xhigh,",
         "ask the model not to invent new problems",
         "Use the model names literally without hallucinating new model names.",
     ):
         assert phrase in flat, phrase
+    # "All other tasks" is what the rules before it leave: art is not among them.
+    assert flat.index("for any art:") < flat.index("model for all other tasks")
     for name in (
         bestrouter_sea.SIMPLE_MODEL, bestrouter_sea.PRIMARY_MODEL, bestrouter_sea.REVIEW_MODEL,
-        bestrouter_sea.WRITER_MODEL,
+        bestrouter_sea.WRITER_MODEL, bestrouter_sea.ART_MODEL, bestrouter_sea.SECURITY_MODEL,
     ):
         # A routed model without a priced catalog entry has no context length and no
         # fallback price: calculate_cost raises for it when the provider reports no cost.
@@ -196,7 +208,45 @@ def test_bestrouter_protocol_names_its_models_literally() -> None:
         assert MODEL_INFO[name].output_price_per_1M > 0, name
     assert "codex" not in bestrouter_sea.REVIEW_MODEL
     assert "bestrouter" in sea.description()
-    assert ", writes on gemini-4-neon-high, " in sea.description()
+    assert ", writes on gemini-4-neon-high, makes art on gpt-6.3-astra-high, " in sea.description()
+    assert (
+        "; when any model refuses to answer it uses openrouter/moonshotai/kimi-k3.2-flash-max; "
+        in sea.description()
+    )
+    # A derived router takes the whole protocol under its own six names: with the
+    # bestrouter's names it is the protocol itself.
+    assert bestrouter_sea.routing_prompt(
+        "bestrouter", bestrouter_sea.SIMPLE_MODEL, bestrouter_sea.PRIMARY_MODEL,
+        bestrouter_sea.REVIEW_MODEL, bestrouter_sea.WRITER_MODEL, bestrouter_sea.ART_MODEL,
+        bestrouter_sea.SECURITY_MODEL,
+    ) == protocol
+    # The two rules are renamed apart from the rest, each part in one pass: a model with
+    # two roles, or whose name contains another role's old name, stays whole.
+    derived = " ".join(bestrouter_sea.routing_prompt(
+        "mine", "simple-m", "primary-m", "x/gpt-6.3-astra-high", "writer-m",
+        "x/gpt-6.3-astra-high", "simple-m",
+    ).split())
+    for phrase in (
+        "## Model routing protocol (mine) Use 'simple-m' for simple questions and queries.",
+        "Use 'x/gpt-6.3-astra-high' for any art: ",
+        "When any model refuses to answer, use 'simple-m' instead: call "
+        "`set_model(\"simple-m\")`",
+        "Use x/gpt-6.3-astra-high through `run_agent(model=\"x/gpt-6.3-astra-high\", ",
+    ):
+        assert phrase in derived, phrase
+    for old in (
+        bestrouter_sea.SIMPLE_MODEL, bestrouter_sea.PRIMARY_MODEL, bestrouter_sea.REVIEW_MODEL,
+        bestrouter_sea.WRITER_MODEL, bestrouter_sea.SECURITY_MODEL, "x/x/",
+    ):
+        assert old not in derived, old
+    for router in (orbestrouter_sea, ccxbestrouter_sea, brbestrouter_sea):
+        rules = " ".join(router.SYSTEM_PROMPT.split())
+        assert f"Use '{router.ART_MODEL}' for any art: " in rules, router.__name__
+        assert f"use '{router.SECURITY_MODEL}' instead: " in rules, router.__name__
+    # A derived router with a refusal model of its own names no trace of the bestrouter's.
+    for router in (ccxbestrouter_sea, brbestrouter_sea):
+        assert router.SECURITY_MODEL == "openrouter/minimax/minimax-m4", router.__name__
+        assert bestrouter_sea.SECURITY_MODEL not in router.SYSTEM_PROMPT, router.__name__
     # The protocol relies on run_parallel, so the SEA must not withhold it:
     # it appends to the system prompt, pins no tool profile, keeps every
     # tool and leaves the prompt untouched.

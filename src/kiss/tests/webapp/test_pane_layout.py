@@ -15,6 +15,16 @@ open) and the side panel.
   which stays where it is and in use.  In a window too narrow for what
   the panes want, the other panes give room back and the chat keeps its
   least width.
+* The "_" before the expand button of the side panel's first row
+  collapses the panel to the Apps icon at the end of the strip along
+  the top of the window, and the icon brings it back.  The content
+  pane has the panel's room meanwhile, the chat while no file is open.
+  The panel stays collapsed across a reload, and the app it showed is
+  open in it when it is back.
+* The content pane that fills the window leaves the side panel its
+  column: the panel stands beside it at the window's end, in use, its
+  handle between the two, and collapses to the Apps icon and comes
+  back there as it does among the panes.
 * The handle on the edge of a pane that faces the chat sizes the pane:
   a drag or the Left and Right arrow keys move that one boundary, so
   the pane takes from (or gives to) the pane across the handle and the
@@ -78,6 +88,7 @@ from kiss.tests.webapp.test_history_failed_red_cross import (
     received_so_far,
     start_task,
 )
+from kiss.tests.webapp.test_meta_panel_sections import _let_the_composer_take_the_keyboard
 from kiss.tests.webapp.test_workspace_sections import (
     _explorer_row,
     _open_page,
@@ -105,24 +116,25 @@ def _blend_over(page) -> None:
 def _open_file(page, name: str = "feature.txt") -> None:
     """Open *name* from the Explorer: a text file lands in the editor
     (Monaco, or the plain fallback), a Markdown file in its preview
-    frame; both mount asynchronously."""
+    frame; both mount asynchronously.  The Explorer opens in the side
+    panel, in the place of the Apps grid, and stays open there: the
+    content pane holds the file tabs alone."""
     _show_view(page, "explorer")
     page.wait_for_selector(".explorer-row.is-file", timeout=15000)
     _explorer_row(page, name).click()
     page.wait_for_selector("body.content-pane-open", state="attached", timeout=15000)
     page.wait_for_selector("#content-tab-area", state="visible", timeout=15000)
+    # The file's own tab is in front: the tab on show until then may be
+    # that of a file opened before, which has an editor too.
+    page.locator("#content-tab-list .chat-tab.active .chat-tab-label", has_text=name).wait_for(
+        timeout=15000,
+    )
     page.wait_for_selector(
         _VIEW + ".monaco-editor, " + _VIEW + ".content-code-fallback, "
         + _VIEW + ".content-html-frame",
         timeout=30000,
     )
     _blend_over(page)
-    # The drag tests close the last file to remove the content pane.
-    # Leave only the file tabs, not the Explorer tab that opened them.
-    page.locator("#content-tab-list .chat-tab", has_text="Explorer").locator(
-        ".chat-tab-close",
-    ).click()
-    page.wait_for_selector("#app-dock #explorer-app", state="attached")
 
 
 # What each pane is measured by: the chat by its transcript, the content
@@ -289,8 +301,11 @@ def test_the_panes_fill_the_window_side_by_side(browser, harness, width):
         area = _rect(page, "#content-tab-area")
         assert (tabs["left"], tabs["right"]) == (area["left"], area["right"])
         assert tabs["bottom"] == pytest.approx(area["top"], abs=1)
-        # The side panel stays in use beside the file: reopen Explorer
-        # from its tile to open a second file.
+        # The side panel stays in use beside the file: the Explorer,
+        # still open in it and no tab of the content pane, opens a
+        # second file.
+        assert page.locator("#meta-app-host #explorer-app").is_visible()
+        assert page.locator("#content-tab-list .chat-tab").count() == 1
         _open_file(page, "README.md")
         assert page.locator(_VIEW + ".content-html-frame").is_visible()
         assert page.locator("#content-tab-list .chat-tab").count() == 2
@@ -332,6 +347,281 @@ def test_a_narrow_window_takes_room_from_the_other_panes_not_the_chat(browser, h
         assert wide["chat"] > _CHAT_MIN
         _resize_window(page, 1000)
         assert _pane_widths(page, _DEFAULT_ORDER) == narrow
+    finally:
+        context.close()
+
+
+# The first row of the side panel: that of its Apps section.
+_APPS_ROW = "#meta-launcher-section > .meta-section-top > "
+
+# How far right the line of the strip along the top of the window
+# reaches: the right edge of the last thing in it but the Apps icon.
+_STRIP_LINE_END_JS = """() => Math.max(
+  ...[...document.querySelectorAll('#top-strip > :not(#meta-apps-btn)')]
+    .map(el => el.getBoundingClientRect().right))"""
+
+# Whether the page keeps the side panel collapsed across reloads.
+_COLLAPSED_JS = "localStorage.getItem('kiss-meta-collapsed')"
+
+# How a button is drawn once it has stopped changing: the ground it is
+# painted on, the ink of its drawing, its shadow and how a press
+# moves it.
+_LOOK_JS = """async sel => {
+  const button = document.querySelector(sel);
+  await Promise.all(button.getAnimations().map(change => change.finished));
+  const style = getComputedStyle(button);
+  return {
+    ground: style.backgroundImage,
+    ink: getComputedStyle(button.querySelector('svg')).color,
+    shadow: style.boxShadow,
+    shift: style.transform,
+  };
+}"""
+
+
+def test_the_side_panel_collapses_to_an_apps_icon_that_brings_it_back(browser, harness):
+    context, page, _ = _open_page(browser, harness, width=1400)
+    try:
+        # The composer has stopped asking for the keyboard, which it
+        # would take from the button a press below leaves it on.
+        _let_the_composer_take_the_keyboard(page)
+        # The "_" ends the panel's first row: a square button, with
+        # nothing after it.
+        alone = _pane_widths(page, ["sidebar", "chat", "meta"])
+        handle = _rect(page, "#meta-resizer")["width"]
+        under = _rect(page, _APPS_ROW + "#meta-collapse-btn")
+        assert under == _rect(page, _APPS_ROW + ":last-child")
+        assert under["width"] == under["height"] > 0
+        assert page.locator("#meta-apps-btn").is_hidden()
+
+        # No file open: the panel leaves the window with its handle and
+        # its grip, and the chat has their room.  The Apps icon, as
+        # large as the "_", ends the strip along the top of the window
+        # and has the keyboard.
+        page.click("#meta-collapse-btn")
+        for part in ("#meta-panel", "#meta-resizer", _grip("meta")):
+            assert page.locator(part).is_hidden(), part
+        freed = alone["meta"] + handle
+        chat_alone = {"sidebar": alone["sidebar"], "chat": alone["chat"] + freed}
+        assert handle > 0 and _pane_widths(page, ["sidebar", "chat"]) == chat_alone
+        assert page.locator("#meta-apps-btn").is_visible()
+        icon, strip = _rect(page, "#meta-apps-btn"), _rect(page, "#top-strip")
+        assert (icon["width"], icon["height"]) == (under["width"], under["height"])
+        assert strip["top"] <= icon["top"] and icon["bottom"] <= strip["bottom"]
+        assert 0 <= strip["right"] - icon["right"] < icon["width"]
+        assert page.evaluate(_STRIP_LINE_END_JS) <= icon["left"]
+        assert page.evaluate("document.activeElement.id") == "meta-apps-btn"
+
+        # The icon is the strip's one button on a filled ground: it
+        # is drawn as "New" of the Chats panel is, on the brand's
+        # gradient, in the ink read on it and with its shadow, and
+        # under the pointer it glows as "New" does.
+        looks = []
+        for button in ("#new-chat-row", "#meta-apps-btn"):
+            at_rest = page.evaluate(_LOOK_JS, button)
+            page.hover(button)
+            looks.append([at_rest, page.evaluate(_LOOK_JS, button)])
+        at_rest, glowing = looks[1]
+        assert looks[0] == looks[1] and "gradient" in at_rest["ground"], looks
+        assert glowing["shadow"] != at_rest["shadow"] and at_rest["shift"] == "none", looks
+
+        # Pressed it gives way, and the press brings the panel back:
+        # every pane is as wide as it was, the icon is gone and the
+        # "_" has the keyboard.
+        page.mouse.down()
+        assert page.evaluate(_LOOK_JS, "#meta-apps-btn")["shift"] != "none"
+        page.mouse.up()
+        assert _pane_widths(page, ["sidebar", "chat", "meta"]) == alone
+        assert page.locator("#meta-apps-btn").is_hidden()
+        assert page.evaluate("document.activeElement.id") == "meta-collapse-btn"
+
+        # Two files open, from the Explorer in the panel.  Collapsed,
+        # the panel gives its room to the content pane and the chat
+        # keeps its width; the icon is there whichever file is in front.
+        _open_file(page)
+        _open_file(page, "README.md")
+        both = _pane_widths(page, _DEFAULT_ORDER)
+        tabs = [
+            page.locator("#content-tab-list .chat-tab", has_text=name)
+            for name in ("feature.txt", "README.md")
+        ]
+        page.click("#meta-collapse-btn")
+        wide = {**both, "content": both["content"] + both["meta"] + handle}
+        del wide["meta"]
+        for tab in tabs:
+            tab.click()
+            expect(tab).to_contain_class("active")
+            assert _pane_widths(page, ["sidebar", "chat", "content"]) == wide
+            assert page.locator("#meta-apps-btn").is_visible()
+
+        # Back, the panel stands beside each file, every pane as wide
+        # as before, and the Explorer is still the app open in it.
+        page.click("#meta-apps-btn")
+        for tab in tabs:
+            tab.click()
+            expect(tab).to_contain_class("active")
+            assert _pane_widths(page, _DEFAULT_ORDER) == both
+            assert page.locator("#meta-app-host #explorer-app").is_visible()
+
+        # The panel stays collapsed across a reload, which leaves no
+        # file open, and the icon still brings it back.
+        page.click("#meta-collapse-btn")
+        assert page.evaluate(_COLLAPSED_JS) == "1"
+        _reload(page)
+        expect(page.locator("#meta-apps-btn")).to_be_visible(timeout=15000)
+        assert _pane_widths(page, ["sidebar", "chat"]) == chat_alone
+        page.click("#meta-apps-btn")
+        assert _pane_widths(page, ["sidebar", "chat", "meta"]) == alone
+        assert page.evaluate(_COLLAPSED_JS) is None
+    finally:
+        context.close()
+
+
+_PANE_EXPAND = "#content-tab-bar > .kiss-expand-btn"
+
+# The content pane that fills the window, the side panel and the
+# panel's handle: the box of each as [left, top, right, bottom, owner],
+# *owner* being the one of the three that the element painted in the
+# middle of the box belongs to ('' for none of them).
+_BESIDE = {"content": "#content-pane", "handle": "#meta-resizer", "meta": "#meta-panel"}
+_BESIDE_JS = """parts => Object.fromEntries(Object.entries(parts).map(([name, sel]) => {
+  const box = document.querySelector(sel).getBoundingClientRect();
+  const at = document.elementFromPoint(
+    (box.left + box.right) / 2, (box.top + box.bottom) / 2);
+  const owner = at && Object.keys(parts).find(part => at.closest(parts[part])) || '';
+  return [name, [box.left, box.top, box.right, box.bottom, owner]];
+}))"""
+
+
+def _fill_window(page, filling: bool) -> None:
+    """Press the content pane's expand button: the pane fills the
+    window, or gives it back when it does (*filling*: which of the two
+    comes of the press)."""
+    page.click(_PANE_EXPAND)
+    page.wait_for_function(
+        "filling => !!document.querySelector('#content-pane.kiss-expanded') === filling",
+        arg=filling,
+    )
+    _blend_over(page)
+
+
+def _widths_beside(page, order: list[str]) -> dict[str, int]:
+    """Check that the content pane fills the window but for what *order*
+    names beside it, and return the widths of the parts in *order*.
+
+    *order* lists the parts of ``_BESIDE`` on show, left to right: the
+    pane alone, or the pane and the side panel with the panel's handle
+    between the two.  Each has a strip of the window of its own, from
+    the strip along the top of the window to the window's bottom edge;
+    the strips follow each other from the window's left edge to its
+    right edge; and what is painted in the middle of each is that part.
+    """
+    seen = page.evaluate(_BESIDE_JS, _BESIDE)
+    top = _rect(page, "#top-strip")["bottom"]
+    width, height = page.evaluate("[innerWidth, innerHeight]")
+    edge = 0.0
+    for name in order:
+        left, box_top, right, bottom, owner = seen[name]
+        assert (left, box_top, bottom) == pytest.approx((edge, top, height), abs=0.5), seen
+        assert owner == name, seen
+        edge = right
+    assert edge == pytest.approx(width, abs=0.5), seen
+    return {name: round(seen[name][2] - seen[name][0]) for name in order}
+
+
+def _stops_before(page, start: str, count: int) -> list[str]:
+    """What the keyboard stops at going back from *start*, *count*
+    presses of Shift+Tab: the first class of each control."""
+    page.focus(start)
+    stops = []
+    for _ in range(count):
+        page.keyboard.press("Shift+Tab")
+        stops.append(page.evaluate("document.activeElement.classList[0] || ''"))
+    return stops
+
+
+def test_the_side_panel_stays_beside_the_content_pane_that_fills_the_window(browser, harness):
+    context, page, _ = _open_page(browser, harness, width=1400)
+    try:
+        _let_the_composer_take_the_keyboard(page)
+        _open_file(page)
+        rest = _pane_widths(page, _DEFAULT_ORDER)
+        handle = round(_rect(page, "#meta-resizer")["width"])
+        window = page.evaluate("innerWidth")
+
+        # The pane's own button gives it the window but for the side
+        # panel, which keeps its width at the window's end, its handle
+        # between the two and its grip away.  The Explorer in the panel
+        # is in use there: a file picked in it opens in the pane, which
+        # keeps the window.
+        _fill_window(page, True)
+        both = ["content", "handle", "meta"]
+        beside = {"content": window - handle - rest["meta"], "handle": handle, "meta": rest["meta"]}
+        assert handle > 0 and _widths_beside(page, both) == beside
+        assert page.locator(_grip("meta")).is_hidden()
+        _open_file(page, "README.md")
+        assert _widths_beside(page, both) == beside
+
+        # The "_" collapses the panel to the Apps icon there too: the
+        # pane has the whole window, and the icon brings the panel back
+        # beside the pane, which fills the window all the while.
+        page.click("#meta-collapse-btn")
+        assert _widths_beside(page, ["content"]) == {"content": window}
+        for part in ("#meta-panel", "#meta-resizer"):
+            assert page.locator(part).is_hidden(), part
+        page.click("#meta-apps-btn")
+        assert _widths_beside(page, both) == beside
+        assert page.locator("#meta-apps-btn").is_hidden()
+        assert page.locator("#meta-app-host #explorer-app").is_visible()
+
+        # The handle moves the boundary of the two: the pane gives the
+        # room the panel takes, and has that much less among the panes
+        # when it gives the window back.
+        _drag(page, "#meta-resizer", -40)
+        moved = {**beside, "content": beside["content"] - 40, "meta": rest["meta"] + 40}
+        assert _widths_beside(page, both) == moved
+        _fill_window(page, False)
+        after = {**rest, "content": rest["content"] - 40, "meta": moved["meta"]}
+        assert _pane_widths(page, _DEFAULT_ORDER) == after
+        assert page.locator(_grip("meta")).is_visible()
+
+        # A panel that stands left of the pane is at the window's left
+        # end beside the pane that fills the window, its handle on its
+        # right, and back in its place afterwards.
+        page.locator(_grip("meta")).press("ArrowLeft")
+        order = ["sidebar", "chat", "meta", "content"]
+        assert _pane_widths(page, order) == after
+        # (Going back from the panel's first control the keyboard stops
+        # at the panel's grip, then at the handle of the Chats panel.)
+        assert _stops_before(page, "#meta-app-back", 2) == ["pane-grip", "pane-handle"]
+        _fill_window(page, True)
+        assert _widths_beside(page, both[::-1]) == moved
+        # The grips, and every handle but the panel's, lie under the
+        # pane: they are out of the keyboard's reach as of the
+        # pointer's, so that no key moves a pane or sizes one unseen.
+        assert not {"pane-grip", "pane-handle"} & set(_stops_before(page, "#meta-app-back", 2))
+        page.focus("#meta-collapse-btn")
+        page.locator(_grip("chat")).press("ArrowLeft")
+        page.locator("#pane-resizer").press("ArrowRight")
+        assert _widths_beside(page, both[::-1]) == moved
+        _fill_window(page, False)
+        assert _pane_widths(page, order) == after
+
+        # What a home indicator covers at the window's lower edge is
+        # kept clear once, by the page: the pane ends where the panel
+        # beside it does, and there too when it has the window alone.
+        _fill_window(page, True)
+        context.new_cdp_session(page).send(
+            "Emulation.setSafeAreaInsetsOverride", {"insets": {"bottom": 20}}
+        )
+        foot = page.evaluate("innerHeight") - 20
+        page.wait_for_function(
+            "foot => document.querySelector('#meta-panel').getBoundingClientRect().bottom === foot",
+            arg=foot,
+        )
+        assert _rect(page, "#content-tab-area")["bottom"] == foot
+        page.click("#meta-collapse-btn")
+        assert _rect(page, "#content-tab-area")["bottom"] == foot
     finally:
         context.close()
 

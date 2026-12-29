@@ -1584,7 +1584,7 @@ window.KissPresence = (function () {
       return;
     }
     const box = welcome.getBoundingClientRect();
-    const rows = window.getComputedStyle(welcome).gridTemplateRows;
+    const rows = welcomeRows(welcome);
     const scrolled = standWelcomeLine();
     hideWelcome();
     welcome.classList.add('leaving');
@@ -3718,17 +3718,22 @@ window.KissPresence = (function () {
   // attribute the page sets): the pane of a tab that is not picked, a
   // folded folder or list and a hidden section (`hidden`); a view kept
   // for the next folder and the closed drawer of a narrow page (`inert`:
-  // holdView, setMetaDrawerOpen); what a folded section of the
-  // task-info panel holds, unless the section fills the window; and
+  // holdView, setMetaDrawerOpen); and
   // what the chat view leaves out when it fills the window as #app:
   // the status bar, and on the desktop page the side panels and the
   // content pane too (on a narrow page the drawers open over the chat
-  // and a file takes its place).  The strip of the chat's tabs stays:
+  // and a file takes its place); and the side panel of the desktop
+  // page while it is collapsed to its Apps icon (setMetaCollapsed).
+  // The strip of the chat's tabs stays:
   // the sub-agents' tabs are part of the chat view.
+  // BESIDE_CONTENT_PANE is what the content pane that fills the
+  // window leaves in sight and in reach: the side panel of the
+  // desktop page, which stands beside it (remote-codex.css).
+  const BESIDE_CONTENT_PANE = 'body.remote-desktop #meta-panel';
   const OUT_OF_REACH = [
     '[hidden]',
     '[inert]',
-    '.meta-section.collapsed:not(.kiss-expanded) > :not(.meta-section-hdr)',
+    'body.remote-desktop.meta-collapsed #meta-panel',
     '#app.kiss-expanded > #tab-status-bar',
     'body.remote-desktop #app.kiss-expanded > :is(#sidebar, #meta-panel, #content-pane)',
   ].join(', ');
@@ -3736,10 +3741,11 @@ window.KissPresence = (function () {
   /**
    * Whether the user can see and reach *el* now: it is on the page,
    * nothing that holds it hides it or keeps it out of reach
-   * (OUT_OF_REACH), the app whose window holds it is on show
-   * (appOnScreen: its tab is the content tab shown, which on a phone
-   * means the content screen is up), and no panel that fills the window
-   * (media/panelExpand.js) lies over it.  This is the one answer to
+   * (OUT_OF_REACH: the window of an app that is not the open one is
+   * `hidden`), and no panel that fills the window
+   * (media/panelExpand.js) lies over it: the content pane leaves the
+   * side panel of the desktop page beside it (BESIDE_CONTENT_PANE).
+   * This is the one answer to
    * "can a question be asked here", read from the page's own state as
    * the style sheet reads it: a test page has no layout to measure.
    *
@@ -3748,10 +3754,9 @@ window.KissPresence = (function () {
    */
   function inReach(el) {
     if (!el || !el.isConnected || el.closest(OUT_OF_REACH)) return false;
-    const app = window.KissApps.appOf(el);
-    if (app && !appOnScreen(app.id)) return false;
     const filling = window.PanelExpand && window.PanelExpand.expanded();
-    return !filling || filling.contains(el);
+    if (!filling || filling.contains(el)) return true;
+    return filling === contentPane && !!el.closest(BESIDE_CONTENT_PANE);
   }
 
   function inlineConfirmIsOpen(el) {
@@ -5786,6 +5791,7 @@ window.KissPresence = (function () {
       if (t.terminalView) t.terminalView.retheme();
       if (t.officeAi || t.connect) sendAppTheme(t.officeAi || t.connect);
     });
+    // @@singularity:discovery-graph-theme@@
     restylePreviewMenus();
   }
 
@@ -6775,7 +6781,8 @@ window.KissPresence = (function () {
    * The frame is heard under the rule of the AI bridge: it is
    * the frame of an Office tab, shows the office and says the nonce
    * this page wrote into its link.  The apps of the office are opened
-   * here; the enterprise version knows one more, Meetings.
+   * here; the enterprise version knows three more: Calendar, Chat
+   * and Meetings.
    * @param {MessageEvent} event The message.
    */
   function onOfficeAppMessage(event) {
@@ -6801,12 +6808,35 @@ window.KissPresence = (function () {
   // (kiss/server/commands.py) and hands the googleSynced answer to
   // whoever asked: as the window's `kiss-google-synced` event, and into
   // the frame that asked.  A frame is heard under the rule of the AI
-  // bridge, and says two things more: which documents it made of the
-  // copies (`note`), and that KISS Connect is to be shown for a sign-in
-  // (`connect`).
+  // bridge, and says three things more: that it wants what the earlier
+  // syncs left for a page to make documents of (`pending`), what it did
+  // with such a file (`note`, which the daemon keeps, and the frame is
+  // told so with `noted` and what the daemon answered), and that KISS
+  // Connect is to be shown for a sign-in (`connect`).  A sync that an
+  // app of this page asked for leaves such files too (the transcripts
+  // of the chat of Meetings): the Office tabs are told that files wait
+  // (`waiting`), and each asks for them as a page that opens does.
 
   // What an Office tab syncs.
   const OFFICE_GOOGLE_APPS = new Set(['drive', 'doc', 'sheet', 'slides']);
+
+  // What a note of an Office tab says, each by the id of a Google file:
+  // the document the frame is about to make, the state in which it left
+  // that document, that it gave it up, the one it made, of which
+  // content, in which state, which stored file stays beside it, that
+  // the stored file is no more, and that it could not be read
+  // (singularity.connect.google_sync.note).
+  const GOOGLE_NOTE_KEYS = [
+    'making',
+    'editions',
+    'unmade',
+    'natives',
+    'revisions',
+    'changed',
+    'kept',
+    'gone',
+    'failed',
+  ];
 
   // The syncs this page asked the daemon for and has no answer to: the
   // app of each and, for the one of a frame, its Office tab (`bridge`)
@@ -6840,12 +6870,44 @@ window.KissPresence = (function () {
    * @param {string} app drive, doc, sheet, slides or chat.
    * @param {{bridge: string, id: string}=} frame For the frame of an
    *     Office tab: the tab's id and the id of the frame's request.
+   * @param {boolean=} pending Start no sync: ask what the earlier
+   *     syncs left for a page to make documents of.
    */
-  function requestGoogleSync(app, frame) {
+  function requestGoogleSync(app, frame, pending) {
     const asked = Object.assign({app: app}, frame);
     googleAsked.push(asked);
-    if (daemonConnected) api.googleSync(asked);
-    else googleSyncDown();
+    if (!daemonConnected) googleSyncDown();
+    else if (pending) api.googleSync(Object.assign({op: 'pending'}, asked));
+    else api.googleSync(asked);
+  }
+
+  /**
+   * Tell the frame of the Office tab that asked what the daemon
+   * answered: the event without its type and without what names the
+   * tab and the frame's request.  Nobody is told once that tab is gone.
+   * @param {Object} ev The daemon's googleSynced or googleSyncNoted.
+   * @param {string} op What the frame is told: synced or noted.
+   */
+  function answerGoogleFrame(ev, op) {
+    const tab = tabs.find(t => t.officeAi && t.id === ev.bridge);
+    if (!tab) return;
+    const reply = Object.assign({}, ev);
+    delete reply.type;
+    delete reply.bridge;
+    delete reply.id;
+    postGoogleToOffice(tab, {id: ev.id, op: op, reply: reply});
+  }
+
+  /**
+   * A sync that an app of this page asked for left files for a page of
+   * the office to make documents of: every Office tab is told, and its
+   * page asks for them (`pending`).  With no Office tab they wait for
+   * the next one that opens.
+   */
+  function googleFilesWait() {
+    tabs.forEach(tab => {
+      if (tab.officeAi) postGoogleToOffice(tab, {op: 'waiting'});
+    });
   }
 
   /**
@@ -6855,7 +6917,8 @@ window.KissPresence = (function () {
    * page of a user who is not the machine's owner, told where to get a
    * pass, gets one and asks again): the sync then stays asked.  Else
    * the answer goes into the frame of the Office tab that asked, when
-   * a frame did.
+   * a frame did; the files that the sync of an app of this page left
+   * for a page of the office are the Office tabs' to take.
    * @param {Object} ev The googleSynced event.
    */
   function onGoogleSynced(ev) {
@@ -6869,13 +6932,8 @@ window.KissPresence = (function () {
     );
     if (at < 0) return;
     googleAsked.splice(at, 1);
-    const tab = tabs.find(t => t.officeAi && t.id === ev.bridge);
-    if (!tab) return;
-    const reply = Object.assign({}, ev);
-    delete reply.type;
-    delete reply.bridge;
-    delete reply.id;
-    postGoogleToOffice(tab, {id: ev.id, op: 'synced', reply: reply});
+    if (ev.bridge) answerGoogleFrame(ev, 'synced');
+    else if (Array.isArray(ev.files) && ev.files.length) googleFilesWait();
   }
 
   /**
@@ -6902,11 +6960,14 @@ window.KissPresence = (function () {
 
   /**
    * A message some window posted to this page: when the frame of an
-   * Office tab asks for a sync with Google (`sync`), says which
-   * documents it made of the copies of a sync (`note`), or wants KISS
-   * Connect shown at a service (`connect`), do so.  The frame is heard
-   * under the rule of the AI bridge: it is the frame of an Office tab,
-   * shows the office and says the nonce this page wrote into its link.
+   * Office tab asks for a sync with Google (`sync`), for what the
+   * earlier syncs left for a page to make documents of (`pending`),
+   * says what it did with such a file (`note`), or wants KISS Connect
+   * shown at a service (`connect`, which names the service and no
+   * app), do so.  The frame is heard under the rule of the AI bridge:
+   * it is the frame of an Office tab, shows the office and says the
+   * nonce this page wrote into its link.  Of a note the daemon gets
+   * the keys of GOOGLE_NOTE_KEYS whose value is a map, and no other.
    * @param {MessageEvent} event The message.
    */
   function onOfficeGoogleMessage(event) {
@@ -6918,19 +6979,24 @@ window.KissPresence = (function () {
     if (!tab || msg.version !== 1) return;
     const bridge = tab.officeAi;
     if (event.origin !== bridge.origin || msg.nonce !== bridge.nonce) return;
+    const id = typeof msg.id === 'string' ? msg.id : '';
+    const asked = {bridge: tab.id, id: id};
     if (msg.op === 'connect') {
       openConnectFor(typeof msg.focus === 'string' ? msg.focus : '');
     } else if (!OFFICE_GOOGLE_APPS.has(msg.app)) {
       return;
-    } else if (msg.op === 'sync') {
-      const id = typeof msg.id === 'string' ? msg.id : '';
-      requestGoogleSync(msg.app, {bridge: tab.id, id: id});
-    } else if (msg.op === 'note' && msg.natives) {
-      api.googleSyncNote({
-        app: msg.app,
-        natives: msg.natives,
-        revisions: msg.revisions,
+    } else if (msg.op === 'sync' || msg.op === 'pending') {
+      requestGoogleSync(msg.app, asked, msg.op === 'pending');
+    } else if (msg.op === 'note') {
+      const note = Object.assign({app: msg.app}, asked);
+      const said = GOOGLE_NOTE_KEYS.filter(
+        key => Object.prototype.toString.call(msg[key]) === '[object Object]',
+      );
+      said.forEach(key => {
+        note[key] = msg[key];
       });
+      // A note that says nothing is not the daemon's business.
+      if (said.length) api.googleSyncNote(note);
     }
   }
 
@@ -8154,8 +8220,6 @@ window.KissPresence = (function () {
       if (tab.isTerminalTab) fileIcon.classList.add('terminal-tab-icon');
       // The Projects page wears the icon of the sidebar row that opens it.
       if (tab.isProjectsTab) fileIcon.innerHTML = PROJECTS_ICON_SVG;
-      // An app's tab wears a small copy of the app's icon.
-      if (tab.appId) paintAppTabIcon(fileIcon, tab.appId);
       fileIcon.title = tab.contentPath || '';
       el.appendChild(fileIcon);
     } else if (tab.isSubagentTab) {
@@ -8661,6 +8725,16 @@ window.KissPresence = (function () {
   // #app's column and area templates (remote-codex.css names the
   // areas).  A pane that moves keeps its width, and no element moves
   // in the document, so a frame in the content pane never reloads.
+  // The "_" of the side panel's first row collapses that panel to the
+  // Apps icon at the end of the top strip, which brings it back
+  // (setMetaCollapsed): a collapsed panel is no pane on screen, and
+  // its room goes to the content pane, or to the chat: all of it while
+  // no content tab is open, else what that pane leaves (layoutPanes).
+  // The content pane that fills the window ("Expand contents",
+  // media/panelExpand.js) lies over the Chats panel and the chat, not
+  // over the side panel: that panel stays beside it, at the window's
+  // end on its side of the pane (shownPanes), where the "_" collapses
+  // it and the Apps icon brings it back as ever.
   const PANE_NAMES = ['sidebar', 'chat', 'content', 'meta'];
   // What a screen reader hears a pane called (chat.html names the
   // grips and handles alike).
@@ -8671,6 +8745,8 @@ window.KissPresence = (function () {
     meta: 'Side panel',
   };
   const PANE_ORDER_KEY = 'kiss-pane-order';
+  // Holds '1' while the side panel is collapsed.
+  const META_COLLAPSED_KEY = 'kiss-meta-collapsed';
   const PANE_WIDTH_KEYS = {
     sidebar: 'kiss-sidebar-w',
     content: 'kiss-content-w',
@@ -8699,6 +8775,14 @@ window.KissPresence = (function () {
   const panePrefs = {sidebar: null, content: null, meta: null};
   let paneWidths = {};
   const paneMins = {};
+  // Whether the side panel is collapsed to its Apps icon, and the px
+  // it lends then: its column and its handle's (0 while the panel is
+  // on screen).  The content pane has them on top of the width it has
+  // beside the panel, or only the part of them beyond what its stored
+  // width is under its least width (layoutPanes); the chat has the
+  // rest, all of them while no content tab is open.
+  let metaCollapsed = false;
+  let metaLoan = 0;
   // The gesture in progress, owned by the pointer that pressed first
   // (pointerId): a handle's drag ({name, x, width, to}: the pane, the
   // pointer and the width at the press, and where the pointer has
@@ -8708,10 +8792,25 @@ window.KissPresence = (function () {
   let paneResize = null;
   let paneMove = null;
 
-  /** The panes on screen, left to right. */
+  /**
+   * The panes on screen, left to right.  The content pane that fills
+   * the window (media/panelExpand.js) lies over the others but the
+   * side panel, which stays beside it (remote-codex.css): that panel
+   * stands at the end of the window meanwhile, the one on its side of
+   * the content pane, so that its column and its handle's are the
+   * ones the pane leaves.
+   */
   function shownPanes() {
     const open = document.body.classList.contains('content-pane-open');
-    return paneOrder.filter(name => name !== 'content' || open);
+    const shown = paneOrder.filter(
+      name =>
+        (name !== 'content' || open) && (name !== 'meta' || !metaCollapsed),
+    );
+    if (metaCollapsed || !fillsWindow(contentPane)) return shown;
+    const others = shown.filter(name => name !== 'meta');
+    return shown.indexOf('meta') < shown.indexOf('content')
+      ? ['meta', ...others]
+      : [...others, 'meta'];
   }
 
   /**
@@ -8738,8 +8837,14 @@ window.KissPresence = (function () {
     return shown.indexOf(name) < shown.indexOf('chat') ? 1 : -1;
   }
 
-  /** The pane across the handle of the sized pane `name`. */
+  /**
+   * The pane across the handle of the sized pane `name`: the one next
+   * to it on the handle's side.  The content pane that fills the
+   * window is what stands across the side panel's handle, whichever
+   * pane has the column next to the panel's under it.
+   */
   function paneAcrossHandle(name) {
+    if (name === 'meta' && fillsWindow(contentPane)) return 'content';
     const shown = shownPanes();
     return shown[shown.indexOf(name) + paneHandleSide(name)];
   }
@@ -8789,12 +8894,26 @@ window.KissPresence = (function () {
    * widths out from the window and the user's preferences (a side
    * panel without one takes a fifth of the window, the content pane
    * half of what the side panels leave), keeping the chat its minimum,
-   * and write the grid.  Called when the window, the panes on screen
-   * or a preference changes; a pane that moves keeps the width it has
-   * (renderPaneLayout).  Off the desktop layout the panes are drawers
-   * and screens, and #app has its stylesheet layout.
+   * and write the grid.  A collapsed side panel is given its column
+   * with the others, at its place among them, and then leaves it, and
+   * its handle's, to the content pane, which has them on top of the
+   * width it has beside the panel (metaLoan): every other pane is as
+   * wide as it is beside the open panel.  A content pane whose stored
+   * width is under its least width (takePaneWidth) has only the part
+   * of them beyond that shortfall, and the chat the rest.  With no
+   * content tab open the chat has them all.  Called when the window,
+   * the panes on screen or a preference changes; a pane that moves
+   * keeps the width it has (renderPaneLayout).  Off the desktop layout
+   * the panes are drawers and screens, and #app has its stylesheet
+   * layout.
+   *
+   * @param {boolean} [keep] Whether each pane wants the width it has
+   *     and not the user's: the side panel collapses or comes back
+   *     (setMetaCollapsed), and only its column and its handle's
+   *     change hands, unless panes widened beside the collapsed panel
+   *     no longer fit beside the one that comes back (fitPaneWidths).
    */
-  function layoutPanes() {
+  function layoutPanes(keep) {
     const app = document.getElementById('app');
     endDragOfGonePane();
     if (!splitLayout()) {
@@ -8804,21 +8923,48 @@ window.KissPresence = (function () {
       document.getElementById('meta-panel').style.removeProperty('--meta-w');
       return;
     }
-    const sized = shownPanes().filter(name => name !== 'chat');
+    const open = document.body.classList.contains('content-pane-open');
+    const sized = paneOrder.filter(
+      name => name !== 'chat' && (name !== 'content' || open),
+    );
     const room = window.innerWidth - sized.length * PANE_HANDLE_W;
+    // The widths the panes have, as they are beside the open panel:
+    // the content pane's without the loan, the collapsed panel's the
+    // one it lends.
+    const kept = keep
+      ? {...paneWidths, meta: paneWidths.meta ?? metaLoan - PANE_HANDLE_W}
+      : {};
+    if ('content' in kept) kept.content -= metaLoan;
     const want = {};
     let rest = room;
     for (const name of sized) {
       if (name === 'content') continue;
-      const width = panePrefs[name] ?? Math.round(window.innerWidth / 5);
+      const width =
+        kept[name] ?? panePrefs[name] ?? Math.round(window.innerWidth / 5);
       want[name] = Math.max(paneMins[name], width);
       rest -= want[name];
     }
-    if (sized.includes('content')) {
-      const width = panePrefs.content ?? Math.round(rest / 2);
+    if (open) {
+      const width = kept.content ?? panePrefs.content ?? Math.round(rest / 2);
       want.content = Math.max(paneMins.content, width);
     }
     paneWidths = fitPaneWidths(want, room - paneMins.chat);
+    metaLoan = 0;
+    if (metaCollapsed) {
+      metaLoan = paneWidths.meta + PANE_HANDLE_W;
+      delete paneWidths.meta;
+      if (open) {
+        // The user's width for the pane may be under its least width
+        // (takePaneWidth): the pane is that much narrower than its
+        // least width and the loan make it.
+        const pref = panePrefs.content ?? paneMins.content;
+        const under = Math.min(0, pref - paneMins.content);
+        paneWidths.content = Math.max(
+          paneMins.content,
+          paneWidths.content + metaLoan + under,
+        );
+      }
+    }
     renderPaneLayout();
   }
 
@@ -8882,9 +9028,12 @@ window.KissPresence = (function () {
     document
       .getElementById('sidebar')
       .style.setProperty('--sidebar-w', paneWidths.sidebar + 'px');
-    document
-      .getElementById('meta-panel')
-      .style.setProperty('--meta-w', paneWidths.meta + 'px');
+    // A collapsed side panel has no column, and no box to size.
+    if (!metaCollapsed) {
+      document
+        .getElementById('meta-panel')
+        .style.setProperty('--meta-w', paneWidths.meta + 'px');
+    }
     let editorSized = false;
     for (const handle of app.querySelectorAll('.pane-handle')) {
       const name = handle.dataset.pane;
@@ -8938,6 +9087,19 @@ window.KissPresence = (function () {
   }
 
   /**
+   * The sized pane `name` is `width` px wide from now on, by the
+   * user's hand: the width is the pane's preference.  The content
+   * pane's preference is its width beside the side panel: what a
+   * collapsed one lends it (metaLoan) is no part of it, so the
+   * panel that comes back finds its column, and the preference may be
+   * less than the pane's least width, or than nothing.
+   */
+  function takePaneWidth(name, width) {
+    paneWidths[name] = width;
+    panePrefs[name] = name === 'content' ? width - metaLoan : width;
+  }
+
+  /**
    * The handle of the sized pane `name` asks for `width` px.  The pane
    * takes it, within its minimum and what the pane across the handle
    * can give, and that pane gives or takes the difference (the chat by
@@ -8953,9 +9115,9 @@ window.KissPresence = (function () {
     const most = old + Math.max(0, paneWidth(across) - paneMins[across]);
     const next = Math.max(paneMins[name], Math.min(most, Math.round(width)));
     if (next === old) return [];
-    paneWidths[name] = panePrefs[name] = next;
+    takePaneWidth(name, next);
     if (across !== 'chat') {
-      paneWidths[across] = panePrefs[across] = paneWidths[across] + old - next;
+      takePaneWidth(across, paneWidths[across] + old - next);
     }
     renderPaneLayout();
     return across === 'chat' ? [name] : [name, across];
@@ -8987,9 +9149,13 @@ window.KissPresence = (function () {
     } catch {}
   }
 
-  /** Read the user's pane order and widths back from localStorage. */
+  /**
+   * Read the user's pane order and widths, and whether the side panel
+   * is collapsed, back from localStorage.
+   */
   function loadPaneLayout() {
     try {
+      metaCollapsed = window.localStorage.getItem(META_COLLAPSED_KEY) === '1';
       const saved = window.localStorage.getItem(PANE_ORDER_KEY) || '';
       const order = saved.split(',');
       if (
@@ -9000,7 +9166,7 @@ window.KissPresence = (function () {
       }
       for (const name of Object.keys(PANE_WIDTH_KEYS)) {
         const width = window.localStorage.getItem(PANE_WIDTH_KEYS[name]);
-        if (width !== null && /^\d+$/.test(width)) {
+        if (width !== null && /^-?\d+$/.test(width)) {
           panePrefs[name] = parseInt(width, 10);
         }
       }
@@ -9117,17 +9283,18 @@ window.KissPresence = (function () {
   /**
    * Move the pane `name` one place among the panes on screen: `step`
    * -1 to the left, 1 to the right.  It trades places with its
-   * neighbour there; a content pane with nothing open stays right
+   * neighbour there; a pane that is not on screen (the content pane
+   * with nothing open, the collapsed side panel) stays right
    * behind the pane before it, so the opposite step puts every pane
    * back.  Every pane keeps its width.
    *
    * @returns {boolean} Whether there was a neighbour to pass.
    */
   function shiftPane(name, step) {
-    const open = document.body.classList.contains('content-pane-open');
+    const shown = shownPanes();
     const units = [];
     for (const pane of paneOrder) {
-      if (pane === 'content' && !open && units.length) {
+      if (!shown.includes(pane) && units.length) {
         units[units.length - 1].push(pane);
       } else {
         units.push([pane]);
@@ -9135,7 +9302,7 @@ window.KissPresence = (function () {
     }
     const at = units.findIndex(unit => unit[0] === name);
     const other = units[at + step];
-    if (!other || (other[0] === 'content' && !open)) return false;
+    if (!other || !shown.includes(other[0])) return false;
     units[at + step] = units[at];
     units[at] = other;
     paneOrder = units.flat();
@@ -9287,6 +9454,70 @@ window.KissPresence = (function () {
   }
 
   /**
+   * Collapse the side panel of the desktop page to its Apps icon
+   * (#meta-apps-btn, at the end of the top strip), or bring it back;
+   * the choice is kept across reloads.  Every pane asks for the width
+   * it has (layoutPanes): a collapsing panel's column and its handle's
+   * go to the content pane, or only the part of them beyond what its
+   * stored width is under its least width, the chat having the rest
+   * and all of them while no content tab is open; a panel that comes
+   * back asks for the width it lent, and panes widened meanwhile are
+   * fitted again (fitPaneWidths).  The keyboard goes to the button
+   * that undoes the press, and the view on show in a panel that is
+   * back loads what it missed (refreshSidebarDataViews).
+   *
+   * @param {boolean} collapsed Whether the panel is collapsed.
+   */
+  function setMetaCollapsed(collapsed) {
+    metaCollapsed = collapsed;
+    document.body.classList.toggle('meta-collapsed', collapsed);
+    try {
+      if (collapsed) window.localStorage.setItem(META_COLLAPSED_KEY, '1');
+      else window.localStorage.removeItem(META_COLLAPSED_KEY);
+    } catch {}
+    layoutPanes(true);
+    document
+      .getElementById(collapsed ? 'meta-apps-btn' : 'meta-collapse-btn')
+      .focus();
+    if (!collapsed) refreshSidebarDataViews(false);
+  }
+
+  /** The "_" of the side panel was pressed: the panel collapses. */
+  function onMetaCollapseClick() {
+    setMetaCollapsed(true);
+  }
+
+  /**
+   * The Apps icon was pressed: the side panel is back.  A panel that
+   * fills the window (media/panelExpand.js) gives the window back
+   * first: the side panel would stand under it.  Not the content
+   * pane, which keeps the window: the side panel stands beside it
+   * (shownPanes).
+   */
+  function onMetaAppsClick() {
+    if (window.PanelExpand && !fillsWindow(contentPane))
+      window.PanelExpand.close();
+    setMetaCollapsed(false);
+  }
+
+  /**
+   * A panel fills the window, or has given it back (the event
+   * `kiss-panel-expand` of media/panelExpand.js).  The side panel
+   * stands at the window's end beside the content pane that fills
+   * the window and where the user put it otherwise (shownPanes): the
+   * grid is written for the panes as they stand now.  A handle or a
+   * grip that is held was pressed among the panes as they stood
+   * before: its drag ends, as that of a pane that left the screen
+   * does (endDragOfGonePane).
+   */
+  function onPanelExpandChange() {
+    if (!splitLayout()) return;
+    if (paneResize) endPaneResize();
+    if (paneMove) endPaneMove(false);
+    renderPaneLayout();
+  }
+
+  /**
    * The window has another size: the panes get their columns in it,
    * and a chat that follows its end is put back there at once.  The
    * browser has already laid the window out, in the columns of the
@@ -9307,20 +9538,30 @@ window.KissPresence = (function () {
   }
 
   /**
-   * Wire the panes' handles and grips, and read the least widths from
-   * the stylesheet and the user's order and widths from localStorage.
-   * Only the desktop layout displays a handle or a grip, so their
-   * events come from that layout alone.
+   * Wire the panes' handles and grips and the two buttons that
+   * collapse the side panel and bring it back, and read the least
+   * widths from the stylesheet and the user's order, widths and
+   * collapsed side panel from localStorage.
+   * Only the desktop layout displays a handle, a grip or one of the
+   * two buttons, so their events come from that layout alone.
    * The layout itself is written by layoutPanes: on the way in and out
    * of the desktop layout (applyRemoteDesktop), when the content pane
    * comes or goes (syncContentPaneOpen) and when the window changes
-   * size.
+   * size.  The grid is written again when a panel takes the window or
+   * gives it back (onPanelExpandChange).
    */
   function setupPaneLayout() {
     paneMins.sidebar = paneMins.meta = cssPxVar('--sidebar-min-w', 10);
     paneMins.chat = cssPxVar('--chat-min-w', 360);
     paneMins.content = cssPxVar('--content-min-w', 280);
     loadPaneLayout();
+    document.body.classList.toggle('meta-collapsed', metaCollapsed);
+    document
+      .getElementById('meta-collapse-btn')
+      .addEventListener('click', onMetaCollapseClick);
+    document
+      .getElementById('meta-apps-btn')
+      .addEventListener('click', onMetaAppsClick);
     for (const handle of document.querySelectorAll('.pane-handle')) {
       handle.addEventListener('pointerdown', onPaneHandlePointerDown);
       handle.addEventListener('pointermove', onPaneHandlePointerMove);
@@ -9340,6 +9581,7 @@ window.KissPresence = (function () {
       grip.addEventListener('dblclick', onPaneGripDblClick);
     }
     window.addEventListener('resize', onWindowResize);
+    document.addEventListener('kiss-panel-expand', onPanelExpandChange);
   }
   // panelayout-coverage:end
 
@@ -9436,12 +9678,7 @@ window.KissPresence = (function () {
     // height 0, where a reveal cannot scroll; retry now that the tab
     // is visible and laid out.
     revealPendingContentLine(tab);
-    if (split) {
-      // The view of an app that comes on screen loads
-      // (workspaceViewShown).
-      if (tab.appId) refreshSidebarDataViews(false);
-      return;
-    }
+    if (split) return;
     // A content tab browses the workspace of the chat it was opened
     // from (sidebarWorkDir), which may differ from the previous tab's.
     refreshSidebarDataViews(false);
@@ -10166,16 +10403,12 @@ window.KissPresence = (function () {
         t.ownerTabId = tab.ownerTabId;
     }
     tabs.splice(idx, 1);
-    // An app's window outlives its tab: it waits in the dock for the
-    // next time the app opens.
-    if (tab.appId) dockApp(tab.appId);
     disposeTabContentView(tab);
     if (
       !tab.isBrowserTab &&
       !tab.isTerminalTab &&
       !tab.isProjectsTab &&
-      !tab.isMeetingsTab &&
-      !tab.appId
+      !tab.isMeetingsTab
     ) {
       closedFileOpens.set(
         tab.contentPath + '\n' + (tab.ownerBrowseMachine || ''),
@@ -14696,15 +14929,25 @@ window.KissPresence = (function () {
   // ---- Task-info panel sections: collapse, scroll, vertical resize ----
   //
   // #meta-panel stacks <section class="meta-section"> elements (the
-  // Apps, then the Recommendations).  Each is a header row with a
-  // chevron toggle button (.meta-section-toggle) and a scrolling body
-  // (.meta-section-body); the section wrappers are `display: contents`,
-  // so headers and bodies are the panel's own flex items and a header
+  // Apps, then the Recommendations).  Each is a scrolling body
+  // (.meta-section-body) under the rows the section puts over it: no
+  // section has a title row, and the search row of the Apps
+  // (.meta-section-top) is its first row.  The Apps have two bodies
+  // and show one: the grid of the apps, or the window of the app that
+  // is open (showInAppsPanel).  A section that holds a
+  // fold button (.meta-section-toggle; the Recommendations', among
+  // the buttons of their card) folds at it: it is `collapsed`, and
+  // its body is as tall as what the section still shows in it
+  // (main.css: one line of the card).  The Apps have no such button
+  // and never fold.  The section wrappers are `display: contents`,
+  // so rows and bodies are the panel's own flex items and a row
   // is never squeezed.  By default an expanded body gets its
-  // section's data-share of the height the headers leave (flex:
+  // section's data-share of the height the rows and the folded
+  // bodies leave (flex:
   // <share> 1 0px, metaSectionWeight: the Apps three parts,
   // Recommendations one), whatever its content: a body with more
-  // content than its share scrolls.  The
+  // content than its share scrolls (the Recommendations body alone
+  // is as tall as its card at least, main.css).  The
   // .meta-section-resizer after a section is the separator line before
   // the next shown section; while both sides are expanded it drags the
   // boundary: the body above takes a fixed height (flex: 0 1 <px>), the
@@ -14712,8 +14955,9 @@ window.KissPresence = (function () {
   // started, and the bodies below share the rest.  The LAST expanded
   // section's body always fills the leftover height.  Every expanded
   // body keeps a minimum height (main.css: half an equal share, at
-  // most 5rem) so a dragged body never leaves the sections below it
-  // as headers over 0px bodies; applyMetaSectionLayout publishes the
+  // most 5rem; the Recommendations body the height of its card) so
+  // a dragged body never leaves those of the sections below it
+  // 0px tall; applyMetaSectionLayout publishes the
   // equal share as --meta-body-share on the panel.  Collapse state
   // and dragged heights persist in localStorage; every section starts
   // expanded, and the first load after an install or an update opens
@@ -14741,9 +14985,11 @@ window.KissPresence = (function () {
     return Array.from(document.querySelectorAll('#meta-panel > .meta-section'));
   }
 
-  /** A section's scrolling body. */
+  /** A section's scrolling body: of the Apps section's two, the one on show. */
   function metaSectionBody(section) {
-    return section.querySelector('.meta-section > .meta-section-body');
+    return section.querySelector(
+      '.meta-section > .meta-section-body:not([hidden])',
+    );
   }
 
   /** The separator right after a section (null when the markup has none). */
@@ -14790,8 +15036,10 @@ window.KissPresence = (function () {
       const body = metaSectionBody(section);
       if (body) {
         const h = metaSectionHeights[section.id];
-        body.style.flex =
-          section === last || h === undefined
+        // A folded body is as tall as what it still shows.
+        body.style.flex = section.classList.contains('collapsed')
+          ? 'none'
+          : section === last || h === undefined
             ? metaSectionWeight(section) + ' 1 0px'
             : '0 1 ' + h + 'px';
       }
@@ -14818,9 +15066,9 @@ window.KissPresence = (function () {
    * that goes.  A box ends where its bottom margin does: the bottom
    * strip's takes the panel's bottom padding back (main.css
    * #meta-footer), so the strip itself ends that much lower.
-   * -Infinity when none has a box.  A part that is out of the layout
-   * (`position: absolute`: one that left and still fades out where
-   * it stood, holdSidePart) is not laid out in *box*.
+   * -Infinity when none has a box.  A child that is out of the
+   * layout (`position: absolute`: a phone's #meta-close) is not laid
+   * out in *box*.
    *
    * @param {Element} box The flex container.
    * @returns {number} The bottom edge, in viewport pixels.
@@ -14873,7 +15121,8 @@ window.KissPresence = (function () {
    * Set --meta-body-share on #meta-panel to the height one expanded
    * body gets when all of them share the panel equally; main.css derives
    * every body's minimum height from it.  Measured, not computed: the
-   * bodies fill exactly what the headers, status lines, separators,
+   * bodies fill exactly what the rows over them, the folded bodies,
+   * the status lines, separators,
    * margins and padding leave, whatever the surface's CSS, so their
    * heights add up to that free space.  The exceptions: minimums
    * left over from a taller panel, which overflow it (that excess is
@@ -14889,7 +15138,8 @@ window.KissPresence = (function () {
       if (body) bodies += body.getBoundingClientRect().height;
     }
     const free = Math.max(0, bodies - metaPanelCut());
-    const share = expanded.length ? free / expanded.length : 0;
+    // Without an expanded body nothing is free: the share is 0.
+    const share = free / Math.max(1, expanded.length);
     metaPanel.style.setProperty('--meta-body-share', share.toFixed(2) + 'px');
   }
 
@@ -14897,7 +15147,7 @@ window.KissPresence = (function () {
    * Collapse or expand a section, persisting the choice.
    *
    * @param {Element} section The .meta-section element.
-   * @param {boolean} collapsed True to show only its header.
+   * @param {boolean} collapsed True to fold it, false to unfold it.
    */
   function setMetaSectionCollapsed(section, collapsed) {
     markMetaSectionCollapsed(section, collapsed);
@@ -14906,13 +15156,20 @@ window.KissPresence = (function () {
 
   /**
    * setMetaSectionCollapsed without the layout, for a loop over
-   * several sections that lays out once at its end.
+   * several sections that lays out once at its end.  The section's
+   * fold button says the state (aria-expanded) and is named, as is
+   * its tooltip, for what a press on it does next (its data-unfolds
+   * while the section is folded, its data-folds otherwise).
    */
   function markMetaSectionCollapsed(section, collapsed) {
     section.classList.toggle('collapsed', collapsed);
     const toggle = section.querySelector('.meta-section-toggle');
-    if (toggle)
+    if (toggle) {
+      const name = collapsed ? toggle.dataset.unfolds : toggle.dataset.folds;
       toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      toggle.setAttribute('aria-label', name);
+      toggle.dataset.tooltip = name;
+    }
     try {
       if (collapsed)
         localStorage.setItem(META_SECTION_COLLAPSED_KEY + section.id, '1');
@@ -15106,21 +15363,33 @@ window.KissPresence = (function () {
   }
 
   /**
-   * A click on a section's header: the section folds, or opens.
+   * A press on a section's fold button: the section folds, or
+   * unfolds, and the reader is shown the way.  The body of a section
+   * that folds stays and shows less: it glides down to its place,
+   * the button with it (settleSidePanel).  The body of one that
+   * unfolds shows more where the layout has it, and the button
+   * glides up to its place (settleUnfolded).
    *
-   * @param {Element} section The .meta-section element clicked.
+   * @param {Element} section The .meta-section element of the button.
+   * @param {Element} toggle The button.
    */
-  function onMetaSectionToggle(section) {
+  function onMetaSectionToggle(section, toggle) {
     const seen = seenSidePanel();
-    setMetaSectionCollapsed(section, !section.classList.contains('collapsed'));
-    settleSidePanel(seen);
+    const unfolds = section.classList.contains('collapsed');
+    const row = toggle.parentNode;
+    const top = row.getBoundingClientRect().top;
+    setMetaSectionCollapsed(section, !unfolds);
+    if (unfolds) settleUnfolded(seen, metaSectionBody(section), row, top);
+    else settleSidePanel(seen);
   }
 
   function setupMetaSections() {
     for (const section of metaSections()) {
       const toggle = section.querySelector('.meta-section-toggle');
       if (toggle)
-        toggle.addEventListener('click', () => onMetaSectionToggle(section));
+        toggle.addEventListener('click', () =>
+          onMetaSectionToggle(section, toggle),
+        );
       let collapsed = null;
       let height = null;
       try {
@@ -15131,7 +15400,10 @@ window.KissPresence = (function () {
       } catch (_e) {
         /* storage unavailable: every section starts expanded, at its share */
       }
-      if (collapsed === '1') markMetaSectionCollapsed(section, true);
+      // Only a section with a fold button folds: the flag a browser
+      // kept of one that had such a button once (the Apps) would
+      // leave it folded with nothing to unfold it.
+      if (toggle && collapsed === '1') markMetaSectionCollapsed(section, true);
       if (height !== null && /^\d+$/.test(height))
         metaSectionHeights[section.id] = parseInt(height, 10);
     }
@@ -17450,8 +17722,9 @@ window.KissPresence = (function () {
   //   getSpendReport, sidebar_panels.py spend_report).
   //
   // All are requested at boot and whenever the daemon (re)connects,
-  // and polled every SIDEBAR_PANELS_POLL_MS once the daemon has
-  // answered (the daemon caches the apps probe).
+  // and polled every SIDEBAR_PANELS_POLL_MS, while the page is visible
+  // and the daemon connected, once the daemon has answered (the daemon
+  // caches the apps probe).
   //
   // The Apps subpanel itself (#meta-launcher, the grid of the apps'
   // tiles) has a search box over the grid that leaves the tiles whose
@@ -17487,6 +17760,10 @@ window.KissPresence = (function () {
   );
   const recommendationSteps = recommendationsBody.querySelectorAll(
     '.recommendation-step',
+  );
+  /** The two buttons over the card's corner: fold, fill the window. */
+  const recommendationTools = recommendationsBody.querySelector(
+    '.recommendation-tools',
   );
   const recommendationsQuery = document.getElementById(
     'meta-recommendations-query',
@@ -17823,7 +18100,7 @@ window.KissPresence = (function () {
     holdSkillsPanel();
     holdPanel(spendGraph, spendStatus, 'Loading\u2026');
     // The Recommendations card has no status line to say it waits; its
-    // step buttons wait with it.
+    // step buttons and the two buttons over its corner wait with it.
     if (recommendationsList.childElementCount) holdView(recommendationsBody);
     applyMetaSectionLayout();
   }
@@ -17895,6 +18172,9 @@ window.KissPresence = (function () {
       'keydown',
       onRecommendationRowActivate,
     );
+    recommendationsList.addEventListener('scroll', onRecommendationsScroll, {
+      passive: true,
+    });
     recommendationsBody.addEventListener(
       'pointerenter',
       onRecommendationsHover,
@@ -17905,8 +18185,8 @@ window.KissPresence = (function () {
     );
     for (const btn of recommendationSteps)
       btn.addEventListener('click', onRecommendationStepClick);
-    // The chevron folded or opened the section (the metasections
-    // block): a card that is back has its 30 seconds.
+    // The fold button folded or unfolded the card (the metasections
+    // block): a card that is whole again has its 30 seconds.
     recommendationsSection
       .querySelector('.meta-section-toggle')
       .addEventListener('click', restartRecommendationsCycle);
@@ -19911,7 +20191,10 @@ window.KissPresence = (function () {
    * Documents" there, and "kiss doc" asks for it), whatever the case
    * of either.  The "Open" such a name begins with is the button's
    * verb and in no app's name: left in, "en" or "pe" would ask for
-   * every tile.  An empty box asks for every tile.
+   * every tile.  A tile of an app of a suite is also asked for by
+   * the name of the suite, which the tile says in `data-suite`:
+   * "office" asks for every app of KISS Office.  An empty box asks
+   * for every tile.
    *
    * @param {HTMLElement} tile A tile of the Apps grid.
    * @returns {boolean} Whether the search leaves the tile on show.
@@ -19923,6 +20206,7 @@ window.KissPresence = (function () {
       shown => shown.textContent,
     );
     names.push((tile.getAttribute('aria-label') || '').replace(/^Open /, ''));
+    names.push(tile.dataset.suite || '');
     return names.some(name => name.toLowerCase().includes(text));
   }
 
@@ -19948,7 +20232,9 @@ window.KissPresence = (function () {
   /**
    * A key pressed in the Apps search row.  Enter in the box opens the
    * first tile left on show, as a press on it would (on the row's ×
-   * the key is that button's own press).  Escape empties a box that
+   * the key is that button's own press), and is spent on that: the
+   * app that opens gives the keyboard to its back button, which the
+   * same Enter would press otherwise.  Escape empties a box that
    * has a text, as the × does (wireSearchClear), and closes nothing
    * else then; in an empty box it is left to what else closes on it
    * (the drawer, the panel that fills the window).
@@ -19962,7 +20248,9 @@ window.KissPresence = (function () {
     const first = launcherGrid.querySelector(
       '.launcher-tile:not([hidden]):not(.launcher-tile-out)',
     );
-    if (first) first.click();
+    if (!first) return;
+    e.preventDefault();
+    first.click();
   }
 
   /**
@@ -21217,21 +21505,26 @@ window.KissPresence = (function () {
   // sidebar_panels.recommendations_report),
   // ONE on show at a time: every task is a row of the list, all of
   // them in one grid cell (main.css), and every row but the one on
-  // show is inert.  The next row comes on show every
-  // RECOMMENDATIONS_CYCLE_MS, the first after the last, unless someone
-  // is at the row on show: it slides in from the right as the one
-  // before slides out to the left (main.css).  The < and > buttons
-  // beside the list (.recommendation-step) step to the row before and
-  // after the one on show at any time.  Activating the row on show
+  // show is inert.  A row is a card: the icon and the name of the
+  // task's kind (RECOMMENDATION_KINDS) over its sentence.  The next
+  // row comes on show every RECOMMENDATIONS_CYCLE_MS, the first after
+  // the last, unless someone is at the row on show: it slides in from
+  // the right as the one before slides out to the left (main.css).
+  // The > button beside the list (.recommendation-step) takes that
+  // step at any time, and the < button goes back to the task that
+  // was on show before the one on show, as far back as the trail of
+  // the tasks shown goes (recommendationTrail), a task that is listed
+  // no more included: it has a row while it is on show again
+  // (stepRecommendation).  Activating the row on show
   // puts its task in a new chat's composer, where the user reads it
   // before sending, and tells the daemon which row was opened
   // (`recommendationClicked`), which is what the next run learns from.
   // A task the rotation took off show stays listed for one more turn;
   // at the turn after that its row is gone and the daemon drops it
   // from the stored list (`recommendationSeen`, onRecommendationsCycle).
-  // The chevron of the section's header folds the
-  // body away (the metasections block), and the rotation rests until
-  // it is back.  While the section fills the window
+  // The fold button over the card's corner folds the card to one
+  // line (the metasections block; main.css), and the rotation rests
+  // until the card is whole again.  While the section fills the window
   // (media/panelExpand.js, allRecommendationsShown) it is the list of
   // ALL the tasks instead: no row is inert, they stand one under the
   // other (main.css) and are activated as the card's row is, the step
@@ -21239,17 +21532,115 @@ window.KissPresence = (function () {
   // list leaves the rows that have every word typed
   // (searchRecommendations).  Back at its size among the others it is
   // the card again, on the task it was on (onRecommendationsExpand).
-  // The section is hidden until the machine has answered
-  // and stays from then on: without a task its body says in the
-  // cards' place why there is none, the machine's error
+  // The section shows from the start, its body empty until the
+  // machine has answered: from then on, without a task, its body says
+  // in the cards' place why there is none, the machine's error
   // (#meta-recommendations-status), else that none is suggested yet or
   // still open, with the command that suggests some now
   // (#meta-recommendations-empty).  The list is asked for with the
   // other subpanels' data and again at the daemon's task news
   // (refreshRecommendations).
   const RECOMMENDATIONS_CYCLE_MS = 30000;
+  /** How many tasks the trail of the tasks shown holds at most. */
+  const RECOMMENDATIONS_TRAIL_MAX = 50;
+  /**
+   * The kinds of a suggested task, told by the verb its sentence
+   * opens with: the name its card shows, the verbs, and the inside of
+   * the 24-unit drawing of its icon.  A sentence is of the first kind
+   * whose `verbs` it matches (recommendationRow): one that names a
+   * calendar is a plan unless it opens with a verb of a kind listed
+   * before, and the last kind takes every sentence left.  main.css
+   * gives each kind its hue (.recommendation-row[data-kind]).
+   */
+  const RECOMMENDATION_KINDS = [
+    {
+      id: 'fix',
+      name: 'Bug fix',
+      verbs: /^(fix|repair|resolve|debug|patch)\b/i,
+      icon: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+    },
+    {
+      id: 'check',
+      name: 'Review',
+      verbs: /^(check|verify|audit|review|confirm|validate|test|ensure)\b/i,
+      icon: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
+    },
+    {
+      id: 'research',
+      name: 'Research',
+      verbs:
+        /^(find|look|search|locate|investigate|research|trace|diagnose|explain|identify|figure)\b/i,
+      icon: '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+    },
+    {
+      id: 'analysis',
+      name: 'Analysis',
+      verbs:
+        /^(compare|measure|group|count|analy[sz]e|benchmark|profile|rank|track|estimate|calculate)\b/i,
+      icon: '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>',
+    },
+    {
+      id: 'write',
+      name: 'Writing',
+      verbs:
+        /^(write|draft|document|prepare|outline|summari[sz]e|describe|record)\b/i,
+      icon: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>',
+    },
+    {
+      id: 'message',
+      name: 'Message',
+      verbs:
+        /^(post|send|reply|email|message|tell|share|notify|announce|ask)\b/i,
+      icon: '<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>',
+    },
+    {
+      id: 'plan',
+      name: 'Planning',
+      verbs: /^(block|schedule|plan|book|remind)\b|\bcalendar\b/i,
+      icon: '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
+    },
+    {
+      id: 'housekeeping',
+      name: 'Housekeeping',
+      verbs:
+        /^(put|move|collect|gather|organi[sz]e|sort|archive|remove|delete|clean|trim|prune|drop|simplify|refactor|tidy|merge|consolidate|rename)\b/i,
+      icon: '<polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/>',
+    },
+    {
+      id: 'ops',
+      name: 'Operations',
+      verbs:
+        /^(run|rerun|retry|deploy|release|ship|install|upgrade|update|restart|start|stop|migrate|sync|configure|rotate|renew)\b/i,
+      icon: '<polygon points="6 3 20 12 6 21 6 3"/>',
+    },
+    {
+      id: 'build',
+      name: 'Build',
+      verbs:
+        /^(make|add|build|create|implement|turn|show|support|let|give|extend|wire|teach|automate|allow|expose|hide|convert|generate|design|improve|speed|reduce|cache|store|keep|mask|use|replace|change|set)\b/i,
+      icon: '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/>',
+    },
+    {
+      id: 'idea',
+      name: 'Idea',
+      verbs: /^/,
+      icon: '<path d="M10 3l1.8 4.9a2 2 0 0 0 1.3 1.3L18 11l-4.9 1.8a2 2 0 0 0-1.3 1.3L10 19l-1.8-4.9a2 2 0 0 0-1.3-1.3L2 11l4.9-1.8a2 2 0 0 0 1.3-1.3L10 3z"/><path d="M19 2v4"/><path d="M21 4h-4"/><path d="M19 17v4"/><path d="M21 19h-4"/>',
+    },
+  ];
+  /** The arrow of a card: a press opens the task in a new chat. */
+  const RECOMMENDATION_GO_SVG =
+    '<svg class="recommendation-go" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="8 7 17 7 17 16"/></svg>';
   /** The index of the row on show. */
   let recommendationShown = 0;
+  /**
+   * The tasks that came on show, in that order, the last
+   * RECOMMENDATIONS_TRAIL_MAX of them: what the < button goes back
+   * through, and the > button forth again.  They are of one machine's
+   * list, and there is none while that list has no task.
+   */
+  let recommendationTrail = [];
+  /** The place in the trail of the task on show (-1 without one). */
+  let recommendationAt = -1;
   /**
    * How far the list of all the tasks was scrolled when a reply last
    * changed rows it had: the place the rows of a later reply take
@@ -21280,6 +21671,19 @@ window.KissPresence = (function () {
   }
 
   /**
+   * The rows of the tasks the machine lists, in the list's order:
+   * every row but that of a task which is listed no more and which
+   * the < button brought back (stepRecommendation).
+   *
+   * @returns {NodeListOf<HTMLElement>}
+   */
+  function listedRecommendations() {
+    return recommendationsList.querySelectorAll(
+      '.recommendation-row:not(.recommendation-past)',
+    );
+  }
+
+  /**
    * Paint the Recommendations subpanel from the daemon's reply.
    *
    * @param {{tasks?: string[], error?: string}} ev The reply.
@@ -21288,34 +21692,42 @@ window.KissPresence = (function () {
     ensureSidebarPanelsPoll();
     releaseView(recommendationsBody);
     const error = String(ev.error || '');
+    // A sentence the reply lists twice is one task: a row is told by
+    // its task (paintRecommendations, stepRecommendation).
     const tasks = (Array.isArray(ev.tasks) && !error ? ev.tasks : [])
       .map(task => String(task || '').trim())
-      .filter(Boolean);
-    const held = Array.from(
-      recommendationsList.children,
-      li => li.dataset.task,
-    );
-    const listed = JSON.stringify(tasks) === JSON.stringify(held);
+      .filter((task, at, all) => task && all.indexOf(task) === at);
+    const held = Array.from(listedRecommendations(), li => li.dataset.task);
+    const from = replyMachine(ev);
+    // Another machine's list is another list, whatever it holds, and
+    // the tasks shown from the one before lead nowhere in it.
+    const listed =
+      from === recommendationsFrom &&
+      JSON.stringify(tasks) === JSON.stringify(held);
+    if (from !== recommendationsFrom) forgetRecommendationTrail();
     // An answer that says what the card shows (the poll's reply, most
     // times) changes nothing: the row on show stays, with the time it
     // has left.  Of any other the reader is shown the way, as at a
-    // press on the header of a card (settleSidePanel): the machine's
-    // first answer puts the section on show, a later one changes what
-    // the card holds (settleRecommendations), and what such a press
-    // had leave just before goes on fading.
+    // press on a fold button (settleSidePanel): the machine's
+    // first answer fills the body, which was empty, a later one
+    // changes what the card holds (settleRecommendations).
     const same =
       listed &&
       !recommendationsSection.hidden &&
       error === recommendationsStatus.textContent;
-    const seen = same ? null : seenSidePanel(true);
+    const seen = same ? null : seenSidePanel();
     const stood = seenRecommendations(seen);
-    recommendationsFrom = replyMachine(ev);
+    recommendationsFrom = from;
+    // Read before a line comes beside the list of all the tasks: the
+    // list is narrower then, its rows wrap, and the browser moves
+    // what it is scrolled to.
+    const scrolled = recommendationsList.scrollTop;
     recommendationsSection.hidden = false;
     recommendationsStatus.textContent = error;
     recommendationsEmpty.hidden = Boolean(error) || tasks.length > 0;
-    if (!listed) paintRecommendations(tasks);
-    // The section came on show, or its card came or went: re-measure
-    // the bodies' share.
+    if (!listed) paintRecommendations(tasks, scrolled);
+    // What the body shows came or went (its card, the line in its
+    // place): re-measure the bodies' share.
     applyMetaSectionLayout();
     if (!same) settleRecommendations(seen, stood);
     settleSidePanel(seen);
@@ -21333,8 +21745,38 @@ window.KissPresence = (function () {
   }
 
   /**
+   * The row of a suggested task, a card: the icon and the name of the
+   * task's kind (the first of RECOMMENDATION_KINDS that its sentence
+   * matches) and the arrow that tells what a press does, over the
+   * sentence.
+   *
+   * @param {string} task The task.
+   * @returns {HTMLLIElement} The row.
+   */
+  function recommendationRow(task) {
+    const kind = RECOMMENDATION_KINDS.find(k => k.verbs.test(task));
+    const li = document.createElement('li');
+    li.className = 'sidebar-panel-row recommendation-row';
+    li.tabIndex = 0;
+    li.dataset.task = task;
+    li.dataset.kind = kind.id;
+    li.dataset.tooltip = 'Open a new chat with this task';
+    li.innerHTML =
+      '<span class="recommendation-icon" aria-hidden="true">' +
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+      kind.icon +
+      '</svg></span>' +
+      `<span class="recommendation-kind">${kind.name}</span>` +
+      RECOMMENDATION_GO_SVG;
+    li.appendChild(sidebarPanelSpan('sidebar-panel-name', task));
+    return li;
+  }
+
+  /**
    * Show *tasks*, which are not the ones the rows hold, in the
-   * Recommendations body, a row each, the first on show.  A task that
+   * Recommendations body, a row each, the first on show: it is the
+   * next of the trail of the tasks shown, after the one that was on
+   * show, unless it is that one.  A task that
    * the list held keeps its row, and one that held its place is not
    * touched; the rows of the tasks that are listed no more are gone.
    * In the list of all the tasks nothing is taken from its reader:
@@ -21347,12 +21789,14 @@ window.KissPresence = (function () {
    * list was before that reply.
    *
    * @param {string[]} tasks The tasks.
+   * @param {number} scrolled How far the list was scrolled when the
+   *   reply came, before anything of it was shown.
    */
-  function paintRecommendations(tasks) {
+  function paintRecommendations(tasks, scrolled) {
     const kept = new Map();
     const all = allRecommendationsShown();
     const bare = !recommendationsList.childElementCount;
-    if (all && !bare) recommendationsScrolled = recommendationsList.scrollTop;
+    if (all && !bare) recommendationsScrolled = scrolled;
     const focused = document.activeElement;
     const held = all && recommendationsList.contains(focused);
     const on = all && recommendationsList.children[recommendationShown];
@@ -21360,26 +21804,28 @@ window.KissPresence = (function () {
       kept.set(li.dataset.task, li);
     for (let at = 0; at < tasks.length; at++) {
       const task = tasks[at];
-      let li = kept.get(task);
+      const li = kept.get(task) || recommendationRow(task);
       kept.delete(task);
-      if (!li) {
-        li = document.createElement('li');
-        li.className = 'sidebar-panel-row recommendation-row';
-        li.tabIndex = 0;
-        li.dataset.task = task;
-        li.dataset.tooltip = 'Open a new chat with this task';
-        li.appendChild(sidebarPanelSpan('sidebar-panel-name', task));
-      }
+      // A task the < button had brought back is listed again.
+      li.classList.remove('recommendation-past');
       const here = recommendationsList.children[at] || null;
       if (here !== li) recommendationsList.insertBefore(li, here);
     }
     while (recommendationsList.childElementCount > tasks.length)
       recommendationsList.lastElementChild.remove();
-    // A lone task has none before or after it.
-    for (const btn of recommendationSteps) btn.disabled = tasks.length < 2;
-    // A row that is listed no more, like no row, has no place: -1.
-    const at = Array.prototype.indexOf.call(recommendationsList.children, on);
-    if (tasks.length) showRecommendation(Math.max(at, 0));
+    if (tasks.length) {
+      // A row that is listed no more, like no row, has no place: -1.
+      const at = Array.prototype.indexOf.call(recommendationsList.children, on);
+      showRecommendation(Math.max(at, 0));
+      const task = tasks[recommendationShown];
+      if (task !== recommendationTrail[recommendationAt]) {
+        // What was shown after the task that was on show came after
+        // that one, not after this one.
+        recommendationTrail.length = recommendationAt + 1;
+        trailRecommendation(task, 1);
+      }
+    } else forgetRecommendationTrail();
+    paintRecommendationSteps();
     searchRecommendations();
     if (all && bare) recommendationsList.scrollTop = recommendationsScrolled;
     restartRecommendationsCycle();
@@ -21409,6 +21855,21 @@ window.KissPresence = (function () {
   }
 
   /**
+   * Note on the card's two buttons whether the list is scrolled.
+   * They stay at the list's top right corner, where a card keeps
+   * their room on its top line; the text of a card taller than the
+   * list passes under them once that line is scrolled away, and
+   * they have a ground of their own meanwhile (main.css,
+   * .recommendation-tools.over-text).
+   */
+  function onRecommendationsScroll() {
+    recommendationTools.classList.toggle(
+      'over-text',
+      recommendationsList.scrollTop > 0,
+    );
+  }
+
+  /**
    * Whether the search box over the list of all the tasks asks for
    * *row*: its task has every word typed there, whatever the case of
    * either.  An empty box asks for every row.
@@ -21435,14 +21896,15 @@ window.KissPresence = (function () {
    * (onRecommendationsExpand).
    */
   function searchRecommendations() {
-    const rows = recommendationsList.children;
+    const rows = listedRecommendations();
     let left = 0;
     for (const row of rows) {
       const asked = recommendationMatches(row);
       row.classList.toggle('recommendation-unasked', !asked);
       if (asked) left++;
     }
-    recommendationsQuery.parentElement.hidden = !allRecommendationsShown();
+    recommendationsQuery.closest('.meta-section-top').hidden =
+      !allRecommendationsShown();
     recommendationsNone.textContent =
       rows.length && !left ? 'No recommendations found' : '';
   }
@@ -21487,24 +21949,101 @@ window.KissPresence = (function () {
     restartRecommendationsCycle();
   }
 
+  /** No task was on show before the one that comes on show next. */
+  function forgetRecommendationTrail() {
+    recommendationTrail = [];
+    recommendationAt = -1;
+  }
+
+  /**
+   * *task* comes on show *step* places from the one on show in the
+   * trail of the tasks shown (1: after it, -1: before it): it is the
+   * trail's task at that place, and the oldest task goes from a trail
+   * of more than RECOMMENDATIONS_TRAIL_MAX.
+   *
+   * @param {string} task The task.
+   * @param {number} step 1 or -1.
+   */
+  function trailRecommendation(task, step) {
+    recommendationAt += step;
+    recommendationTrail[recommendationAt] = task;
+    if (recommendationTrail.length > RECOMMENDATIONS_TRAIL_MAX) {
+      recommendationTrail.shift();
+      recommendationAt--;
+    }
+  }
+
+  /**
+   * The task a step forward from the one on show leads to: the one
+   * that was shown after it, when the reader has stepped back from
+   * there, else the listed task after it, the first after the last.
+   *
+   * @returns {string} The task; '' when the task on show is the last
+   *   of the trail and the only one listed, or there is none.
+   */
+  function nextRecommendation() {
+    const shown = recommendationTrail[recommendationAt + 1];
+    if (shown) return shown;
+    const rows = Array.from(listedRecommendations());
+    const on = recommendationsList.children[recommendationShown];
+    const next = rows[(rows.indexOf(on) + 1) % rows.length];
+    return next && next !== on ? next.dataset.task : '';
+  }
+
+  /**
+   * The step buttons, as the trail and the list are now: the < button
+   * is there while a task was on show before the one on show, the >
+   * button while one comes after it (main.css takes a disabled button
+   * away; it keeps its room).  A button that goes while it has the
+   * keyboard hands it to the row on show: the reader stays at the
+   * card.
+   */
+  function paintRecommendationSteps() {
+    const [back, forth] = recommendationSteps;
+    back.disabled = recommendationAt < 1;
+    forth.disabled = !nextRecommendation();
+    const on = recommendationsList.children[recommendationShown];
+    for (const btn of recommendationSteps)
+      if (on && btn.disabled && btn === document.activeElement)
+        on.focus({preventScroll: true});
+  }
+
   /**
    * Show the task one *step* from the one on show: the next one (1,
-   * the first after the last) or the one before (-1, the last before
-   * the first).  The new row slides in as the old one slides out, to
-   * the left for a step forward and to the right for a step back
-   * (main.css, .recommendation-back).
+   * nextRecommendation: the caller knows that there is one) or the
+   * one that was on show before it (-1, the trail's; the < button is
+   * there while it has one).  A task that is listed no more has a
+   * row for the time it is on show again, the list's last
+   * (.recommendation-past); it is gone at the step after the one it
+   * left at, when it has slid out.  The new row slides in as the old
+   * one slides out, to the left for a step forward and to the right
+   * for a step back (main.css, .recommendation-back).
    *
    * @param {number} step 1 or -1.
    */
   function stepRecommendation(step) {
     const rows = recommendationsList.children;
     const leaving = rows[recommendationShown];
-    showRecommendation(
-      (recommendationShown + step + rows.length) % rows.length,
-    );
+    const task =
+      step < 0
+        ? recommendationTrail[recommendationAt - 1]
+        : nextRecommendation();
+    trailRecommendation(task, step);
+    for (const past of recommendationsList.querySelectorAll(
+      '.recommendation-past',
+    ))
+      if (past !== leaving) past.remove();
+    let row = Array.prototype.find.call(rows, li => li.dataset.task === task);
+    if (!row) {
+      row = recommendationRow(task);
+      row.classList.add('recommendation-past');
+      recommendationsList.appendChild(row);
+    }
+    showRecommendation(Array.prototype.indexOf.call(rows, row));
     recommendationsList.classList.toggle('recommendation-back', step < 0);
     leaving.classList.add('recommendation-out');
-    rows[recommendationShown].classList.add('recommendation-in');
+    row.classList.add('recommendation-in');
+    paintRecommendationSteps();
   }
 
   /**
@@ -21514,36 +22053,47 @@ window.KissPresence = (function () {
   function restartRecommendationsCycle() {
     clearInterval(recommendationsTimer);
     recommendationsTimer =
-      recommendationsList.childElementCount > 1 && !allRecommendationsShown()
+      nextRecommendation() && !allRecommendationsShown()
         ? setInterval(onRecommendationsCycle, RECOMMENDATIONS_CYCLE_MS)
         : 0;
   }
 
   /**
    * The rotation's tick: the next task, unless the page is hidden, the
-   * body is folded away (whoever folded it: the fold is read here, not
+   * card is folded (whoever folded it: the fold is read here, not
    * kept in the timer) or someone is at the task on show (the pointer
-   * is over the body, or the keyboard focus is in it), who is left to
-   * read it, open it or step on.  The task the last tick took off show
+   * is over the body, or the keyboard focus is on the card or on a
+   * step button), who is left to read it, open it or step on.  The
+   * keyboard on one of the two buttons over the card's corner is at
+   * the section, not at its task: the card that was unfolded, or has
+   * given the window back, from the keyboard takes its turns as one
+   * that the pointer has left.  The task the last tick took off show
    * has been kept one turn: its row goes, and the machine whose list
    * it was in is told to drop it from the stored list (none is when
-   * the rows are of another machine's list since).  A lone row left
-   * stays on show.
+   * the rows are of another machine's list since, or the task is
+   * listed no more).  The last task the list has is kept, also when
+   * the reader has stepped back from it to one shown before: the
+   * rotation leaves the list a task, which the card comes back to.
+   * A task without a next one stays on show.
    */
   function onRecommendationsCycle() {
+    const focus = document.activeElement;
     if (
       document.hidden ||
       recommendationsSection.classList.contains('collapsed') ||
       recommendationsHovered ||
-      recommendationsBody.contains(document.activeElement)
+      (recommendationsBody.contains(focus) &&
+        !recommendationTools.contains(focus))
     )
       return;
     const rows = recommendationsList.children;
     const on = rows[recommendationShown];
     const left = recommendationLeft;
+    const listed = listedRecommendations();
     const seen =
       left.machine === recommendationsFrom &&
-      Array.prototype.find.call(rows, li => li.dataset.task === left.task);
+      listed.length > 1 &&
+      Array.prototype.find.call(listed, li => li.dataset.task === left.task);
     recommendationLeft = {task: on.dataset.task, machine: recommendationsFrom};
     if (seen && seen !== on) {
       seen.remove();
@@ -21552,17 +22102,18 @@ window.KissPresence = (function () {
       if (left.machine) cmd.machine = left.machine;
       api.recommendationSeen(cmd);
     }
-    if (rows.length > 1) {
+    if (nextRecommendation()) {
       stepRecommendation(1);
       return;
     }
-    for (const btn of recommendationSteps) btn.disabled = true;
+    paintRecommendationSteps();
     restartRecommendationsCycle();
   }
 
   /**
-   * A click on the < or > button: the task before or after the one on
-   * show, which then has its 30 seconds.
+   * A click on the < or > button: the task that was on show before
+   * the one on show, or the one after it, which then has its 30
+   * seconds.
    *
    * @param {Event} e The click.
    */
@@ -21584,8 +22135,9 @@ window.KissPresence = (function () {
    * A click or Enter / Space on a recommendation row: a new chat with
    * the task in its composer.  The daemon of the machine the list is
    * from is told first which task was opened, its place in the list
-   * and the list's length, so that the next `/recommendations` run
-   * there suggests more of what the user opens.
+   * (the last, for a task that is listed no more) and the list's
+   * length, so that the next `/recommendations` run there suggests
+   * more of what the user opens.
    *
    * @param {Event} e The click or keydown event.
    */
@@ -21595,11 +22147,11 @@ window.KissPresence = (function () {
     const li = target.closest('.recommendation-row');
     if (!li || !li.dataset.task) return;
     e.preventDefault();
-    const rows = Array.from(recommendationsList.children);
+    const rows = Array.from(listedRecommendations());
     api.recommendationClicked(
       panelCommand({
         task: li.dataset.task,
-        position: rows.indexOf(li) + 1,
+        position: rows.indexOf(li) + 1 || rows.length,
         shown: rows.length,
       }),
     );
@@ -22067,8 +22619,11 @@ window.KissPresence = (function () {
   // Two apps of the Apps panel (src/kiss/apps/explorer and
   // source_control) are the workspace's views: Explorer (the file
   // tree, listDir -> dirListing) and Source Control (gitStatus ->
-  // "Changes", gitLog -> commit "Graph").  A view loads while its
-  // app's tab is on screen (workspaceViewShown).
+  // "Changes", gitLog -> commit "Graph").  refreshSidebarDataViews
+  // loads a view only while its app is the one open in the side panel
+  // and that panel is on screen (workspaceViewShown); the reply to a
+  // request already sent is handled, and sends what it owes
+  // (handleDirListing, handleGitStatus), whatever shows.
   const explorerPane = document.getElementById('meta-explorer-pane');
   const scmPane = document.getElementById('meta-scm-pane');
   const explorerTree = document.getElementById('explorer-tree');
@@ -22079,8 +22634,8 @@ window.KissPresence = (function () {
   const scmBranchEl = document.getElementById('scm-branch');
   const scmBodyEl = document.getElementById('scm-body');
   // Task news that arrived while a view was out of sight (its app
-  // closed or another tab on show) is remembered here, so the view
-  // reloads when it next shows.
+  // closed, or the side panel off screen) is remembered here, so the
+  // view reloads when it next shows.
   let explorerDirty = false;
   let scmDirty = false;
 
@@ -22204,21 +22759,22 @@ window.KissPresence = (function () {
   }
 
   /**
-   * Whether the task-info panel is on screen: always on the desktop
-   * remote page, where it is a pane of its own; the open drawer on
-   * the phone remote page.
+   * Whether the task-info panel is on screen: on the desktop remote
+   * page, where it is a pane of its own, unless it is collapsed to
+   * its Apps icon (setMetaCollapsed); the open drawer on the phone
+   * remote page.
    */
   function metaPanelIsOpen() {
     if (!metaPanel) return false;
-    return (
-      document.body.classList.contains('remote-desktop') ||
-      metaPanel.classList.contains('open')
-    );
+    return document.body.classList.contains('remote-desktop')
+      ? !metaCollapsed
+      : metaPanel.classList.contains('open');
   }
 
   /**
    * Whether a workspace view (Explorer or Source Control) is on
-   * screen: the tab of its app is the content tab on show.
+   * screen: its app is the one open in the side panel, which is on
+   * screen itself (appOnScreen).
    *
    * @param {Element} pane #meta-explorer-pane or #meta-scm-pane.
    */
@@ -22228,17 +22784,18 @@ window.KissPresence = (function () {
 
   /**
    * Bring the Explorer / Source Control views up to date with the
-   * current workspace.  Called when their section expands, a tab of
-   * it is picked or the panel comes back on screen, when the active
-   * tab or the workspace scope changes (restoreTab, showContentTab,
-   * applyWorkspaceScope), and — with `force` — whenever the daemon
-   * reports task news (refreshHistory), since a finished task may
-   * have written files or committed.
+   * current workspace.  Called wherever they may have something new
+   * to show, such as when the app of one opens (openApp), when the
+   * panel comes back on screen (setMetaDrawerOpen, setMetaCollapsed),
+   * when the active tab changes (restoreTab, showContentTab) and —
+   * with `force` — whenever the daemon reports task news
+   * (refreshHistory), since a finished task may have written files
+   * or committed.
    *
    * Only a view on screen reloads right away.  Task news marks BOTH
-   * views dirty first, so a view out of sight (its app closed or
-   * behind another tab) reloads the moment it shows instead of
-   * staying stale.  The Schedule, Connectors,
+   * views dirty first, so a view out of sight (its app closed, or
+   * the side panel that shows it) reloads the moment it shows instead
+   * of staying stale.  The Schedule, Connectors,
    * Skills Extensions Plugins, Spend and Recommendations subpanels
    * follow the same machine as the views, from here too
    * (syncSidebarPanelsMachine), as do the model picker and an open
@@ -22266,7 +22823,7 @@ window.KissPresence = (function () {
       // No workspace, so nothing to ask git for and no reason to wait
       // until the view shows: it lets go of the workspace the chat
       // left now, and with it the count on the app's icon, which is
-      // on show whichever tab is.
+      // on show while the app is closed.
       requestSourceControl('', sidebarMachine());
     }
   }
@@ -23772,8 +24329,9 @@ window.KissPresence = (function () {
   // answers every request of the view (stamped with the machine).
   // The status is also per chat (scmTab, see scmTabId): its
   // `taskWorktree` names the worktree THAT chat's task runs in, which
-  // the badge counts, so another chat in the same workspace reloads
-  // the view and a late reply for the previous chat is dropped.
+  // the badge counts, so the view's next load for another chat in the
+  // same workspace is a whole one (refreshSourceControl, pollScmBadge)
+  // and a reply for the previous chat that lands after it is dropped.
   let scmWorkDir = '';
   let scmMachine = '';
   let scmTab = '';
@@ -23960,13 +24518,13 @@ window.KissPresence = (function () {
     // repeated or not: nothing else replaces the error it left in the
     // graph while the tree stands still.
     const failedLog = !ev.error && !!scmLog && !!scmLog.error;
-    // The poll asks for the status alone, so a commit, checkout or
-    // reset made outside a task (a terminal) moves a HEAD under the
-    // log on hand: the log is re-asked under the same token and the
-    // graph waits for it rather than redrawing the old history.  A
-    // repeated status asks too: the log is a git call of its own, and
-    // one read during a checkout that was undone since disagrees with
-    // every status after it.  Not
+    // The poll asks for the status alone of a loaded workspace, so a
+    // commit, checkout or reset made outside a task (a terminal) moves
+    // a HEAD under the log on hand: the log is re-asked under the same
+    // token and the graph waits for it rather than redrawing the old
+    // history.  A repeated status asks too: the log is a git call of
+    // its own, and one read during a checkout that was undone since
+    // disagrees with every status after it.  Not
     // while this generation's log is still on its way: that one
     // walks from the HEAD this status reports.
     const behind = !scmLogPending && (failedLog || scmLogBehind(ev));
@@ -24010,26 +24568,32 @@ window.KissPresence = (function () {
     if (scmPairComplete()) renderScmGraph();
   }
 
-  // The badge of the Apps · Explorer · Source Control header counts
-  // the working tree's modified files, whichever of the tabs is on
-  // show, so it follows the files as they change: while the
-  // page is visible and the daemon connected, the workspace's status
-  // is asked for every SCM_BADGE_POLL_MS (the log, which only moves
-  // on a commit, is not).
+  // The badge on the Source Control app's icon in the Apps grid counts
+  // the working tree's modified files, so it follows the files as they
+  // change: a timer ticks every SCM_BADGE_POLL_MS, and a tick asks git
+  // only while the page is visible, the daemon connected and the side
+  // panel on screen with the grid or the Source Control app
+  // (pollScmBadge): for the status of the workspace the view shows,
+  // unless one is still on its way, or for the whole view of a
+  // workspace, machine or chat it has yet to load.
   const SCM_BADGE_POLL_MS = 5000;
   let scmBadgeTimer = null;
 
   /**
    * One tick of the badge poll: ask git for the sidebar workspace's
    * status under the current token, so the reply repaints the changes
-   * and the badge; a workspace the view has not loaded yet is loaded
-   * whole instead.  Nothing is asked while neither the badge (on the
-   * app's icon in the side panel) nor the app is on screen: the first
-   * tick after one comes back catches up.
+   * and the badge, unless a status is still on its way; a workspace,
+   * machine or chat the view has not loaded yet is loaded whole
+   * instead.  Nothing is asked while the page is hidden or the daemon
+   * away, or while the side panel is off screen or shows the window
+   * of another app in the place of the icons, the one with the badge
+   * among them: the ticks after that catch up.
    */
   function pollScmBadge() {
     if (document.hidden || !daemonConnected) return;
-    if (!metaPanelIsOpen() && !workspaceViewShown(scmPane)) return;
+    if (!metaPanelIsOpen()) return;
+    const open = openedApp();
+    if (open && open !== window.KissApps.appOf(scmPane)) return;
     const wd = sidebarWorkDir();
     const machine = sidebarMachine();
     if (!wd) return;
@@ -29202,86 +29766,113 @@ window.KissPresence = (function () {
   // projects-coverage:end
 
   // apps-coverage:start
-  // ---- The apps of the Apps panel, as tabs ----------------------------
+  // ---- The apps of the Apps panel, in the panel ----------------------
   // An icon of the side panel's Apps grid opens its app (an app of
   // src/kiss/apps: Explorer, Source Control, Machines, Skills, ...) in
-  // a content tab, one per app and window, as the Projects page opens.
-  // The tab shows the app's window (the kit's KissApps), which moves
-  // out of the page's dock (#app-dock) into the tab's view and back
-  // into the dock when the tab closes (dockApp), so what it shows is
-  // kept for the next time it opens.  An app opens at the size of the
-  // content pane; its expand button is the pane's, as for a file.
+  // the Apps section itself: the app's window (the kit's KissApps)
+  // takes the place of the search box, the line under it and the
+  // grid, and the section's first row gets the back button, which
+  // brings those back.  One app is open at most.  The windows of all
+  // the apps stand in #meta-app-host from the start (appKit.js), each
+  // hidden but the open one, so what a window shows is kept for the
+  // next time its app opens.
+  const appBackBtn = document.getElementById('meta-app-back');
+  // How far the grid was scrolled when a window took its place: a box
+  // that is off the page forgets that.
+  let launcherScrollTop = 0;
+  // Whether a press that is not the first of its run (the second of a
+  // double click) belongs to the click that changed what the section
+  // shows.
+  let appsClickRun = false;
 
   /**
-   * The tab of an app, if it is open.
+   * Show the window of an app in the Apps section, or the grid of
+   * the apps: the search box, the line under it and the grid are
+   * away while a window shows, the back button and the windows while
+   * the grid does.  The body on show takes the section's share of
+   * the panel's height (applyMetaSectionLayout), and the grid that is
+   * back is scrolled as far as it was.
    *
-   * @param {string} id The app's id.
-   * @returns {object|undefined} The tab.
+   * @param {string} id The id of the app to show; '' for the grid.
    */
-  function appTab(id) {
-    return tabs.find(t => t.appId === id);
+  function showInAppsPanel(id) {
+    for (const app of window.KissApps.list()) app.window.hidden = app.id !== id;
+    const grid = !id;
+    if (!launcherGrid.hidden) launcherScrollTop = launcherGrid.scrollTop;
+    appBackBtn.hidden = grid;
+    document.getElementById('meta-app-host').hidden = grid;
+    document.getElementById('meta-launcher-search').hidden = !grid;
+    launcherStatus.hidden = !grid;
+    launcherGrid.hidden = !grid;
+    applyMetaSectionLayout();
+    if (grid) launcherGrid.scrollTop = launcherScrollTop;
+    appsClickRun = true;
   }
 
   /**
-   * Show an app, opening its tab when there is none.  The tab belongs
-   * to the chat whose workspace is on screen, like a file opened from
-   * the Explorer.
+   * A press or a click in the Apps section.  The rest of a double
+   * click that opened an app, or brought the grid back, is not a
+   * press on what that put under the pointer: it does nothing.
+   *
+   * @param {MouseEvent} e The `mousedown`, `click` or `dblclick`.
+   */
+  function onAppsSectionPress(e) {
+    if (e.detail < 2) appsClickRun = false;
+    else if (appsClickRun) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }
+
+  /**
+   * The app that is open in the Apps section.
+   *
+   * @returns {Object|undefined} The app (KissApps.get), if one is open.
+   */
+  function openedApp() {
+    return window.KissApps.list().find(app => !app.window.hidden);
+  }
+
+  /**
+   * Open an app: its window takes the place of the Apps grid and
+   * loads what it shows (refreshSidebarDataViews).  The keyboard
+   * goes to the back button: the icon that had it is away.
    *
    * @param {string} id The app's id.
    */
   function openApp(id) {
-    const app = window.KissApps.get(id);
-    let tab = appTab(id);
-    if (!tab) {
-      const workspace = ownerWorkspace();
-      tab = makeTab(app.title);
-      tab.isContentTab = true;
-      tab.contentNotAFile = true;
-      tab.contentPath = '';
-      tab.appId = id;
-      tab.ownerTabId = ownerChatTabId();
-      tab.ownerBrowseMachine = workspace.machine;
-      tab.ownerBrowseWorkDir = workspace.workDir;
-      tabs.push(tab);
-      newContentViewEl(tab, 'kapp-tab-view').appendChild(app.window);
-      app.tile.classList.add('kapp-open');
-    }
-    closeMetaDrawer();
-    switchToTab(tab.id);
+    showInAppsPanel(id);
+    refreshSidebarDataViews(false);
+    appBackBtn.focus();
   }
 
   /**
-   * Put an app's window back into the dock: its tab is closing.
-   *
-   * @param {string} id The app's id.
+   * The back button was pressed: the Apps grid takes the place of
+   * the open app, scrolled as far as it was, and the keyboard goes to
+   * that app's icon.  An icon the grid shows any of takes it where it
+   * stands; one that is wholly out of the grid's box is scrolled into
+   * view, as the browser does for what it focuses: the keyboard is
+   * not left on what is not seen.
    */
-  function dockApp(id) {
-    const app = window.KissApps.get(id);
-    document.getElementById('app-dock').appendChild(app.window);
-    app.tile.classList.remove('kapp-open');
+  function closeApp() {
+    const app = openedApp();
+    showInAppsPanel('');
+    const grid = launcherGrid.getBoundingClientRect();
+    const icon = app.tile.getBoundingClientRect();
+    const shows =
+      Math.min(icon.bottom, grid.bottom) > Math.max(icon.top, grid.top);
+    app.tile.focus({preventScroll: shows});
   }
 
   /**
-   * Whether an app is on screen: its tab is the content tab on show.
+   * Whether an app is on screen: it is the open one, and the side
+   * panel is on screen (metaPanelIsOpen).
    *
    * @param {string} id The app's id.
    * @returns {boolean} Whether it is.
    */
   function appOnScreen(id) {
-    const tab = appTab(id);
-    return Boolean(tab) && shownContentTabId() === tab.id;
-  }
-
-  /**
-   * Draw the icon of an app's tab: the app's drawing on its colour.
-   *
-   * @param {HTMLElement} icon The tab's icon.
-   * @param {string} id The app's id.
-   */
-  function paintAppTabIcon(icon, id) {
-    const app = window.KissApps.get(id);
-    icon.innerHTML = window.KissApps.iconSvg(app.icon, 12);
-    icon.classList.add('kapp-tab-icon', 'kapp-tint-' + app.tint);
+    return !window.KissApps.get(id).window.hidden && metaPanelIsOpen();
   }
 
   /**
@@ -29293,16 +29884,23 @@ window.KissPresence = (function () {
     openApp(e.currentTarget.dataset.app);
   }
 
-  /** Wire the icons of the Apps grid. */
+  /** Wire the icons of the Apps grid and the back button. */
   function setupApps() {
     for (const app of window.KissApps.list())
       app.tile.addEventListener('click', onAppTileClick);
+    appBackBtn.addEventListener('click', closeApp);
+    const section = document.getElementById('meta-launcher-section');
+    for (const type of ['mousedown', 'click', 'dblclick'])
+      section.addEventListener(type, onAppsSectionPress, true);
   }
   // apps-coverage:end
 
   /**
    * Wire the Explorer and Source Control views (their apps).  A view
-   * (re)loads when its app's tab comes on screen (showContentTab).
+   * is brought up to date, loading what it owes if anything
+   * (refreshSidebarDataViews), when its app opens (openApp) and when
+   * the side panel that shows it comes back on screen
+   * (setMetaDrawerOpen, setMetaCollapsed).
    */
   function setupWorkspaceViews() {
     setupApps();
@@ -33106,14 +33704,13 @@ window.KissPresence = (function () {
    * The rows of a fold rest where the layout has them (settleFold).
    * What the page derives from where the transcript rests is derived
    * again, as on a scroll: a scroll event that came while the rows
-   * glided told of rows on their way.  A row that glides to a place
-   * further up stretches what the transcript scrolls over until it
-   * is there, so a held chat that the fold left at its end was still
-   * found short of it (as in autoScrollChat, a hold seen at the end
-   * is out of date); and the task on screen was named, and the
-   * sticky task prompt placed, by where the rows were drawn.  The
-   * glides are over however they ended (KissPresence.whenOver); rows
-   * that a later fold moves anew tell of their own rest.
+   * glided told of rows on their way, and the task on screen was
+   * named, and the sticky task prompt placed, by where the rows were
+   * drawn; and a fold that left a held chat at its end by no scroll
+   * of the browser's told of nothing (as in autoScrollChat, a hold
+   * seen at the end is out of date).  The glides are over however
+   * they ended (KissPresence.whenOver); rows that a later fold moves
+   * anew tell of their own rest.
    *
    * @param {Animation} glide The last of the glides.
    */
@@ -33271,95 +33868,23 @@ window.KissPresence = (function () {
     );
   }
 
-  // ---- A card of the side panel, shown as a move ----
+  // ---- A change of the side panel, shown as a move ----
   //
-  // A press on the header of a card of the side panel opens the card
-  // or folds it, and folds the card that was open; a press on a tab
-  // of a card shows another pane.  As in a fold of the transcript the
-  // layout is final in that step, and the reader is shown the way
-  // (seenSidePanel before the change, settleSidePanel after it): the
-  // headers glide to their places, what came fades in where they
-  // give way, and what left fades out where it stood.
-
-  // What left the side panel and is shown where it stood for as long
-  // as it fades (holdSidePart): {animations: Animation[], panes:
-  // Set<Element>, closed: Element[]}, the animations that show it,
-  // the panes that are held open for it and the parts that it made
-  // inert; null when nothing fades.
-  let sideHold = null;
+  // A press on the fold button of a section of the side panel folds
+  // the section or unfolds it, and an answer of the machine shows
+  // the Recommendations or changes what they hold.  As in a fold of
+  // the transcript the layout is final in that step, and the reader
+  // is shown the way (seenSidePanel before the change,
+  // settleSidePanel after it): the parts that stay glide to their
+  // places, and what came fades in where it is.  Nothing that the
+  // reader sees leaves the panel in such a step: a folded section
+  // keeps its body on show, and the line that says a search of all
+  // the tasks found none (#meta-recommendations-none) is empty when
+  // an answer takes it.
 
   /**
-   * What left the side panel has faded (the first of its fades has
-   * ended: all are equally long), or gives way to the next change
-   * of the panel: nothing of the fade stays on its parts, which are
-   * hidden as the page has them.  Its fades are cancelled with it,
-   * and none of them ends a later one (onSideFadeOver).
-   */
-  function endSideHold() {
-    if (!sideHold) return;
-    for (const animation of sideHold.animations) animation.cancel();
-    for (const el of sideHold.closed) el.inert = false;
-    sideHold = null;
-  }
-
-  /**
-   * A fade of a part that left the side panel is over (holdSidePart):
-   * it ran to its end, or was cancelled.  What fades with it ends
-   * with it; the fade of what ended before ends nothing.
-   *
-   * @param {Animation} fade The fade.
-   */
-  function onSideFadeOver(fade) {
-    if (sideHold && sideHold.animations.includes(fade)) endSideHold();
-  }
-
-  /**
-   * Show *el*, a part that left the side panel, where it stood while
-   * it fades out: the element itself (what it scrolled to, drew and
-   * was styled by its id included), taken out of the layout, so its
-   * room is given up at once, and inert.  Animations hold it there,
-   * over the rules that hide it, and all are cancelled once it has
-   * faded (endSideHold);
-   * they fill until then, so no frame shows the part once more.  The
-   * fade animates the opacity alone, as KissPresence.leave has it
-   * and for as long.
-   *
-   * @param {{animations: Animation[], closed: Element[]}} hold What
-   *   fades with it (sideHold).
-   * @param {Element} el The part.
-   * @param {{box: DOMRect, display: string, opacity: string}} was
-   *   How it was seen (seenSidePanel).
-   * @param {{top: number, left: number}} origin The corner that the
-   *   part is placed from (sidePartOrigin).
-   */
-  function holdSidePart(hold, el, was, origin) {
-    const stood = {
-      display: was.display,
-      position: 'absolute',
-      top: `${was.box.top - origin.top}px`,
-      left: `${was.box.left - origin.left}px`,
-      width: `${was.box.width}px`,
-      height: `${was.box.height}px`,
-      minHeight: '0px',
-      maxHeight: 'none',
-      margin: '0px',
-    };
-    hold.animations.push(el.animate([stood, stood], {fill: 'both'}));
-    const fade = el.animate(
-      {opacity: [was.opacity, 0]},
-      {duration: FOLD_CLOSE_MS, easing: 'ease-in', fill: 'both'},
-    );
-    window.KissPresence.whenOver(fade, onSideFadeOver);
-    hold.animations.push(fade);
-    if (!el.inert) {
-      el.inert = true;
-      hold.closed.push(el);
-    }
-  }
-
-  /**
-   * The corner that *el*, a part of the side panel that is out of
-   * the layout, is placed from: that of the padding box of the panel
+   * The corner that what *el*, a part of the side panel, shows out
+   * of the layout is placed from: that of the padding box of the panel
    * or, of a part of a card that fills the window (panelExpand.js),
    * of the card, which a scrolled box shows further up.
    *
@@ -33394,73 +33919,62 @@ window.KissPresence = (function () {
 
   /**
    * Note what the reader sees of the side panel, before a press
-   * opens or folds a card of it or shows another tab of one, or an
-   * answer of the machine shows the Recommendations card or changes
-   * what it holds: settleSidePanel then shows that change as a move.
+   * folds or unfolds a section of it, or an answer of the machine
+   * shows the Recommendations card or changes what it holds:
+   * settleSidePanel then shows that change as a move.
    *
-   * @param {boolean} [fadesOn] Whether what left at the change before
-   *   goes on fading where it stood: this change is no press, brings
-   *   none of it back and has nothing leave.
    * @returns {{timing: {duration: number, easing: string},
-   *   parts: Map<Element, {box: DOMRect, display: string,
-   *   opacity: string, scrollTop: number}>}|null} How the headers
-   *   glide (glideTiming) and what the panel shows (sidePanelItems),
-   *   each part with its box, the `display` and the opacity it is
-   *   seen with and how far it is scrolled.  Null where nothing is
-   *   to be shown: the panel is not drawn, the page is hidden, under
-   *   prefers-reduced-motion and in a browser that animates nothing.
-   *   What left at the change before and still fades is gone first
-   *   (endSideHold) unless *fadesOn*: the panel is noted as the page
-   *   has it.
+   *   parts: Map<Element, {box: DOMRect}>}|null} How the parts that
+   *   stay glide (glideTiming) and what the panel shows
+   *   (sidePanelItems), each part with its box.  Null where nothing
+   *   is to be shown: the panel is not drawn, the page is hidden,
+   *   under prefers-reduced-motion and in a browser that animates
+   *   nothing.
    */
-  function seenSidePanel(fadesOn) {
+  function seenSidePanel() {
     if (!metaPanel || typeof metaPanel.animate !== 'function') return null;
-    if (!fadesOn) endSideHold();
     if (document.hidden || !metaPanel.getClientRects().length) return null;
     const timing = glideTiming(metaPanel);
     if (!(timing.duration > 0)) return null;
     const parts = new Map();
     for (const el of sidePanelItems(metaPanel, [])) {
       if (!el.getClientRects().length) continue;
-      const style = window.getComputedStyle(el);
-      parts.set(el, {
-        box: el.getBoundingClientRect(),
-        display: style.display,
-        opacity: style.opacity,
-        scrollTop: el.scrollTop,
-      });
+      parts.set(el, {box: el.getBoundingClientRect()});
     }
     return {timing: timing, parts: parts};
   }
 
   /**
-   * A press has opened or folded a card of the side panel, or shown
-   * another tab of one, or an answer of the machine has shown the
-   * Recommendations card or changed what it holds
+   * A press has folded or unfolded a section of the side panel, or an
+   * answer of the machine has shown the Recommendations card or
+   * changed what it holds
    * (settleRecommendations), since *seen* was noted (seenSidePanel): the
    * layout is final, and the reader is shown the way to it, as
    * settleFold shows a fold of the transcript.  The frame of the
    * change draws everything where it was, and from there
-   *   - a part that stays (a header, a separator, the bottom strip)
-   *     glides to its place (a transform), for as long and as eased
-   *     as the stylesheet's changes are (glideTiming), in
-   *     FOLD_CLOSE_MS when nothing came;
+   *   - a part that stays (a row over a body, a separator, the bottom
+   *     strip, the body of a section that was folded) glides to its
+   *     place (a transform), for as long and as eased as the
+   *     stylesheet's changes are (glideTiming), in FOLD_CLOSE_MS
+   *     when nothing came.  *unfolded* stays where the layout has
+   *     it, and counts as a part that came (settleUnfolded);
    *   - a part that came (a tab strip, a status line, a body) fades
-   *     in (KissPresence.come);
-   *   - a part that left fades out where it stood, out of the layout
-   *     (holdSidePart), scrolled as far as it was.
-   * What glides is drawn over what comes and leaves (a `z-index`
-   * for as long as it glides; the parts are flex items): a header
+   *     in (KissPresence.come).
+   * A part that has no box any more is gone in that frame.
+   * What glides is drawn over what comes (a `z-index`
+   * for as long as it glides; the parts are flex items): a row
    * never passes under the body it glides off or onto.  No part is
-   * cut to what the headers have uncovered: a clip that moves has
+   * cut to what the rows have uncovered: a clip that moves has
    * the browser paint its part again in every frame, which a slow
    * device shows as late frames.
    * All is measured before the first of these begins.
    *
    * @param {Object|null} seen What seenSidePanel returned before the
    *   change.
+   * @param {Element} [unfolded] The body of the section that the
+   *   change unfolded.
    */
-  function settleSidePanel(seen) {
+  function settleSidePanel(seen, unfolded) {
     if (!seen) return;
     const timing = seen.timing;
     // The moves under way end here, before a part is measured where
@@ -33469,40 +33983,57 @@ window.KissPresence = (function () {
       const before = rowGlides.get(el);
       if (before) before.cancel();
     }
-    // The parts, each as it was (`was`) and where it is (`box`); one
-    // that left with the corner it is placed from (`origin`).
+    // The parts that the panel shows, each as it was (`was`: none of
+    // one that came) and where it is (`box`).
     const rows = [];
     let folds = true;
     for (const el of sidePanelItems(metaPanel, [])) {
+      if (!el.getClientRects().length) continue;
       const was = seen.parts.get(el);
-      const box = el.getClientRects().length
-        ? el.getBoundingClientRect()
-        : null;
-      if (!was && !box) continue;
-      if (!was) folds = false;
-      rows.push({
-        el: el,
-        was: was,
-        box: box,
-        origin: box ? null : sidePartOrigin(el),
-      });
+      if (!was || el === unfolded) folds = false;
+      rows.push({el: el, was: was, box: el.getBoundingClientRect()});
     }
     if (folds) timing.duration = Math.min(timing.duration, FOLD_CLOSE_MS);
-    const hold = {animations: [], closed: []};
     for (const row of rows) {
       if (!row.was) window.KissPresence.come(row.el);
-      else if (!row.box) holdSidePart(hold, row.el, row.was, row.origin);
-      else if (Math.abs(row.was.box.top - row.box.top) >= 1) {
+      else if (
+        row.el !== unfolded &&
+        Math.abs(row.was.box.top - row.box.top) >= 1
+      ) {
         glideRow(row.el, row.was.box.top - row.box.top, 0, timing);
         row.el.animate({zIndex: [1, 1]}, timing);
       }
     }
-    if (!hold.animations.length) return;
-    sideHold = hold;
-    // A part that left lost what it had scrolled to with its box,
-    // and has a box again.
-    for (const row of rows)
-      if (!row.box && row.was.scrollTop) row.el.scrollTop = row.was.scrollTop;
+  }
+
+  /**
+   * A press has unfolded a section of the side panel since *seen* was
+   * noted (seenSidePanel).  Its *body* stays and shows more, from a
+   * higher top edge to the same bottom edge: gliding up from where it
+   * was, it would pass over what is under it.  The panel is settled
+   * with the body where the layout has it (settleSidePanel); what the
+   * body holds fades in there (KissPresence.come), all but *row*,
+   * which holds the pressed button and glides up from where it stood,
+   * for as long as the separator over the body glides: a press never
+   * moves the button from under the pointer in a step.
+   *
+   * @param {Object|null} seen What seenSidePanel returned before the
+   *   press.
+   * @param {Element} body The body of the section.
+   * @param {Element} row The child of *body* that holds the button.
+   * @param {number} top The upper edge of *row* in the window before
+   *   the press.
+   */
+  function settleUnfolded(seen, body, row, top) {
+    settleSidePanel(seen, body);
+    if (!seen) return;
+    // A glide of the row that is under way ends before the row is
+    // measured where the layout has it.
+    const before = rowGlides.get(row);
+    if (before) before.cancel();
+    for (const part of body.children)
+      if (part !== row) window.KissPresence.come(part);
+    glideRow(row, top - row.getBoundingClientRect().top, 0, seen.timing);
   }
 
   // ---- What the Recommendations card holds, changed as a move ----
@@ -33512,8 +34043,8 @@ window.KissPresence = (function () {
   // more or less.  The layout is final in that step, and as the rows
   // of the Chats list do (settleHistoryRows) what left fades out
   // where it stood, in a copy that is no part of the card, while what
-  // came fades in where it stays; the headers that give or take the
-  // room glide (settleSidePanel).
+  // came fades in where it stays; the separator over the body, which
+  // gives or takes the room, glides (settleSidePanel).
 
   /**
    * Whether *el*, a part of the body of the Recommendations card, is
@@ -33532,7 +34063,8 @@ window.KissPresence = (function () {
 
   /**
    * What the body of the Recommendations card shows: the step
-   * buttons, the line that says why there is no task (the machine's
+   * buttons, the two buttons over the card's corner, the line that
+   * says why there is no task (the machine's
    * error, or that none is suggested) and the rows (the one on show
    * and, while a step slides, the one that it replaces).
    *
@@ -33541,6 +34073,7 @@ window.KissPresence = (function () {
   function recommendationParts() {
     return [
       ...recommendationSteps,
+      recommendationTools,
       recommendationsStatus,
       recommendationsEmpty,
       ...recommendationsList.children,
@@ -33661,17 +34194,10 @@ window.KissPresence = (function () {
    *   holds, is then never drawn more opaque than the part was, also
    *   while the body fades in) and a copy of it as it is.
    *   Null where nothing is to be shown: the panel shows no move
-   *   (*seen* is null), or the body is not drawn (the section is
-   *   hidden still) or folded (a press that folded it just before
-   *   has it fade as it was).
+   *   (*seen* is null), or the body is not drawn (it has no box).
    */
   function seenRecommendations(seen) {
-    if (
-      !seen ||
-      !seen.parts.has(recommendationsBody) ||
-      recommendationsSection.classList.contains('collapsed')
-    )
-      return null;
+    if (!seen || !seen.parts.has(recommendationsBody)) return null;
     const stood = new Map();
     const held = recommendationsBodyOpacity();
     for (const el of recommendationParts()) {
@@ -33750,8 +34276,9 @@ window.KissPresence = (function () {
    *   - what was drawn and is so no more fades out where it stood
    *     (showLeavingRecommendation).
    * The body is noted where it is now: what it shows changes in
-   * place, so it does not glide with the headers (settleSidePanel),
-   * which would draw a taller body over the strip under it.
+   * place, so it does not glide with the separator over it
+   * (settleSidePanel), which would draw a taller body over the strip
+   * under it.
    * All is measured before the first of these begins.  What came or
    * changed is drawn by no frame yet (noteUndrawnRecommendations):
    * every part where nothing was noted (the card came on show, or
@@ -37228,8 +37755,37 @@ window.KissPresence = (function () {
     '.bash-panel-content, .llm-panel, .tc-b, .tr, ' +
     '.prompt-body, .system-prompt-body';
 
+  /**
+   * How tall what *el* scrolls over is where its rows rest.  A row
+   * that glides to its place (glideRow) is drawn off it until it is
+   * there, and the browser counts what is drawn: a row that sets out
+   * from under the end of what scrolls makes it taller for as long.
+   * A panel put at that end would be scrolled past its own, and be
+   * taken back by the browser once the row has come up; one that
+   * rests at its end would be found short of it.  So the glides are
+   * taken off their rows for the measure, and go on from where they
+   * were.
+   *
+   * @param {Element} el The chat, or a panel of it that scrolls.
+   * @returns {number} The scroll height, in pixels.
+   */
+  function restScrollHeight(el) {
+    const glides = [];
+    // Where nothing is animated (the DOM of the node tests) no row glides.
+    if (typeof el.getAnimations === 'function')
+      for (const glide of el.getAnimations({subtree: true})) {
+        const row = glide.effect.target;
+        if (rowGlides.get(row) !== glide) continue;
+        glides.push({glide: glide, row: row});
+        glide.effect.target = null;
+      }
+    const height = el.scrollHeight;
+    for (const {glide, row} of glides) glide.effect.target = row;
+    return height;
+  }
+
   function scrollPanelToEnd(el) {
-    const top = Math.max(0, el.scrollHeight - el.clientHeight);
+    const top = Math.max(0, restScrollHeight(el) - el.clientHeight);
     if (el.scrollTop !== top) el.scrollTop = top;
   }
 
@@ -37252,7 +37808,7 @@ window.KissPresence = (function () {
   let chatTop = 0;
 
   function distanceFromBottom(el) {
-    return Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+    return Math.max(0, restScrollHeight(el) - el.clientHeight - el.scrollTop);
   }
 
   /**
@@ -38221,6 +38777,36 @@ window.KissPresence = (function () {
   }
 
   /**
+   * The heights of the rows of the welcome *page* as it is laid out
+   * now, for a `grid-template-rows` that holds them.  Chromium tells
+   * a height in six digits and cuts one it is given down to the step
+   * of its layout (a 64th of a pixel): a row of 170.078125px is told
+   * as 170.078px and, held at that, is 170.0625px high.  The parts
+   * of a page held so stand a step or more off the places they come
+   * to rest in, and are drawn a pixel off them where that crosses a
+   * pixel's edge.  So each height is given one higher in its sixth
+   * digit: no lower than the row is, and higher by less than a step
+   * (WebKit, which tells every digit, cuts that off again).  A row
+   * of ten thousand pixels or more, whose sixth digit is more than a
+   * step, and a height told in another way (`1e+06px`) are held as
+   * they are told.
+   *
+   * @param {Element} page The welcome page, shown.
+   * @returns {string} The heights, in pixels.
+   */
+  function welcomeRows(page) {
+    return window
+      .getComputedStyle(page)
+      .gridTemplateRows.replace(/[\d.e+-]+(?=px)/gi, told => {
+        const height = Number(told);
+        if (!/^[\d.]+$/.test(told) || !(height > 0 && height < 10000)) {
+          return told;
+        }
+        return height + 10 ** (Math.floor(Math.log10(height)) - 5);
+      });
+  }
+
+  /**
    * A row gives up room to a transcript that shows the welcome *page*,
    * or takes room from it; the page's box is as high as the
    * transcript.  By that height the page has a logo and a supporting
@@ -38366,7 +38952,7 @@ window.KissPresence = (function () {
     // The welcome page with the room that the row leaves it, before
     // the panels that leave the row are drawn in it again.
     const page = shownWelcome();
-    const rows = page && window.getComputedStyle(page).gridTemplateRows;
+    const rows = page && welcomeRows(page);
     const places = page && welcomeBoxes(page);
     for (const panel of closed) {
       panel.dataset.leaving = '';
@@ -41801,15 +42387,10 @@ window.KissPresence = (function () {
     );
   }
 
-  /** Whether the keyboard is in a content view of the content pane
-   *  (editor, terminal, browser screen): the composer must not take it
-   *  from there.  An app's window (.kapp: Explorer, Machines, ...) is
-   *  a panel, not such a view, as it was in the side panel. */
+  /** Whether the keyboard is in the content pane (editor, terminal,
+   *  browser screen): the composer must not take it from there. */
   function contentViewHasFocus() {
-    const el = document.activeElement;
-    return Boolean(
-      contentArea && contentArea.contains(el) && !el.closest('.kapp'),
-    );
+    return Boolean(contentArea && contentArea.contains(document.activeElement));
   }
 
   /** Whether *el* is a text-entry control (typing goes into it). */
@@ -42366,8 +42947,8 @@ window.KissPresence = (function () {
     // Task news (a run started or finished, a commit landed) may have
     // changed the workspace: re-list the Explorer folders on screen /
     // re-read git for the Source Control view.  A hidden view — or one
-    // behind a closed phone drawer — is only marked dirty and reloads
-    // when it next shows.
+    // behind a closed phone drawer or in a collapsed side panel — is
+    // only marked dirty and reloads when it next shows.
     refreshSidebarDataViews(true);
     // And the tags of the task the Task Info line shows: the task's
     // end derives them, and another surface's edit of a registered
@@ -44698,6 +45279,12 @@ window.KissPresence = (function () {
         break;
       case 'googleSynced':
         onGoogleSynced(ev);
+        break;
+      case 'googleSyncNoted':
+        // The daemon's answer to what the frame of an Office tab said
+        // of a file (`note`): whether it is kept, and which files are
+        // another page's.  The frame goes on with the file only then.
+        answerGoogleFrame(ev, 'noted');
         break;
       case 'officeAiReply':
         onOfficeAiReply(ev);
@@ -60218,9 +60805,6 @@ window.KissPresence = (function () {
   }
 
   function closeSidebar(force) {
-    // The Chats panel, when it fills the window, gives the window back
-    // to what was picked in it (media/panelExpand.js).
-    if (window.PanelExpand) window.PanelExpand.close(sidebar);
     if (force !== true && document.body.classList.contains('remote-desktop')) {
       return;
     }
@@ -60415,19 +60999,15 @@ window.KissPresence = (function () {
   document.addEventListener('keydown', onSheetEscape, true);
 
   /**
-   * The user turned to the rest of the page with the settings open (a
-   * press or the keyboard focus outside the panel, which covers
-   * nothing): what was edited until then is saved as a close would
-   * save it, so that a task sent meanwhile runs with the settings the
-   * panel shows.  An open custom-model edit holds the Custom Models
-   * boxes with that model's name, endpoint, key and headers, which are
-   * no settings: they wait, marked as they are, until the edit ends
-   * (cancelCustomModelEdit); what else was edited is saved.
-   * @param {Event} e The pointerdown or focusin.
+   * Save what was edited in the open settings sheet until now, as a
+   * close would save it, and take those edits for saved: a later save
+   * sends none of them again, and the daemon's next values are shown
+   * in their fields.  An open custom-model edit holds the Custom
+   * Models boxes with that model's name, endpoint, key and headers,
+   * which are no settings: they wait, marked as they are, until the
+   * edit ends (cancelCustomModelEdit); what else was edited is saved.
    */
-  function onSettingsLeft(e) {
-    if (!settingsPanel.classList.contains('open')) return;
-    if (settingsPanel.contains(e.target)) return;
+  function saveSettingsEdits() {
     const held =
       customModelEditName === null
         ? []
@@ -60436,6 +61016,20 @@ window.KissPresence = (function () {
     saveSettingsIfPopulated();
     settingsEditedFields.clear();
     held.forEach(id => settingsEditedFields.add(id));
+  }
+
+  /**
+   * The user turned to the rest of the page with the settings open (a
+   * press or the keyboard focus outside the panel, which covers
+   * nothing): what was edited until then is saved (saveSettingsEdits),
+   * so that a task sent meanwhile runs with the settings the panel
+   * shows.
+   * @param {Event} e The pointerdown or focusin.
+   */
+  function onSettingsLeft(e) {
+    if (!settingsPanel.classList.contains('open')) return;
+    if (settingsPanel.contains(e.target)) return;
+    saveSettingsEdits();
   }
   document.addEventListener('pointerdown', onSettingsLeft, true);
   document.addEventListener('focusin', onSettingsLeft);
@@ -60922,6 +61516,10 @@ window.KissPresence = (function () {
   // is on its way a poll's URL (that of the mode it replaces) ends no
   // poll.
   let tunnelModeAwaited = 0;
+  // The number of the newest of them that chose the free tunnel on the
+  // remote password alone (useFreeTunnel), 0 before the first: its
+  // refusal may be for the password in the box (showTunnelStatus).
+  let tunnelFreeAsked = 0;
   // The last tunnelStatus of the sheet's machine: null until it
   // answers, and after an answer that lists no modes.
   let tunnelStatus = null;
@@ -60948,10 +61546,14 @@ window.KissPresence = (function () {
   // sheet opened: a status does not repaint these.
   const tunnelTypedBoxes = new Set();
   // The machine ('' = this daemon) whose last tunnelStatus said that
-  // nobody is signed in there, null when the last one did not: that
-  // machine's sheet holds the subpanel open (pinInternetAccessPanel),
-  // from the moment it opens again.
+  // nobody is signed in there and nothing publishes it, null when the
+  // last one did not: that machine's sheet holds the subpanel open
+  // (pinInternetAccessPanel), from the moment it opens again.
   let tunnelSignedOutMachine = null;
+  // The id of the free Cloudflare tunnel among a status's modes
+  // (tunnel_backends.CLOUDFLARE): the one mode a machine nobody is
+  // signed in on can be told to run, on the remote password alone.
+  const FREE_TUNNEL_MODE = 'cloudflare';
   // @@singularity:allowed-users-state@@
 
   /**
@@ -60985,12 +61587,18 @@ window.KissPresence = (function () {
    * Internet" subpanel from what the sheet knows: its machine's last
    * tunnelStatus, the mode picked but not in force, and the sign-in a
    * button started.  Without a status the controls stay hidden.  While
-   * nobody is signed in (`signInRequired`) the sign-in is all there
-   * is; signed in, the account with its Sign out, the modes and the
-   * fields of the one selected.  The Google and Okta buttons are for
-   * a machine nobody is signed in on: an account that is signed in
-   * sees neither, and changes its server or name with the button of
-   * those fields.
+   * nobody is signed in (`signInRequired`) the sheet asks for what
+   * publishes the machine: a sign-in, or, of a daemon that knows it
+   * (its status says `passwordOnly`, true or false; an older one says
+   * nothing and is offered the sign-in alone), the free Cloudflare
+   * tunnel on the remote password alone.  Once that tunnel is on
+   * (`passwordOnly` true) the sheet says so, with its Stop (and why
+   * the daemon could not stop it, when it could not), and keeps the
+   * sign-in buttons: every other mode takes a sign-in.  Signed in,
+   * the account with its Sign out, the modes and the fields of the one
+   * selected.  The Google and Okta buttons are for a machine nobody is
+   * signed in on: an account that is signed in sees neither, and
+   * changes its server or name with the button of those fields.
    */
   function renderTunnelSettings() {
     const el = id => document.getElementById(id);
@@ -61001,7 +61609,18 @@ window.KissPresence = (function () {
     renderTunnelMachineUrl(status ? status.url : '');
     if (!status) return;
     const signedOut = !!status.signInRequired;
-    el('tunnel-sign-in-note').hidden = !signedOut;
+    const freeOn = signedOut && status.passwordOnly === true;
+    const freeOffered = signedOut && status.passwordOnly === false;
+    el('tunnel-sign-in-note').hidden = !signedOut || freeOn || freeOffered;
+    el('tunnel-ask-note').hidden = !freeOffered;
+    el('tunnel-free-on-row').hidden = !freeOn;
+    el('tunnel-free-on-note').hidden = !freeOn;
+    // Why the daemon could not stop that tunnel, under its row: the
+    // note of the modes, which says a refusal to an account, is
+    // hidden with them, and so is the line under the other button.
+    const stopError = el('tunnel-free-stop-error');
+    stopError.textContent = freeOn ? tunnelModeError : '';
+    stopError.hidden = !stopError.textContent;
     el('tunnel-account-row').hidden = !status.account;
     el('tunnel-account').textContent = status.account
       ? 'Signed in as ' + status.account
@@ -61051,6 +61670,14 @@ window.KissPresence = (function () {
     }
     el('tunnel-server-apply-row').hidden = !status.account;
     setTunnelLoginButtonDisabled(el('tunnel-server-apply'), signingIn);
+    // The free tunnel's button, and under it why the daemon (or the
+    // empty password box) did not turn that tunnel on: the note of
+    // the modes, which says it elsewhere, is hidden with them.
+    el('tunnel-free-row').hidden = !freeOffered;
+    setTunnelLoginButtonDisabled(el('tunnel-free-use'), signingIn);
+    const freeError = el('tunnel-free-error');
+    freeError.textContent = freeOffered ? tunnelModeError : '';
+    freeError.hidden = !freeError.textContent;
     renderTunnelLoginStatus(status);
   }
 
@@ -61208,6 +61835,18 @@ window.KissPresence = (function () {
     if (ev.generation > 0 && ev.generation === tunnelModeAwaited) {
       tunnelModeAwaited = 0;
       refusal = ev.error;
+      // The choice of the free tunnel names the password in the box
+      // (useFreeTunnel), and a machine that refuses it may have another
+      // one stored: its settings are read again, and the box then shows
+      // the password it has, unless one was typed since.  A machine
+      // that did not answer (no status) is not asked.
+      if (
+        refusal &&
+        ev.generation === tunnelFreeAsked &&
+        Array.isArray(ev.modes)
+      ) {
+        api.getConfig(settingsCommand({}));
+      }
       // The polls already put may have read the mode before it: only
       // a status asked for from now on concludes the change.
       tunnelPollFrom = tunnelPollAsked;
@@ -61219,8 +61858,12 @@ window.KissPresence = (function () {
       refusal = ev.error;
     }
     tunnelStatus = Array.isArray(ev.modes) ? ev : null;
+    // A machine whose free tunnel runs on the password alone waits for
+    // no sign-in: its subpanel folds like any other.
     tunnelSignedOutMachine =
-      tunnelStatus && ev.signInRequired ? settingsMachine : null;
+      tunnelStatus && ev.signInRequired && !ev.passwordOnly
+        ? settingsMachine
+        : null;
     // @@singularity:tunnel-guest-signed-out@@
     // @@singularity:allowed-users-answered@@
     pinInternetAccessPanel();
@@ -61386,10 +62029,58 @@ window.KissPresence = (function () {
   }
 
   /**
+   * "Use the free Cloudflare tunnel with the remote password": the
+   * other answer of a machine nobody is signed in on.  Its daemon
+   * turns the free tunnel on for nobody (`passwordOnly`), to be reached
+   * with the remote password alone, and answers as to a mode picked.
+   * The password in the box is the one meant, so the sheet's edits
+   * are saved first, as turning to the rest of the page saves them
+   * (saveSettingsEdits: once, and the box then shows what the daemon
+   * stored); a password that was not typed since the sheet opened is
+   * saved by nothing, as no field is that was not edited.  The daemon
+   * takes the save and the mode in the order sent, and is told the
+   * password the tunnel is turned on for (`remotePassword`): one that
+   * has another stored (the save could not be made, a registered
+   * machine did not take it, the password was changed elsewhere since
+   * the sheet read it) turns no tunnel on, to be reached with a
+   * password its owner did not see, and says so under the button; the
+   * box then takes the password that is stored (showTunnelStatus).
+   * With an empty box there is nothing to be reached with: nothing is
+   * sent, and the line under the button says why.
+   */
+  function useFreeTunnel() {
+    tunnelModePick = '';
+    const password = document
+      .getElementById('cfg-remote-password')
+      .value.trim();
+    if (!password) {
+      tunnelModeError = 'Type a remote password first.';
+      renderTunnelSettings();
+      return;
+    }
+    saveSettingsEdits();
+    tunnelModeError = '';
+    tunnelModeAwaited = ++tunnelPollAsked;
+    tunnelFreeAsked = tunnelModeAwaited;
+    api.setTunnelMode(
+      settingsCommand({
+        mode: FREE_TUNNEL_MODE,
+        passwordOnly: true,
+        remotePassword: password,
+        generation: tunnelModeAwaited,
+      }),
+    );
+    startTunnelPoll();
+    renderTunnelSettings();
+  }
+
+  /**
    * "Sign out": the sheet's machine forgets its sign-in and stops its
    * tunnel; its tunnelStatus reply then asks for a sign-in again.  The
    * answer to a poll's question put before it says how things stood,
-   * and is dropped when it comes after (showTunnelStatus).
+   * and is dropped when it comes after (showTunnelStatus).  "Stop",
+   * of a free tunnel that runs on the remote password alone, is the
+   * same command: the daemon takes that choice back with the sign-in.
    */
   function logoutTunnel() {
     tunnelModePick = '';
@@ -61508,6 +62199,8 @@ window.KissPresence = (function () {
     el('tunnel-login-okta').addEventListener('click', startTunnelLogin);
     el('tunnel-server-apply').addEventListener('click', startTunnelLogin);
     el('tunnel-logout').addEventListener('click', logoutTunnel);
+    el('tunnel-free-use').addEventListener('click', useFreeTunnel);
+    el('tunnel-free-stop').addEventListener('click', logoutTunnel);
     // @@singularity:allowed-users-wire@@
   }
   // tunnelsettings-coverage:end

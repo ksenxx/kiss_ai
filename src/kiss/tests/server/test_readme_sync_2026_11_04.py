@@ -26,6 +26,7 @@ from pathlib import Path
 
 from kiss.agents.seas.autorouter import autorouter_sea
 from kiss.agents.seas.bestrouter import bestrouter_sea
+from kiss.agents.seas.brbestrouter import brbestrouter_sea
 from kiss.agents.seas.ccxbestrouter import ccxbestrouter_sea
 from kiss.agents.seas.coding import coding_sea, gate_readers, shell_changes
 from kiss.agents.seas.orbestrouter import orbestrouter_sea
@@ -103,6 +104,15 @@ def test_readmes_name_the_router_models() -> None:
             orbestrouter_sea.SIMPLE_MODEL,
             orbestrouter_sea.PRIMARY_MODEL,
             orbestrouter_sea.REVIEW_MODEL,
+            # Art and refusals: the bestrouter's two models and the derived routers' own.
+            bestrouter_sea.ART_MODEL,
+            bestrouter_sea.SECURITY_MODEL,
+            orbestrouter_sea.ART_MODEL,
+            orbestrouter_sea.SECURITY_MODEL,
+            ccxbestrouter_sea.ART_MODEL,
+            ccxbestrouter_sea.SECURITY_MODEL,
+            brbestrouter_sea.ART_MODEL,
+            brbestrouter_sea.SECURITY_MODEL,
         ):
             assert f"`{name}`" in readme, name
     assert "`bestrouter_sea.SIMPLE_MODEL`" in _SERVER_README

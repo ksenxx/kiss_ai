@@ -210,6 +210,11 @@ class _UpdateCheckTestBase(IsolatedAsyncioTestCase):
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
+        # A clone to update from: a machine with the private package and none
+        # is offered no update (web_server._public_update_only).
+        self.server._install_root = Path(self.tmpdir) / "clone"
+        self.server._install_root.mkdir()
+        (self.server._install_root / "install.sh").touch()
         await self.server.start_async()
         self.addAsyncCleanup(self.server.stop_async)
 

@@ -17,6 +17,12 @@ queued) when the writer thread had not started yet, and waited forever
 for a ``task_done()`` when the writer reference was a thread that had
 died with an event still queued.
 
+The writer copies the head of the queue while producers append to its
+tail without the lock.  It once did so through an iterator over the live
+deque, made in one call and read in the next: a producer that got the
+interpreter between the two made the read raise ``RuntimeError: deque
+mutated during iteration``, and the writer thread ended with it.
+
 Each scenario runs in its own child ``python`` bounded by a timeout: the
 regressions it looks for hang a flush, and a hung flush (or a poisoned
 queue that the test's own drain would wait on) must fail the test, not
@@ -35,6 +41,7 @@ from pathlib import Path
 from typing import cast
 
 import kiss.agents.sorcar.persistence as th
+from kiss.core.locked import locked_call
 from kiss.core.processes import run_process_group
 from kiss.tests.conftest import source_pinned_env
 
@@ -157,6 +164,63 @@ def dead_writer_scenario(root: str) -> None:
     assert [event["content"] for event in _persisted(task_id)] == ["hello"]
 
 
+#: Batches ``batch_take_scenario`` takes while the producer appends.  The iterator the writer
+#: once took a batch through was cut by an append in about one batch of 250 there (measured
+#: on macOS, Linux and Windows), within the first 30 ms.
+_BATCHES_UNDER_APPENDS = 20_000
+_BACKLOG = 20_000
+
+
+def _append_flat_out(item: tuple[str, str, float, str], stop: threading.Event) -> None:
+    """Append *item* to the writer's queue as fast as this thread gets the interpreter.
+
+    As ``_queue_chat_event`` appends: without ``_pending_cond``.  At most
+    ``_BACKLOG`` events stand in the queue.
+    """
+    while not stop.is_set():
+        if len(th._event_deque) < _BACKLOG:
+            th._event_deque.append(item)
+
+
+def batch_take_scenario(root: str) -> None:
+    """A producer appends while the head of the queue is taken, batch after batch.
+
+    No writer thread runs meanwhile: the scenario takes and pops the
+    batches with the writer's own two steps, as the writer's loop calls
+    them, and persists nothing, so it gets through thousands of batches
+    a second.  The interpreter goes from thread to thread every 10 µs,
+    so the producer comes between two steps of a take many times a
+    second, as it does once in a long while at the usual 5 ms.  A writer
+    then persists what is left.
+    """
+    task_id = _task_in(root, "event writer batch take task")
+    th._stop_event_writer()
+    assert th._event_writer_thread is None
+    item = (task_id, json.dumps({"type": "text_delta", "text": "x"}), time.time(),
+            th._current_db_path())
+    stop = threading.Event()
+    producer = threading.Thread(target=_append_flat_out, args=(item, stop), daemon=True)
+    usual = sys.getswitchinterval()
+    sys.setswitchinterval(1e-5)
+    producer.start()
+    taken = 0
+    try:
+        for _ in range(_BATCHES_UNDER_APPENDS):
+            batch = locked_call(th._pending_cond, th._take_batch_locked)
+            assert all(event is item for event in batch)
+            locked_call(th._pending_cond, th._release_batch_locked, len(batch))
+            taken += len(batch)
+    finally:
+        stop.set()
+        producer.join(10)
+        sys.setswitchinterval(usual)
+    assert taken > _BATCHES_UNDER_APPENDS, taken
+    left = th._pending_count()
+    th._flush_chat_events()
+    assert th._pending_count() == 0
+    assert len(_persisted(task_id)) == left
+
+
 def test_five_thread_stress_no_attribute_error_no_lost_events(tmp_path: Path) -> None:
     _run_scenario(tmp_path, "stress_scenario")
 
@@ -167,3 +231,9 @@ def test_flush_blocks_until_persisted_when_writer_not_started(tmp_path: Path) ->
 
 def test_flush_does_not_hang_when_writer_thread_dead(tmp_path: Path) -> None:
     _run_scenario(tmp_path, "dead_writer_scenario")
+
+
+def test_a_producer_that_appends_while_the_writer_takes_its_batch_does_not_end_the_writer(
+    tmp_path: Path,
+) -> None:
+    _run_scenario(tmp_path, "batch_take_scenario")

@@ -50,18 +50,21 @@ TAIL_LINES = 15
 """Lines of each machine's install output kept in the report."""
 
 FIND_CHECKOUTS = (
+    "sh -c '"
     'for s in "" /kiss; do for h in "$HOME/kiss" "$HOME"/*/; do d="${h%/}$s"; '
     '[ -f "$d/install.sh" ] || continue; '
     'u="$(git -C "$d" remote get-url origin 2>/dev/null)" && printf "%s\\t%s\\n" "$d" "$u"; '
-    "done; done; true"
+    "done; done; true'"
 )
 """Shell listing ``<dir>\\t<origin url>`` for each directory holding an install.sh.
 
 The directories looked at are ``~/kiss`` and every ``~/<dir>``, then the
 ``kiss`` folder in each of them (a clone kept in a folder of projects,
 such as ``~/work/kiss``).  ``~/<dir>/kiss`` is a plain path, not a glob,
-so the folder is never listed and a login shell that fails on an
-unmatched glob (zsh) runs the loop all the same.
+so the folder is never listed.  The loop runs in ``sh``, which leaves a
+glob that matches nothing as it is written: the login shell may be zsh,
+which fails on one, and ``~/*/`` matches nothing in a home whose folders
+are all hidden (a customer's machine that holds ``~/.kiss`` alone).
 """
 
 ADD_TO_PROMPT = "Run ./install.sh in the private kiss checkout of every registered machine."
@@ -167,7 +170,7 @@ def install_machine(
     except subprocess.TimeoutExpired:
         return f"{head}: FAILED: no answer to the checkout search within {search_timeout} s."
     if found.returncode != 0:
-        return f"{head}: FAILED: cannot connect: {_tail(found.stdout) or found.returncode}"
+        return f"{head}: FAILED: cannot connect: {output_tail(found.stdout) or found.returncode}"
     checkout = find_checkout(found.stdout)
     if not checkout:
         return f"{head}: FAILED: no clone of {PRIVATE_REPO_URL} with an install.sh in the home."
@@ -177,7 +180,7 @@ def install_machine(
     except subprocess.TimeoutExpired:
         return f"{head}: FAILED: install.sh in {checkout} ran over {timeout} s."
     status = "ok" if done.returncode == 0 else f"FAILED: install.sh exited {done.returncode}"
-    return f"{head}: {status} in {checkout}\n{_tail(done.stdout)}"
+    return f"{head}: {status} in {checkout}\n{output_tail(done.stdout)}"
 
 
 def find_checkout(listing: str) -> str:
@@ -195,9 +198,12 @@ def find_checkout(listing: str) -> str:
 
 
 def _ssh(
-    login: str, command: str, timeout: int, stop: threading.Event
+    login: str, command: str, timeout: int, stop: threading.Event,
+    stdin: int = subprocess.DEVNULL,
 ) -> subprocess.CompletedProcess[str]:
     """Run *command* on *login*; its stdout, then what the local ssh wrote to stderr.
+
+    *stdin* is the file descriptor the command reads, nothing by default.
 
     The remote shell folds the command's stderr into its stdout (``exec 2>&1``), so
     the two keep their order; ssh's own complaints (a refused connection) follow.
@@ -214,7 +220,9 @@ def _ssh(
     if stop.is_set():
         raise InstallStopped
     args = ssh_command(login, command=f"exec 2>&1; {command}")
-    done = run_process_group(args, timeout, between_slices=partial(_raise_if_stopped, stop))
+    done = run_process_group(
+        args, timeout, between_slices=partial(_raise_if_stopped, stop), stdin=stdin,
+    )
     return subprocess.CompletedProcess(args, done.returncode, done.stdout + done.stderr)
 
 
@@ -224,8 +232,18 @@ def _raise_if_stopped(stop: threading.Event) -> None:
         raise InstallStopped
 
 
-def _tail(output: str) -> str:
-    """The last :data:`TAIL_LINES` non-blank lines of *output*, uncoloured, password redacted."""
+def output_tail(output: str) -> str:
+    """Return the end of what an installer printed, as it is shown to the user.
+
+    Args:
+        output: What the installer wrote (``install.sh``, or the public
+            bootstrap installer that ``/machine`` runs).
+
+    Returns:
+        The last :data:`TAIL_LINES` non-blank lines of *output*,
+        uncoloured, with the remote password that the installer prints
+        left out.
+    """
     lines = [line for line in _ANSI.sub("", output).splitlines() if line.strip()]
     return "\n".join(_PASSWORD.sub(r"\1[redacted]", line) for line in lines[-TAIL_LINES:])
 

@@ -8,12 +8,10 @@
 // `PanelExpand.attach(el, {label, header})` gives the element `el` a
 // button in its top right corner: the last button of the row the
 // selector `header` finds where the panel has a header row, a button
-// over the corner of the element itself where it has none.  It is a
-// big button (main.css sizes it), but one of the row's small icon
-// buttons in the short header of a sub panel of the right sidebar,
-// which stays as short as it is without it.  A press makes the panel
-// fill the window of the app, over everything else, and turns the
-// button into the big close button of the same corner; that button,
+// over the corner of the element itself where it has none.  A press
+// makes the panel fill the window of the app, over everything else,
+// and turns the button into the close button of the same corner, as
+// large as it was (main.css sizes it); that button,
 // Escape and `PanelExpand.close()` bring the panel back.  One panel
 // fills the window at a time: expanding another closes the first.
 // A press and Escape show the change as a blend of the window's two
@@ -26,7 +24,9 @@
 //
 // The panel is never moved in the document, so nothing in it is built
 // again and no listener is lost.  It wears the class `kiss-expanded`
-// (main.css fixes it over the window), <body> wears
+// (main.css fixes it over the window; the content pane of the desktop
+// page is a box of the grid of panes instead, with the side panel
+// beside it: remote-codex.css), <body> wears
 // `kiss-panel-expanded`, and every element between the two wears
 // `kiss-expand-path`, which takes away what would hold a fixed box
 // back or cut it (a drawer's transform, a containment, a layer of its
@@ -119,7 +119,11 @@
    * panel's corner when it has no such row.  The row is the last
    * element the selector `panel.header` finds in the panel: of the
    * rows that head a panel side by side, or one over the other, the
-   * one that ends at its top right corner.  The keyboard stays on a
+   * one that ends at its top right corner.  A panel that another row
+   * heads while it fills the window says so in the selector (the
+   * class `kiss-expanded`), and is asked again when it has taken the
+   * window and when it has given it back (`expand`, `shut`).  The
+   * keyboard stays on a
    * button that is moved, and a button moved to another row is seen
    * in its place at once (`depict`), the one button of that row
    * (`undepict`).
@@ -240,6 +244,7 @@
     for (const up of lifted) up.setAttribute('inert', '');
     paint(panel, false);
     tell(el, false);
+    place(el, panel);
     for (const [box, was] of scrolls) {
       box.scrollTop = was.top;
       if (was.end && !atEnd(box)) box.scrollTop = box.scrollHeight;
@@ -322,6 +327,7 @@
       guard.observe(node, {attributes: true, attributeFilter: HIDERS});
     }
     tell(el, true);
+    place(el, panel);
   }
 
   /**
@@ -508,18 +514,17 @@
     },
   };
 
-  /**
-   * The name of a sub panel of the right sidebar: what it is labelled
-   * with, or the words of its header.
-   */
-  function sectionName(section) {
-    return (
-      section.getAttribute('aria-label') ||
-      section.querySelector('.meta-section-toggle').textContent.trim()
-    );
-  }
-
-  // The app's panels.  A tabbed sub panel of the right sidebar has
+  // The app's panels.  Neither sidebar has a button at its top right
+  // corner: not the Chats panel, and not the Apps, the sub panel of
+  // the right sidebar whose first row ends there.  Any other sub
+  // panel of the right sidebar has one, and no header
+  // row: its button ends the row of its search box
+  // (.meta-section-top), which heads the
+  // Recommendations while they fill the window.  At their size in the
+  // sidebar the Recommendations have it over the corner of their
+  // card, after the button that folds the card
+  // (.recommendation-tools).  A tabbed sub panel of the
+  // right sidebar has
   // one button: it fills the window with the pane on show under the
   // tab strip, so the tabs switch there as they do in the sidebar
   // (`expand` of a pane shows that pane in its sub panel).  The chat
@@ -539,11 +544,11 @@
   // (media/tips.js).
   watch([
     {
-      selector: '#meta-panel > .meta-section',
-      header: ':scope > .meta-section-hdr',
-      label: sectionName,
+      selector: '#meta-panel > .meta-section:not(#meta-launcher-section)',
+      header:
+        ':scope > .meta-section-top, ' +
+        ':scope:not(.kiss-expanded) > .meta-section-body > .recommendation-tools',
     },
-    {selector: '#sidebar', header: '.sidebar-expand-row', label: 'chats'},
     {selector: '#app', label: 'chat'},
     {
       selector: '#content-pane',

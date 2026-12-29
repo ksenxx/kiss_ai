@@ -13,7 +13,8 @@ two ways:
   ``max`` exists over ``/v1/responses`` only;
 * an OpenRouter OpenAI slug answers 200 at every level, so it is not
   probed: its ladder is what the listing names in
-  ``reasoning.supported_efforts``.
+  ``reasoning.supported_efforts``.  So is that of three more OpenRouter
+  families, each on a scale of its own (``_OPENROUTER_LISTED_LADDERS``).
 
 The listing test drives the real ``fetch_openrouter`` against a local HTTP
 server and writes a real catalog file: only the listing URLs and the
@@ -60,6 +61,21 @@ _NEW: dict[str, tuple[dict[str, Any] | None, str | None]] = {
     "gpt-oss-120b": ({"supported_efforts": ["high", "medium", "low"]}, "high"),
     "gpt-4.2": (None, None),
 }
+_DEEPSEEK = {"supported_efforts": ["max", "high", "low", "none"]}
+# The families of ``_OPENROUTER_LISTED_LADDERS``:
+# listing id -> (ladder in the catalog, the listing's ``reasoning``, ladder after the run).
+_FAMILIES: dict[str, tuple[tuple[str, ...], dict[str, Any] | None, tuple[str, ...]]] = {
+    "deepseek/deepseek-v4.1-flash-1214": (("low", "high"), _DEEPSEEK, ("low", "high", "max")),
+    # No listed efforts: nothing vouches for a max, and this scale has no xhigh below it.
+    "deepseek/deepseek-v4.1-flash-1017": (("low", "high", "max"), _UNNAMED, ("low", "high")),
+    # An entry without a ladder is given none, whatever the listing names.
+    "deepseek/deepseek-v4.1-flash": ((), _DEEPSEEK, ()),
+    # ``minimal`` is listed and is not a level of the scale.
+    "meta/muse-ember-1.1": (_LEVELS[:4], {"supported_efforts": [*_LEVELS, "minimal"]}, _LEVELS),
+    "meta/muse-ember": (_LEVELS, _UNNAMED, _LEVELS[:4]),
+    "tencent/hy4.1-flash": (("high",), {"supported_efforts": ["high", "none"]}, ("high",)),
+}
+_NEW_IN_FAMILY = "deepseek/deepseek-v4.1-flash-0105"  # in the listing only, with ``_DEEPSEEK``
 
 
 def _entry(
@@ -79,21 +95,26 @@ def _entry(
     }
 
 
+def _laddered(name: str, ladder: tuple[str, ...], v2: bool = True) -> dict[str, dict]:
+    """The entries of ``name`` with ``ladder``: a base at ``high`` at most and an alias a level."""
+    base = ("high" if "high" in ladder else ladder[-1]) if ladder else None
+    aliases = {f"{name}-{level}": _entry(level, name, v2) for level in ladder}
+    return {name: _entry(base, v2=v2), **aliases}
+
+
 def _catalog(tops: dict[str, str | None], unflagged: tuple[str, ...] = ()) -> dict[str, dict]:
     """A catalog of OpenRouter slugs, each with its ladder up to its top and the Responses flag."""
     current: dict[str, dict] = {}
     for slug, top in tops.items():
-        name, v2 = _PREFIX + slug, slug not in unflagged
         ladder = _LEVELS[: _LEVELS.index(top) + 1] if top else ()
-        current[name] = _entry(min(top, "high", key=_LEVELS.index) if top else None, v2=v2)
-        current.update({f"{name}-{level}": _entry(level, name, v2) for level in ladder})
+        current.update(_laddered(_PREFIX + slug, ladder, slug not in unflagged))
     return current
 
 
-def _listing_entry(slug: str, reasoning: dict[str, Any] | None) -> dict[str, Any]:
+def _listing_entry(model_id: str, reasoning: dict[str, Any] | None) -> dict[str, Any]:
     """One model of OpenRouter's listing, priced and sized as ``_entry``."""
     return {
-        "id": f"openai/{slug}",
+        "id": model_id,
         "context_length": 400000,
         "pricing": {"prompt": "0.000005", "completion": "0.00003"},
         "reasoning": reasoning,
@@ -102,8 +123,17 @@ def _listing_entry(slug: str, reasoning: dict[str, Any] | None) -> dict[str, Any
 
 _LISTING = {
     "data": [
-        *(_listing_entry(slug, reasoning) for slug, (_, reasoning, _) in _SLUGS.items()),
-        *(_listing_entry(slug, reasoning) for slug, (reasoning, _) in _NEW.items()),
+        *(
+            _listing_entry("openai/" + slug, reasoning)
+            for slug, (_, reasoning, _) in _SLUGS.items()
+        ),
+        *(_listing_entry("openai/" + slug, reasoning) for slug, (reasoning, _) in _NEW.items()),
+    ]
+}
+_FAMILY_LISTING = {
+    "data": [
+        *(_listing_entry(slug, reasoning) for slug, (_, reasoning, _) in _FAMILIES.items()),
+        _listing_entry(_NEW_IN_FAMILY, _DEEPSEEK),
     ]
 }
 
@@ -137,7 +167,7 @@ def test_openrouter_listing_decides_the_ladder_top(
     for candidate in candidates:
         candidate["thinking"] = mod.detect_thinking_level(candidate["name"])
         assert candidate["thinking"] is None
-    mod._sync_openrouter_openai_thinking(fetched, current, updates, new_models)
+    mod._sync_openrouter_listed_thinking(fetched, current, updates, new_models)
     mod.apply_updates_to_file(updates, new_models, [], current)
 
     data = json.loads(target.read_text(encoding="utf-8"))
@@ -152,6 +182,42 @@ def test_openrouter_listing_decides_the_ladder_top(
         assert data[_PREFIX + slug].get("thinking") == top
 
     # The written catalog is where the listing wants it: a second run changes no entry.
+    rerun = {name: {**_entry(v2=False), **entry} for name, entry in data.items()}
+    assert mod.compute_changes(rerun, fetched, {}, {}, {}) == ([], [])
+
+
+def test_listed_families_get_the_ladder_of_their_listing_on_their_own_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A DeepSeek V4.1 Flash, Muse Ember or Hy4.1 flash slug ends with the ladder its listing
+    names, on the scale of its family: no ``-medium`` beside a DeepSeek ``-max``, one ``-high``
+    for Hy4.1 flash, and a slug new this run laddered like the rest.  Its probe asks nothing."""
+    with _listing_server(_FAMILY_LISTING, {"data": []}) as url:
+        _point_fetch_at(monkeypatch, url)
+        fetched = mod.fetch_openrouter()
+    current: dict[str, dict] = {}
+    for slug, (ladder, _, _) in _FAMILIES.items():
+        current.update(_laddered("openrouter/" + slug, ladder))
+    target = tmp_path / "MODEL_INFO.json"
+    target.write_text(json.dumps(on_disk(current)), encoding="utf-8")
+    monkeypatch.setattr(mod, "MODEL_INFO_PATH", target)
+
+    updates, new_models = mod.compute_changes(current, fetched, {}, {}, {})
+    (candidate,) = mod._assume_untested_capabilities(new_models)
+    assert candidate["name"] == "openrouter/" + _NEW_IN_FAMILY
+    candidate["thinking"] = mod.detect_thinking_level(candidate["name"])
+    assert candidate["thinking"] is None
+    mod._sync_openrouter_listed_thinking(fetched, current, updates, new_models)
+    mod.apply_updates_to_file(updates, new_models, [], current)
+
+    data = json.loads(target.read_text(encoding="utf-8"))
+    after = {slug: ladder for slug, (_, _, ladder) in _FAMILIES.items()}
+    after[_NEW_IN_FAMILY] = ("low", "high", "max")
+    for slug, ladder in after.items():
+        name = "openrouter/" + slug
+        aliases = {k.removeprefix(name + "-") for k, v in data.items() if v.get("alias_of") == name}
+        assert aliases == set(ladder), name
+        assert data[name].get("thinking") == ("high" if ladder else None), name
     rerun = {name: {**_entry(v2=False), **entry} for name, entry in data.items()}
     assert mod.compute_changes(rerun, fetched, {}, {}, {}) == ([], [])
 

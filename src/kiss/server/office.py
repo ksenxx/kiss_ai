@@ -74,7 +74,13 @@ HOMES = ("doc", "sheet", "slides")
 
 
 class OfficeError(RuntimeError):
-    """Why KISS Office cannot be opened, in words for the user; no secret is in them."""
+    """Why KISS Office cannot be opened, in words for the user; no secret is in them.
+
+    Attributes:
+        status: The HTTP status with which the office refused; 0 for any other failure.
+    """
+
+    status = 0
 
 
 class Unproven(OfficeError):  # noqa: N818 - the name the design gives it
@@ -103,6 +109,10 @@ class Ticket(NamedTuple):
     ticket: str
     key: bytes
     digest: str
+
+    def __repr__(self) -> str:
+        """Name the office and the digest alone: a ticket that is printed lets nobody in."""
+        return f"Ticket(office={self.office!r}, digest={self.digest!r})"
 
 
 def pins_path() -> Path:
@@ -165,8 +175,11 @@ def _ask(
         raise OfficeError(f"KISS Office at {office} cannot be reached: {exc}") from exc
     if status != 200:
         why = refusals.get(status, f"it answered HTTP {status}")
-        failure = Unproven if status == 403 else OfficeError
-        raise failure(f"KISS Office at {office} is not available: {why}.")
+        failure = (Unproven if status == 403 else OfficeError)(
+            f"KISS Office at {office} is not available: {why}."
+        )
+        failure.status = status
+        raise failure
     return answer
 
 

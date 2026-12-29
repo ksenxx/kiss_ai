@@ -286,6 +286,7 @@ def restore_merge(indexes: dict[str, VectorIndex], merge: str, only: str = "") -
         restored, skipped = consolidate.restore(index.memory, merge_id)
     except (ValueError, TimeoutError) as error:
         return f"Error: {error}"
+    index.try_sync(restored)
     lines = [f"Merge `{merge}`: restored {', '.join(restored) or 'no page'}."]
     lines += [f"- `{name}` not restored: {why}" for name, why in skipped.items()]
     return "\n".join(lines)
@@ -337,6 +338,7 @@ def settle(
         merge = consolidate.commit(index.memory, family, body, title, summary, task_id)
     except (PageChangedError, ValueError, TimeoutError) as error:
         return f"{head}not merged, {error}", False
+    index.try_sync([page.name for page in family.pages])
     kept = f"; {', '.join(merge.kept)} changed meanwhile and stayed" if merge.kept else ""
     return (
         f"{head}merged into `{target}` ({detail}{kept}). "

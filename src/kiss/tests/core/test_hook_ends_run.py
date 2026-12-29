@@ -302,6 +302,7 @@ class TestLLMResponseHook:
         assert replies[0].total_tokens_used == 15
         assert replies[1].total_tokens_used == 30 == agent.total_tokens_used
         assert replies[1].budget_used == agent.budget_used
+        assert [r.model for r in replies] == ["gpt-4o-mini"] * 2, "A reply names its model"
 
     def test_end_run_from_the_response_hook_skips_the_reply_tools(self) -> None:
         counter = _Counting()

@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -578,9 +579,10 @@ def test_log_decision_interrupted_anywhere_appends_under_the_lock_and_leaks_no_d
     reached the file, and one as the opener returned its descriptor leaked it."""
     monkeypatch.setenv("KISS_HOME", str(tmp_path))
     ledger = tmp_path / "MODEL_DECISIONS.md"
-    saved_trace, saved_profile = sys.gettrace(), sys.getprofile()
-    # Every step of the run that creates the ledger, then of one that appends.
-    for creates in (True, False):
+
+    def interrupted_at_every_step(creates: bool) -> None:
+        """Interrupt a run that creates the ledger, or one that appends, at each of its steps."""
+        saved_trace, saved_profile = sys.gettrace(), sys.getprofile()
         line, result = 0, ""
         watch = _InterruptedAppend(0, ledger)
         # Until a run takes fewer steps than the one interrupted: a Stop some
@@ -613,8 +615,21 @@ def test_log_decision_interrupted_anywhere_appends_under_the_lock_and_leaks_no_d
                     f"interrupted at step {line}"
                 )
         assert result == f"logged to {ledger}" and line > 50
-        rows = ledger.read_text(encoding="utf-8").splitlines()[4:]
-        assert rows and all(row.endswith(" | r | pending |") for row in rows)
+
+    # Every step of the run that creates the ledger, then of one that appends: in a
+    # thread of their own, which ends with them.  The tracer raises where CPython never
+    # does, also on the ``return`` of an ``except`` block (``os.path.exists`` has one).
+    # That line begins with the instruction that ends the handling of the error, so the
+    # frame is left with the error still handled, and it stays the handled error of its
+    # thread for good.  Left with the runner's thread, it was the context of every error
+    # raised after this test, and a later test that reads what is behind an error failed.
+    handled = sys.exception()
+    with ThreadPoolExecutor(max_workers=1) as own:
+        for creates in (True, False):
+            own.submit(interrupted_at_every_step, creates).result()
+            rows = ledger.read_text(encoding="utf-8").splitlines()[4:]
+            assert rows and all(row.endswith(" | r | pending |") for row in rows)
+    assert sys.exception() is handled
 
 
 def test_agent_run_offers_routing_and_dispatch_tools_and_logs_with_the_task_id(

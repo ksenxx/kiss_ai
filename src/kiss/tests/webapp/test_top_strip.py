@@ -13,7 +13,9 @@ phone, at the same place whatever the page shows.  The chat starts
 under it with the transcript, the chat's expand button in its top right
 corner, and nothing of the strip is left at the bottom of the window.
 Each name is a button that opens a list with a search box under itself;
-the ``<select>`` behind it is never shown.
+the ``<select>`` behind it is never shown.  The Apps icon that the side
+panel of the desktop page is collapsed to stands at the strip's right
+end, past that line, which stays where it is.
 
 Every test drives a REAL headless Chromium (Playwright) against a REAL
 :class:`RemoteAccessServer` over ``wss://`` whose work dir is a REAL git
@@ -26,12 +28,14 @@ mocks.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
 
 import pytest
 
+from kiss.agents.seas.recommendations.recommendations_sea import recommendations_file
 from kiss.tests.conftest import pick_in_strip, wait_for
 from kiss.tests.server.test_explorer_scm_commands import (
     _request,
@@ -217,6 +221,22 @@ _ABOVE_THE_LOWER_EDGE_JS = """() => ['input-area', 'sidebar', 'meta-panel', 'pho
 _SET_SAFE_TOP_JS = "px => document.documentElement.style.setProperty('--safe-top', px + 'px')"
 # The computed font size, in px, of the first element matching a selector.
 _FONT_PX_JS = """sel => parseFloat(getComputedStyle(document.querySelector(sel)).fontSize)"""
+# The folder's name on the strip's line, in px: how wide the whole of
+# it is, and how much room the line has for it: what its label has and
+# what the line, from the icon to the last name's button, leaves free
+# between the strip's paddings.
+_FOLDER_NAME_ROOM_JS = """() => {
+  const strip = document.getElementById('top-strip');
+  const label = strip.querySelector('#chat-workdir-wrap .strip-select-label');
+  const style = getComputedStyle(strip);
+  const buttons = Array.from(strip.querySelectorAll('.strip-select-btn'))
+    .filter(button => button.getClientRects().length);
+  const line = buttons[buttons.length - 1].getBoundingClientRect().right
+    - document.getElementById('top-strip-icon').getBoundingClientRect().left;
+  const free = strip.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
+    - line;
+  return [label.scrollWidth, label.clientWidth + free];
+}"""
 # Press the strip's button *sel* in the instant in which the daemon's
 # news that no project is left reaches the page, before the page acts
 # on it; ``window.pressOpened`` then says whether the press opened the
@@ -232,6 +252,28 @@ _PRESS_AS_THE_LAST_PROJECT_GOES_JS = """sel => {
   }
   window.addEventListener('message', press, true);
 }"""
+# The task the daemon suggests to the page of a test that asks for one
+# (``suggested``), in a sentence that no task of the tests asks for:
+# the daemon drops a suggestion that the user ran.
+_SUGGESTED = "Check the folder list of the top strip"
+# The fold button over the corner of the Recommendations' card, which
+# comes with the card.
+_CARD_BTN = "#meta-recommendations .meta-section-toggle"
+
+
+@pytest.fixture
+def suggested():
+    """A task the daemon suggests to the page of the test, in each of
+    its answers: the Recommendations show its card, whose corner holds
+    their two buttons, the one that folds it and the one that has the
+    section fill the window (neither shows while there is no card).
+    The page asks the daemon again at every news of a task and every
+    half minute, and an answer without a task takes away a card that
+    only the test handed to the page."""
+    stored = recommendations_file()
+    stored.write_text(json.dumps({"generatedAt": 5.0, "tasks": [_SUGGESTED]}), encoding="utf-8")
+    yield
+    stored.unlink(missing_ok=True)
 
 
 def _open(browser, harness, layout: str, width: int = 0, height: int = 0, touch: bool = False):
@@ -335,8 +377,9 @@ def test_strip_is_one_line_at_the_top_middle_of_the_window(
     are rows a finger presses.  Nothing lies over the line, what the
     page shows begins under the strip and ends at the window's lower
     edge, where nothing of the strip is left.  A folder longer than the
-    line is cut at its beginning; nothing wraps or scrolls sideways.
-    The names are set in the page's base font size."""
+    line is cut at its beginning, one that the line has room for is
+    shown whole; nothing wraps or scrolls sideways.  The names are set
+    in the page's base font size."""
     touch = layout == "phone"
     context, page, _ = _open(
         request.getfixturevalue(engine), harness, layout, width, height, touch
@@ -362,7 +405,8 @@ def test_strip_is_one_line_at_the_top_middle_of_the_window(
         # A real folder whose path is longer than the window is wide.
         # Windows creates no folder whose path has 248 characters or
         # more (MAX_PATH less the room for a file name): the nesting
-        # stops short of that there.
+        # stops short of that there, at a path that the line of a wide
+        # window has room for.
         long_dir = harness.tmpdir
         for n in range(12):
             deeper = os.path.join(long_dir, f"a-folder-with-a-long-name-{n}")
@@ -374,7 +418,13 @@ def test_strip_is_one_line_at_the_top_middle_of_the_window(
         page.wait_for_function(_FOLDER_IS_JS, arg=long_dir, timeout=15000)
         name = page.evaluate(_STRIP_JS)["workdir"]
         assert name["shown"] == f"\u200e{long_dir}\u200e", name
-        assert name["cut"] and name["endShown"] and not name["startShown"], name
+        needs, room = page.evaluate(_FOLDER_NAME_ROOM_JS)
+        if needs > room:
+            assert name["cut"] and name["endShown"] and not name["startShown"], (name, needs, room)
+        else:
+            # Only Windows stops the nesting at a path that a line has room for.
+            assert sys.platform == "win32", (name, needs, room)
+            assert not name["cut"] and name["startShown"] and name["endShown"], (name, needs, room)
         assert _place(page, touch)["strip"] == strip
     finally:
         context.close()
@@ -619,14 +669,23 @@ _EXPAND_BUTTONS_JS = """() => Array.from(
     button.dataset.stripTest = button.getAttribute('aria-label');
     return `.kiss-expand-btn[data-strip-test="${button.dataset.stripTest}"]`;
   })"""
+# The notice in which KISS Office says that it cannot open the app of a
+# tile (the app as the tile's data-office-app names it): the machine of
+# the test is signed in to no tunnel server and has no Office.
+_OFFICE_NOTICE = (
+    '.kiss-notification[data-notification-id="office-open-error-{}"]:not([data-leaving])'
+)
 
 
-def test_strip_keeps_its_place_whatever_the_desktop_page_shows(browser, harness):
-    """A file, every app of the Apps panel that opens in this page (the
-    Baby TV is a page of its own), the settings and the Projects page,
-    a pane that is moved and one that is sized leave the strip where it
-    is, and so does each panel that fills the window, which begins
-    under the strip and ends at the window's edges."""
+def test_strip_keeps_its_place_whatever_the_desktop_page_shows(browser, harness, suggested):
+    """A file, the side panel collapsed to its Apps icon at the strip's
+    end, every app of the Apps panel that opens in this page (the Baby
+    TV is a page of its own), the settings and the Projects page, a
+    pane that is moved and one that is sized leave the strip where it
+    is, and so does each panel that fills the window (the content
+    pane, the Recommendations and the chat), which begins under the
+    strip and ends at the window's edges (the content pane at the
+    handle of the side panel, which stays beside it)."""
     context, page, _ = _open(browser, harness, "desktop", 1280, 800)
     try:
         _dismiss_toasts(page)
@@ -634,13 +693,37 @@ def test_strip_keeps_its_place_whatever_the_desktop_page_shows(browser, harness)
         width, height = home["window"]
         _open_file(page)
         assert _place(page) == home
+        # The side panel collapses to the Apps icon at the strip's end,
+        # past the strip's line, and the icon brings it back.  (Before
+        # the tiles: what some of them say, an error that stays, lies
+        # over the panel's corner, where the "_" is.)
+        page.click("#meta-collapse-btn")
+        assert _place(page) == home
+        assert home["line"][-1]["right"] <= _rect(page, "#meta-apps-btn")["left"]
+        page.click("#meta-apps-btn")
+        assert _place(page) == home
+        # The Explorer the file came from stands in the place of the
+        # tiles: its back button brings them back.
+        _show_view(page, "launcher")
+        assert _place(page) == home
         tiles = page.locator("#meta-launcher .launcher-tile:visible:not(#simpleapp-btn)")
-        assert tiles.count() > 3
-        for at in range(tiles.count()):
+        ids = tiles.evaluate_all("tiles => tiles.map(tile => tile.id)")
+        assert len(ids) > 3, ids
+        for tile in ids:
             # What an app says as it opens lies over the tiles' corner.
             _dismiss_toasts(page)
-            tiles.nth(at).click()
-            assert _place(page) == home, tiles.nth(at).get_attribute("id")
+            page.click("#" + tile)
+            assert _place(page) == home, tile
+            # An app opens in the place of the tiles too.
+            if tile.endswith("-app-btn"):
+                page.click("#meta-app-back")
+            # KISS Office is asked for one app at a time and answers
+            # later, in a notice that stays over the window's corner:
+            # each is up before the next press, so none comes after
+            # the last of them is closed.
+            office = page.get_attribute("#" + tile, "data-office-app")
+            if office:
+                page.wait_for_selector(_OFFICE_NOTICE.format(office))
         _dismiss_toasts(page)
         page.click("#projects-row")
         page.wait_for_selector(".projects-tab-view .projects-new-btn", state="visible")
@@ -656,22 +739,31 @@ def test_strip_keeps_its_place_whatever_the_desktop_page_shows(browser, harness)
         page.focus("#pane-resizer")
         page.keyboard.press("ArrowLeft")
         assert _place(page) == home
-        buttons = page.evaluate(_EXPAND_BUTTONS_JS)
-        assert len(buttons) > 3, buttons
-        for button in buttons:
+        # The Recommendations have their button with the card of the
+        # task the daemon suggests.
+        page.wait_for_selector(_CARD_BTN, state="visible", timeout=30000)
+        filled = []
+        for button in page.evaluate(_EXPAND_BUTTONS_JS):
             page.click(button)
             page.wait_for_selector(".kiss-expanded", state="attached")
             assert _place(page) == home, button
             panel = page.evaluate(_EXPANDED_JS)
+            filled.append(panel[0])
             if panel[0] != "app":
-                assert panel[1:] == [0, home["strip"]["bottom"], width, height], (button, panel)
+                # The side panel stays beside the content pane, which
+                # ends at the panel's handle.
+                beside = panel[0] == "content-pane"
+                right = _rect(page, "#meta-resizer")["left"] if beside else width
+                assert 0 < right <= width, (button, right)
+                assert panel[1:] == [0, home["strip"]["bottom"], right, height], (button, panel)
             page.keyboard.press("Escape")
             page.wait_for_selector(".kiss-expanded", state="detached")
+        assert sorted(filled) == ["app", "content-pane", "meta-recommendations"]
     finally:
         context.close()
 
 
-def test_strip_keeps_its_place_on_every_screen_of_a_phone(browser, harness):
+def test_strip_keeps_its_place_on_every_screen_of_a_phone(browser, harness, suggested):
     """The strip stands at the same place on the Chats, the Agent, the
     Content and the Apps screen, under a card a finger holds half way,
     with the composer open, with the keyboard up and under a sub panel
@@ -727,11 +819,12 @@ def test_strip_keeps_its_place_on_every_screen_of_a_phone(browser, harness):
         )
         page.evaluate("document.activeElement.blur()")
         assert _place(page, touch=True) == home
-        # The Apps sub panel fills the window under the strip.
-        page.evaluate("PanelExpand.expand(document.getElementById('meta-launcher-section'))")
-        page.wait_for_selector("#meta-launcher-section.kiss-expanded", state="attached")
+        # The Recommendations, which have a card, fill the window under the strip.
+        page.wait_for_selector(_CARD_BTN, state="visible", timeout=30000)
+        page.evaluate("PanelExpand.expand(document.getElementById('meta-recommendations'))")
+        page.wait_for_selector("#meta-recommendations.kiss-expanded", state="attached")
         assert _place(page, touch=True) == home
-        assert page.evaluate(_EXPANDED_JS) == ["meta-launcher-section", 0, under, 390, 844]
+        assert page.evaluate(_EXPANDED_JS) == ["meta-recommendations", 0, under, 390, 844]
         page.keyboard.press("Escape")
         page.wait_for_selector(".kiss-expanded", state="detached")
         # Held sideways, and under the status bar of a Home Screen app.
@@ -743,22 +836,31 @@ def test_strip_keeps_its_place_on_every_screen_of_a_phone(browser, harness):
         context.close()
 
 
+# In these windows the folder list reaches the notices wherever the
+# names of the machine and the folder put its button: in the narrowest
+# window of the desktop page the list (420 px from its button's left
+# edge on) ends inside the notices' 450 px at the right edge, and in a
+# phone's both are as wide as the window.  In a wider window a long
+# folder moves the button so far left that the list ends short of the
+# notices: so the temp folder of macOS does at 1280 px.
 @pytest.mark.parametrize(
-    "layout, width, height", [("desktop", 1280, 800), ("phone", 320, 568)], ids=_LAYOUTS
+    "layout, width, height", [("desktop", 900, 800), ("phone", 320, 568)], ids=_LAYOUTS
 )
 def test_an_open_list_lies_over_every_other_layer_and_the_reconnect_bar_hangs_under_the_strip(
-    browser, harness, layout, width, height
+    browser, harness, suggested, layout, width, height
 ):
     """A notice comes up under the strip where the folder list hangs:
     the open list lies over it, also while the chat or a sub panel
-    fills the window.  The bar that tells of a lost connection hangs
+    fills the window (the Recommendations have a card, whose corner
+    holds their button).  The bar that tells of a lost connection hangs
     under the strip, which keeps its place and is covered by nothing."""
     context, page, _ = _open(browser, harness, layout, width, height)
     try:
+        page.wait_for_selector(_CARD_BTN, state="visible", timeout=30000)
         _dismiss_toasts(page)
         home = _place(page)
         screens = ["chat", "info"] if layout == "phone" else ["chat"]
-        filled = 0
+        filled = []
         for screen in screens:
             if layout == "phone":
                 page.click(f"#phone-nav [data-screen={screen}]")
@@ -768,7 +870,7 @@ def test_an_open_list_lies_over_every_other_layer_and_the_reconnect_bar_hangs_un
                 if button:
                     page.click(button)
                     page.wait_for_selector(".kiss-expanded", state="attached")
-                    filled += 1
+                    filled.append(page.evaluate(_EXPANDED_JS)[0])
                 page.evaluate(_NOTICE_JS)
                 page.wait_for_function(_NOTICE_IS_STILL_JS)
                 page.click(_FOLDER_BTN)
@@ -779,7 +881,7 @@ def test_an_open_list_lies_over_every_other_layer_and_the_reconnect_bar_hangs_un
                 if button:
                     page.keyboard.press("Escape")
                     page.wait_for_selector(".kiss-expanded", state="detached")
-        assert filled >= 3, filled
+        assert {"app", "meta-recommendations"} <= set(filled), filled
         assert page.evaluate(_LOST_CONNECTION_BAR_TOP_JS) >= home["strip"]["bottom"]
         assert _place(page) == home
     finally:

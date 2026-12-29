@@ -1356,6 +1356,24 @@ def test_sync_with_a_url_finds_the_checkout_among_the_daemons_work_dirs(tmp_path
     )
     assert f"Fast-forwarded to origin/main: now at {pushed[:12]}" in report
     assert git(mine, "rev-parse", "HEAD") == pushed
+    # The remote is asked, through that same checkout, where it has the branches of its
+    # sync: the one that is merged and the one the checkout is on. A ref that only ends
+    # like a branch's name is not that branch, and a name no branch has is at no commit.
+    assert git_sync.remote_tips(str(home), "origin/main", origin) == {"main": pushed}
+    git(mine, "push", "-q", "origin", "HEAD:refs/keep/refs/heads/dev")
+    assert git_sync.remote_tips(str(mine), "origin/dev") == {"main": pushed}
+    assert git_sync.remote_tips(str(mine), "origin/bad..name") == {"main": pushed}
+    git(mine, "push", "-q", "origin", "HEAD~1:refs/heads/dev")
+    first = git(mine, "rev-parse", "HEAD~1")
+    assert git_sync.remote_tips(str(mine), "origin/dev") == {"dev": first, "main": pushed}
+    # A name no command can be given and a checkout on no branch: errors of the sync's kind.
+    # The reason is the interpreter's own: a null "byte" on POSIX, a null "character" on Windows.
+    with pytest.raises(GitSyncError, match="could not run: embedded null (byte|character)"):
+        git_sync.remote_tips(str(mine), "origin/ma\0in")
+    git(mine, "checkout", "-q", "--detach")
+    with pytest.raises(GitSyncError, match="git symbolic-ref HEAD failed"):
+        git_sync.remote_tips(str(mine), "origin/main")
+    git(mine, "checkout", "-q", "main")
     # The work dir is a clone of another repository: same thing, said differently.
     report = sync(str(other), "origin/main", origin)
     other_url = git(other, "remote", "get-url", "origin")
@@ -1377,6 +1395,8 @@ def test_sync_with_a_url_finds_the_checkout_among_the_daemons_work_dirs(tmp_path
     assert f"checkout of {origin} either." in message
     assert "work_dir option" in message
     assert sync_sea.git_sync(str(home), url=origin) == message
+    with pytest.raises(GitSyncError, match=re.escape(message)):
+        git_sync.remote_tips(str(home), "origin/main", origin)
     # Without a URL the work dir is taken as is, as before.
     with pytest.raises(GitSyncError, match="git rev-parse --show-toplevel failed"):
         sync(str(home))

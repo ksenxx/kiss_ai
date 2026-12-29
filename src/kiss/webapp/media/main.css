@@ -65,17 +65,6 @@
   initial-value: 0;
 }
 
-/* --meta-title-more (the room a section title of the task-info panel
-   has past its second line: none, or more than two lines need) is a
-   registered length for the same reason: the desktop layout works it
-   out from the panel's width (remote-codex.css), and it is the same
-   on either side of the one width where it changes. */
-@property --meta-title-more {
-  syntax: '<length>';
-  inherits: true;
-  initial-value: 99px;
-}
-
 :root {
   font-size: var(--theme-font-size);
   color-scheme: dark;
@@ -352,11 +341,10 @@
                                  colour from (it paints nothing): the
                                  highest there is */
 
-  /* The button that makes a panel fill the window, and the same
-     button while it closes that panel (bigger under a finger, see
+  /* The button that makes a panel fill the window, which is as
+     large while it closes that panel (bigger under a finger, see
      the S6 block). */
   --expand-btn-size: 24px;
-  --expand-close-size: 40px;
 
   /* How tall a row of tabs is at least where a finger scrolls it
      sideways (a phone or tablet: remote-codex.css). */
@@ -523,7 +511,6 @@ body.remote-mobile {
   --menu-row-h: var(--touch-min);
   --step-pad: calc((var(--touch-min) - 1.5 * var(--fs-base)) / 2);
   --expand-btn-size: 28px;
-  --expand-close-size: 44px;
 }
 
 /* The light theme's brand: deeper hues, which white ink reads on and
@@ -703,8 +690,13 @@ body {
 
 /* The app keeps clear of a home indicator at its lower edge, where
    the composer and the side panels end (a phone's screen switcher
-   does it for the phone layout: remote-codex.css --phone-nav-h). */
+   does it for the phone layout: remote-codex.css --phone-nav-h).
+   --corner-room is the room the transcript keeps at its start for
+   the chat view's expand button ("The chat view's button", further
+   down, where some layouts set another). */
 #app {
+  --corner-room: calc(var(--expand-btn-size) + var(--space-1));
+
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -1224,6 +1216,55 @@ body:not(.settings-known) #top-strip > * {
   visibility: hidden;
   opacity: 0;
 }
+
+/* The Apps icon at the end of the strip: what the side panel of the
+   desktop page is collapsed to by the "_" of its first row
+   (#meta-collapse-btn; main.js, setMetaCollapsed), and the way to
+   bring the panel back.  It stands out of the strip's grid, at the
+   strip's right end and in the middle of its line, so the line in
+   the middle of the strip stays where it is; the strip keeps the
+   icon's room clear at both ends, so a long line ends short of the
+   icon and stays centred.  It is the strip's one button on a filled
+   ground, so that the way back to the panel is seen at once:
+   as large as the "_" it stands for (the strip is no taller), on
+   the brand gradient in the ink that is read on it, as "New" of the
+   Chats panel is; under the pointer it glows, pressed it gives way.
+   No other layout shows it: there the panel is a drawer or a card,
+   with a button of its own. */
+#meta-apps-btn { display: none; }
+
+body.remote-desktop.meta-collapsed #top-strip {
+  position: relative;
+  padding-inline: calc(var(--space-3) + var(--expand-btn-size) + var(--space-2) + max(var(--safe-left), var(--safe-right)));
+}
+
+body.remote-desktop.meta-collapsed #meta-apps-btn {
+  position: absolute;
+  top: var(--safe-top);
+  right: calc(var(--space-3) + var(--safe-right));
+  bottom: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--expand-btn-size);
+  height: var(--expand-btn-size);
+  margin: auto 0;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-md);
+  background: var(--grad-brand);
+  box-shadow: var(--shadow-sm);
+  color: var(--on-brand);
+  cursor: pointer;
+  transition:
+    opacity var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease),
+    box-shadow var(--dur-base) var(--ease);
+}
+
+body.remote-desktop.meta-collapsed #meta-apps-btn:hover { box-shadow: var(--glow-accent); }
+
+body.remote-desktop.meta-collapsed #meta-apps-btn:active { transform: var(--press); }
 
 /* The list of a drop-down (media/searchSelect.js): a search box and,
    under it, the entries.  A fixed box that the script hangs under its
@@ -4509,9 +4550,9 @@ body.remote-chat #dictate-btn.active.dictate-hearing { color: var(--red); animat
 /* The task-info panel is shown by remote-codex.css (docked on
    desktop, a right-hand drawer on mobile).  Its drawer affordances
    (the tab-bar toggle and the close button) exist only on mobile.
-   --meta-hdr-row is the size of a section header's icon buttons, and
-   --meta-hdr-h the height of the bar they sit in (see
-   .meta-section-hdr below).
+   --meta-hdr-row is the size of the panel's small icon buttons
+   (.meta-section-refresh), and --meta-hdr-h the least height of the
+   row that heads a section (see .meta-section-top below).
    --meta-pad-x is the panel's horizontal padding, for the children
    that span it (the section bodies, .meta-section-body); every rule
    that changes the padding resets it too.  --meta-bleed is how far a
@@ -4531,16 +4572,18 @@ body.remote-chat #dictate-btn.active.dictate-hearing { color: var(--red); animat
 
 /* Task-info panel sections (every surface).  #meta-panel is a flex
    column; each <section class="meta-section"> is `display: contents`,
-   so its header row and its body are the PANEL's flex items: the
-   header keeps its natural height whatever happens and only the body
+   so the rows over its body and the body are the PANEL's flex items:
+   a row keeps its natural height whatever happens and only the body
    flexes.  A body scrolls inside its share of the panel.  By default
    an expanded body takes its section's data-share (main.js sets
    `flex: <share> 1 0px`: the Apps three parts, the Recommendations
    one); main.js (metasections block) gives a dragged body `flex: 0 1 <px>`,
    except the last expanded section's body, which always fills the
    leftover height.  Every expanded body keeps a minimum share, so a
-   dragged body cannot hide the ones below it.  A collapsed section
-   shows its header only.  The resizer
+   dragged body cannot hide the ones below it.  The body of a folded
+   section (`collapsed`) is as tall as what the section still shows
+   in it (main.js gives it `flex: none`; the Recommendations show
+   one line of their card).  The resizer
    after a section is the separator line between it and the next
    shown section; it drags the boundary while both sides are expanded
    (`static` otherwise: still a separator, no longer a handle). */
@@ -4548,158 +4591,117 @@ body.remote-chat #dictate-btn.active.dictate-hearing { color: var(--red); animat
 
 .meta-section[hidden] { display: none; }
 
-/* With the panel's id the rule outranks the `display` a body or a tab
-   strip has by an id of its own, and needs no !important: a body
-   that fades out as its section folds (KissPresence in main.js)
-   holds its `display` by its animation, which !important would beat. */
-#meta-panel .meta-section.collapsed:not(.kiss-expanded) > :not(.meta-section-hdr) { display: none; }
-
-/* Everything in a section except its body (the header, a status
-   line) keeps its own height; only bodies flex. */
+/* Everything in a section except its body (the row of its search
+   box, a status line) keeps its own height; only bodies flex. */
 .meta-section > :not(.meta-section-body) { flex: 0 0 auto; }
 
-/* A section's header is the top of its card: a bar of glass,
-   --meta-hdr-h tall with a title of one line or two (with icon
-   buttons or without) and as tall as a longer title needs, with a
-   hairline around it.  The bar reaches out of the panel's column
-   as far as a row's fill does (--meta-bleed), so its title starts
-   and its last button ends where the rows under it do, and its
-   edges are those of their fills.  The
-   whole bar folds and opens the section (the title's button reaches
-   over it, .meta-section-toggle::after), except where its icon
-   buttons are, which lie over that reach.  Then a 6px gap to what
-   the section shows.  A collapsed section has nothing to keep a gap
-   from, so its header drops the gap: a collapsed section costs its
-   bar plus the separator and nothing else.  The drawers' close
-   button (#meta-close) is as tall as the first bar and lies over its
-   end, so it never covers the header that follows a collapsed first
-   section. */
-.meta-section-hdr {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  min-height: var(--meta-hdr-h);
-  margin-inline: calc(-1 * var(--meta-bleed, 0px));
-  padding: var(--space-0-5) calc(var(--meta-bleed, 0px) - 1px);
-  border: 1px solid var(--glass-border);
-  border-radius: var(--radius-xl);
-  background: var(--panel-tint);
-  line-height: 1;
-  transition: background-color var(--dur-base) var(--ease);
-}
-
-/* Under a pointer that hovers (a finger's tap would leave the fill
-   on the bar until the next tap). */
-@media (hover: hover) {
-  .meta-section-hdr:has(> .meta-section-toggle:hover) { background: var(--hover); }
-}
-
-.meta-section-hdr:has(> .meta-section-toggle:active) { background: var(--hover-strong); }
-
-.sidebar-hdr.meta-section-hdr { margin-bottom: var(--space-1-5); color: var(--dim); }
-
-.meta-section.collapsed > .meta-section-hdr { margin-bottom: 0; }
-
+/* A section's fold button (main.js, onMetaSectionToggle): an icon
+   button whose chevron points right while the section is folded and
+   down while it shows all it has.  Where the button stands, how
+   large it is and what a folded section still shows are the
+   section's own (the Recommendations: .recommendation-tools). */
 .meta-section-toggle {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: var(--space-1);
-  flex: 1 1 auto;
-  min-width: 0;
+  justify-content: center;
   margin: 0;
   padding: 0;
-  background: none;
   border: none;
-  border-radius: var(--radius-sm);
+  background: none;
   color: inherit;
-  font: inherit;
-  text-align: left;
   cursor: pointer;
-  transition: color var(--dur-base);
 }
 
-/* The button's reach: the whole bar, under the bar's icon buttons
-   (they come after it and are positioned, so they lie over it). */
-.meta-section-toggle::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-}
-
-.meta-section-toggle:hover { color: var(--fg); }
-
-/* The keyboard's focus rings the bar, the button's reach. */
-.meta-section-toggle:focus-visible { outline: none; }
-
-.meta-section-hdr:has(> .meta-section-toggle:focus-visible) {
-  outline: 1px solid var(--accent);
-  outline-offset: 1px;
-}
-
-.meta-section-toggle > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* A title too long for its row beside the row's buttons goes on to a
-   second line, which the bar has the height for (a tabbed section's
-   title names its tabs, so it is the longest kind of the panel: it
-   takes two lines at the panel's own width in a 1280px window).  In
-   a narrower panel (a 1024px window's) it goes on to a third and a
-   fourth, and the bar grows by those lines, clear of its hairline:
-   each of its words has a line there, beside a count of three
-   digits too.  A docked panel dragged narrower than a 1024px
-   window's leaves a title its two lines (--meta-title-more): the
-   strips wrap there too, and bars of four lines took the bodies'
-   height and pushed the bottom strip out of a short window.  Its
-   lines have the room their descenders need. */
-.meta-section-toggle > span:first-of-type {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4;
-  line-clamp: 4;
-  max-height: calc(2lh + min(2lh, var(--meta-title-more)));
-  line-height: 1.15;
-  white-space: normal;
-}
-
-/* A window under 600px tall (a phone on its side, a small phone's
-   browser) has no height for bars: five of them and the strip would
-   leave the bodies of two open sections next to nothing.  There a
-   header is the bare row of its title and its icon buttons, 12px or
-   14px high. Touch targets keep their width but only the height of
-   the icons, leaving the rest to the bodies. A title is one line,
-   cut off where the row is too narrow (the tab strip under an open
-   header names the tabs in full); the line of a tabbed section's
-   title, the longest kind, keeps the room its descenders need. */
-@media (height < 600px) {
-  #meta-panel { --meta-hdr-h: var(--meta-hdr-row); }
-
-  .meta-section-hdr {
-    min-height: 0;
-    padding: 0 var(--meta-bleed, 0);
-    border: 0;
-    background: none;
-  }
-
-  .meta-section-toggle > span:first-of-type {
-    display: block;
-    line-height: inherit;
-    white-space: nowrap;
-  }
-
-}
-
-.meta-section-chevron {
-  flex: 0 0 auto;
-  transition: transform var(--dur-fast) var(--ease);
-}
+.meta-section-chevron { transition: transform var(--dur-fast) var(--ease); }
 
 .meta-section-toggle[aria-expanded="true"] .meta-section-chevron { transform: rotate(90deg); }
+
+/* A window under 600px tall (a phone on its side, a small phone's
+   browser) has no height to spare: the row that heads a section is
+   as short as what it holds, and the drawers' close button with it. */
+@media (height < 600px) {
+  #meta-panel { --meta-hdr-h: var(--meta-hdr-row); }
+}
+
+/* The row that heads a section: the search box of the Apps (the back
+   button of the app they show, while one is open: appKit.css) with
+   the "_" that collapses the panel at the row's end, and the search
+   box of the Recommendations while they fill the window, with the
+   button that gives the window back at the row's end
+   (media/panelExpand.js).  The row is --meta-hdr-h tall at least,
+   so the drawers' close button (#meta-close), which is that tall
+   and lies over the end of the panel's first row, is level with it;
+   then a 6px gap to what the section shows.  A docked panel
+   may be narrower than the row: what does not fit beside what is
+   before it goes to a further line, whose buttons stand at the
+   row's end, and no button is cut or pushed out of a panel of
+   60px and wider (one dragged down to its 10px sliver holds no
+   button). */
+.meta-section-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-1);
+  min-width: 0;
+  min-height: var(--meta-hdr-h);
+  margin-bottom: var(--space-1-5);
+}
+
+/* The row is away while its search box is (the Recommendations', in
+   the sidebar: main.js, searchRecommendations). */
+.meta-section-top[hidden] { display: none; }
+
+/* The search box has the room the buttons leave, down to none: it
+   goes to no further line for more.  Its field has a least width of
+   its own and ends where the box ends: what does not fit is cut at
+   the box's start, and the box scrolls for no caret (WebKit would
+   scroll it back to the field's start).  So a button that stands
+   in the field's end, the one that clears it or the text
+   autocomplete's, reaches with its box for a finger no further
+   than that end, not into the "_"; the autocomplete serves no
+   field cut by more than a tenth (textAutocomplete.js, cut). */
+.meta-section-top > .skills-search {
+  display: flex;
+  flex: 1 1 0;
+  justify-content: flex-end;
+  min-width: 0;
+  margin-bottom: 0;
+  overflow: clip;
+}
+
+.meta-section-top > .skills-search[hidden] { display: none; }
+
+/* The back button begins the row in the place of the search box,
+   which filled it: the buttons after it stay at the row's end. */
+.meta-section-top > #meta-app-back { margin-right: auto; }
+
+/* The "_" that ends the row: a press collapses the whole side
+   panel of the desktop page to the Apps icon of the top strip
+   (#meta-apps-btn; main.js, setMetaCollapsed).  It is the size and
+   the look of an expand button (.kiss-expand-btn).  Only the docked
+   panel has it: a drawer and a phone's card are put away in their
+   own ways. */
+#meta-collapse-btn {
+  display: none;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: var(--expand-btn-size);
+  height: var(--expand-btn-size);
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--dim);
+  cursor: pointer;
+  transition: background var(--dur-base), color var(--dur-base);
+}
+
+body.remote-desktop #meta-collapse-btn { display: inline-flex; }
+
+#meta-collapse-btn:hover { background: var(--hover-strong); color: var(--fg); }
 
 /* The section's share (data-share) of the height the headers leave,
    whatever the content (more content than fits scrolls).  With a zero basis these
@@ -4713,7 +4715,9 @@ body.remote-chat #dictate-btn.active.dictate-hearing { color: var(--red); animat
    Cursor scale).  Without
    it a persisted drag left a section's header over an empty 0px body,
    which read as "the Schedule shows no jobs".  Tied to the share, the
-   minimums never add up to more than the panel has. */
+   minimums never add up to more than the panel has.  (The body of
+   the Recommendations keeps the height of its card instead, which
+   is an equal share at most: #meta-recommendations-body.) */
 .meta-section-body {
   flex: 1 1 0px;
   min-height: min(5rem, calc(var(--meta-body-share, 0px) / 2));
@@ -4804,6 +4808,16 @@ body.remote-chat #dictate-btn.active.dictate-hearing { color: var(--red); animat
    button is never the separator's. */
 @media (height < 600px) {
   .meta-section-resizer { margin: var(--space-0-5) 0; }
+}
+
+/* A taller window leaves one pixel under a separator, which keeps
+   all of its band so: the section under it begins with something to
+   press (the Recommendations' card, and under a finger the boxes of
+   the card's two buttons, which begin at its top edge), and
+   Chromium gives a press between two pixel rows to whatever lies in
+   that row, the later box first. */
+@media (height >= 600px) {
+  #meta-panel > .meta-section-resizer { margin-bottom: 1px; }
 }
 
 /* Set by main.js while a section boundary is being dragged. */
@@ -5133,8 +5147,26 @@ body.compact-mode-on #meta-info { display: none; }
    panel's padding, which the body spans, so the cards keep the
    panel's column; a card ends where its section does, at the strip
    under it (the section is the panel's last): no gap in between.  It
-   does not scroll: its list does.  (`display` stands under one id,
-   so that the rule which folds a section outranks it.) */
+   does not scroll: its list does.  Over the top right corner of the
+   card on show, inside its border, stand two buttons
+   (.recommendation-tools below).  --recommendation-line is the
+   least height of a card's top line, on which they are centred.
+   --recommendation-tools-reach is how far a button takes a press
+   past its own box on each side (nothing for a mouse; under a
+   finger see the block "Touch targets" at the end of this file),
+   and the others follow from it: the gap between the two, how far
+   from the card's border they stand, how wide the two are and the
+   room a card keeps for them at the end of its top line (past its
+   own 10px padding). */
+#meta-recommendations {
+  --recommendation-line: 1.85rem;
+  --recommendation-tools-reach: 0px;
+  --recommendation-tools-gap: max(var(--space-0-5), 2 * var(--recommendation-tools-reach));
+  --recommendation-tools-inset: max(var(--space-1-5), var(--recommendation-tools-reach));
+  --recommendation-tools-w: calc(2 * var(--expand-btn-size) + var(--recommendation-tools-gap));
+  --recommendation-tools-room: calc(var(--recommendation-tools-w) + var(--recommendation-tools-inset) + var(--recommendation-tools-reach) - var(--space-2-5));
+}
+
 #meta-recommendations-body { display: flex; }
 
 #meta-panel #meta-recommendations-body {
@@ -5142,6 +5174,14 @@ body.compact-mode-on #meta-info { display: none; }
   padding-inline: 0;
   overflow: visible;
 }
+
+/* While the body shows one card it is as tall as its list at least,
+   which is as tall as the longest task's card and no taller than
+   the list may be (its max-height, below).  So a card shows whole
+   in a window so short that the section's share of the panel is
+   less than the card needs: the body takes what is missing from
+   the Apps over it, which scroll. */
+#meta-recommendations:not(.kiss-expanded) > #meta-recommendations-body { min-height: auto; }
 
 /* The line that says why there is no task to show (the reply's
    error, else that none is suggested yet) stands in the cards'
@@ -5160,9 +5200,64 @@ body.compact-mode-on #meta-info { display: none; }
 
 #meta-recommendations-list:empty { display: none; }
 
+/* The two buttons of the card: the one that folds it to one line
+   and unfolds it (.meta-section-toggle; main.js,
+   onMetaSectionToggle), then the one that makes the section fill
+   the window (media/panelExpand.js puts it last).  They are no part
+   of a card, so a press on one is none on the card and they stay
+   where they are when another card slides in: the group follows the
+   list in the body's row, takes no room of it and lies over the
+   end of the top line of the card on show, level with the icon
+   there, where every card keeps their room (below).  It is drawn
+   over a card that slides (`z-index`: a flex item needs no
+   `position` for it).  The buttons are the size and have the look
+   of a panel's expand button (.kiss-expand-btn).  Neither shows
+   while there is no card (the list is empty: a line says why), nor
+   while the section fills the window: the expand button is the
+   close button of the search row then, and every card shows whole.
+   The text of a card taller than the list passes under the two
+   once the list is scrolled (main.js, onRecommendationsScroll):
+   they have a frame and a ground of their own then, the card's,
+   as an expand button over a panel's corner has. */
+.recommendation-tools {
+  flex: none;
+  align-self: flex-start;
+  display: flex;
+  gap: var(--recommendation-tools-gap);
+  z-index: var(--z-raised);
+  margin:
+    calc(1px + var(--space-2) + (var(--recommendation-line) - var(--expand-btn-size)) / 2)
+    calc(1px + var(--recommendation-tools-inset))
+    0
+    calc(-1px - var(--recommendation-tools-inset) - var(--recommendation-tools-w));
+}
+
+#meta-recommendations-list:empty ~ .recommendation-tools,
+#meta-recommendations.kiss-expanded .recommendation-tools { display: none; }
+
+.recommendation-tools.over-text {
+  border-radius: var(--radius-md);
+  background: var(--surface2);
+  box-shadow: 0 0 0 1px var(--border-input);
+}
+
+.recommendation-tools > .meta-section-toggle {
+  width: var(--expand-btn-size);
+  height: var(--expand-btn-size);
+  border-radius: var(--radius-md);
+  color: var(--dim);
+  transition: background var(--dur-base), color var(--dur-base);
+}
+
+.recommendation-tools > .meta-section-toggle:hover {
+  background: var(--hover-strong);
+  color: var(--fg);
+}
+
 /* A step button fills the padding beside the cards, as tall as they
-   are.  With a single task there is nothing to step to (main.js
-   disables the buttons), and they go, keeping their room. */
+   are.  A button with nothing to step to (main.js disables the <
+   button while no task was on show before the one on show, and the >
+   button while none comes after it) goes, keeping its room. */
 .recommendation-step {
   flex: 0 0 var(--meta-pad-x);
   display: flex;
@@ -5191,8 +5286,9 @@ body.compact-mode-on #meta-info { display: none; }
 .recommendation-step:disabled { visibility: hidden; }
 
 /* The list shows ONE task at a time (main.js puts the next one on
-   show every 30 seconds, and the step buttons the one before or
-   after): every task's card fills the same grid cell, so each is as
+   show every 30 seconds, and the step buttons the one that was on
+   show before or the next): every task's card fills the same grid
+   cell, so each is as
    tall as the longest task needs and nothing moves when the card
    changes.  The list is no taller than a third of the window, so a
    long task never makes the card a tall one: it scrolls up and
@@ -5211,26 +5307,225 @@ body.compact-mode-on #meta-info { display: none; }
 }
 
 /* A Recommendations row is a click target (it opens a new chat with
-   the task in the composer); the whole sentence shows, wrapped, inside
-   its own raised, bordered box, a card.  The box is the Chats search
-   field's: its fill, hairline and corner. */
+   the task in the composer): a card, in its own raised, bordered
+   box, the Chats search field's (its fill, hairline and corner).
+   Its head is the icon of the task's kind (main.js,
+   RECOMMENDATION_KINDS), the kind's name and, at the end, the arrow
+   that tells what a press does; the whole sentence stands under the
+   head, wrapped.  --recommendation-hue is the kind's hue: the fill of
+   the icon, the colour of the name and a light in the card's corner
+   behind the icon.  A task of no kind the page knows is an idea, in
+   the brand's violet. */
 .recommendation-row {
+  --recommendation-hue: var(--brand-a);
+
+  position: relative;
   grid-area: 1 / 1;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    "icon kind go"
+    "text text text";
+  align-content: start;
+  align-items: center;
+  gap: var(--space-1-5) var(--space-2);
   cursor: pointer;
-  padding: var(--space-1-5) var(--space-2-5);
+  padding: var(--space-2) var(--space-2-5);
   border-width: 1px;
   border-style: solid;
   border-color: var(--border-input);
-  background: var(--surface2);
-  transition:
-    background var(--dur-base),
-    border-color var(--dur-base);
 }
 
+/* The width of a card's arrow, a length of the card's text size that
+   the kind's name beside it can count with (below). */
+@property --recommendation-go-size {
+  syntax: '<length>';
+  inherits: true;
+  initial-value: 0;
+}
+
+/* In the sidebar a card is the lines of a row that wraps, filled
+   from the last line up (`wrap-reverse`).  The sentence, a line's
+   whole width, is the last.  Over it stands the head: the icon, the
+   kind's name and the arrow, at the end of the card's own line.
+   After the arrow comes the room of the two buttons that lie over
+   the card's corner (.recommendation-tools): the card's ::before
+   box, as wide as the two reach into the card and
+   --recommendation-line high (the icon's height).  Where the head's
+   line holds the kind's whole name and that room, the room ends the
+   line, and the arrow is left of the buttons.  Where it does not (a
+   long name, a sidebar dragged narrow), the room has the line over
+   the head, the card's first, which is the buttons' alone then, and
+   the card's own lines begin under it.  So nothing of the card lies
+   under the buttons, and the kind's name is cut only where the head
+   alone, which it never leaves, cannot hold it. */
+#meta-recommendations:not(.kiss-expanded) .recommendation-row {
+  --recommendation-go-size: 1.15em;
+
+  display: flex;
+  flex-flow: row wrap-reverse;
+  align-content: flex-end;
+}
+
+#meta-recommendations:not(.kiss-expanded) .recommendation-row::before {
+  content: '';
+  order: 1;
+  flex: none;
+  width: var(--recommendation-tools-room);
+  height: var(--recommendation-line);
+}
+
+#meta-recommendations:not(.kiss-expanded) .recommendation-kind {
+  flex: 0 1 auto;
+  max-width: calc(100% - 1.85rem - var(--recommendation-go-size) - 2 * var(--space-2));
+}
+
+#meta-recommendations:not(.kiss-expanded) .recommendation-go { margin-inline-start: auto; }
+
+#meta-recommendations:not(.kiss-expanded) .recommendation-row .sidebar-panel-name {
+  order: -1;
+  flex: none;
+  width: 100%;
+}
+
+/* A folded card (the section is `collapsed`: the first of the two
+   buttons, main.js onMetaSectionToggle) is one line: the icon of
+   the task's kind and the sentence, cut off with an ellipsis where
+   the buttons' room begins.  The kind's name and the arrow are away;
+   the card is still the one to press.  The line keeps the buttons'
+   room while 3rem of the sentence fit before it; in a sidebar
+   dragged narrower the room has the line over it, as that of a
+   whole card has. */
+#meta-recommendations.collapsed:not(.kiss-expanded) :is(.recommendation-kind, .recommendation-go) { display: none; }
+
+#meta-recommendations.collapsed:not(.kiss-expanded) .recommendation-row .sidebar-panel-name {
+  order: 0;
+  flex: 1 1 3rem;
+  width: auto;
+  max-width: calc(100% - 1.85rem - var(--space-2));
+  white-space: nowrap;
+}
+
+.recommendation-row[data-kind="fix"] { --recommendation-hue: var(--red); }
+
+.recommendation-row:is([data-kind="check"], [data-kind="ops"]) { --recommendation-hue: var(--green); }
+
+.recommendation-row:is([data-kind="research"], [data-kind="build"]) { --recommendation-hue: var(--accent); }
+
+.recommendation-row:is([data-kind="analysis"], [data-kind="plan"]) { --recommendation-hue: var(--purple); }
+
+.recommendation-row:is([data-kind="write"], [data-kind="housekeeping"]) { --recommendation-hue: var(--yellow); }
+
+.recommendation-row[data-kind="message"] { --recommendation-hue: var(--cyan); }
+
+/* The card keeps its fill and the light in its corner under the
+   pointer and with the keyboard's focus (a row of the other lists
+   takes the hover fill there): what it gains is the ring below. */
+.recommendation-row,
 .recommendation-row:hover,
 .recommendation-row:focus-visible {
-  border-color: var(--border-hover);
+  background:
+    radial-gradient(
+      13rem circle at 0 0,
+      color-mix(in srgb, var(--recommendation-hue) 16%, transparent),
+      transparent
+    ),
+    var(--surface2);
 }
+
+/* Under the pointer, and with the keyboard's focus, the card's
+   hairline turns into a gradient from the kind's hue through the
+   brand's blue and cyan: a layer over the border, cut down to its
+   1px by a mask, as the ring of a card of the welcome screen is. */
+.recommendation-row::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  padding: 1px;
+  border-radius: inherit;
+  mask: linear-gradient(var(--ink) 0 0) content-box exclude, linear-gradient(var(--ink) 0 0);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--dur-base) var(--ease);
+}
+
+@supports (mask-composite: exclude) {
+  .recommendation-row::after {
+    background: linear-gradient(135deg, var(--recommendation-hue), var(--brand-b) 55%, var(--brand-c));
+  }
+}
+
+.recommendation-row:hover::after,
+.recommendation-row:focus-visible::after { opacity: 1; }
+
+.recommendation-row:focus-visible { outline: none; }
+
+/* The icon: the kind's drawing, in the ink of the brand's fills, on
+   a rounded square of the kind's hue, lit from its top left corner
+   (the hue deepens towards the other), with the line of light of a
+   glass surface along its top, over a glow of that hue. */
+.recommendation-icon {
+  grid-area: icon;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.85rem;
+  height: 1.85rem;
+  border-radius: 30%;
+  background:
+    linear-gradient(
+      135deg,
+      var(--recommendation-hue),
+      color-mix(in srgb, var(--recommendation-hue) 76%, var(--ink))
+    );
+  box-shadow:
+    var(--glass-highlight),
+    0 3px 8px -3px color-mix(in srgb, var(--recommendation-hue) 70%, transparent);
+  color: var(--on-brand);
+  transition: transform var(--dur-base) var(--ease-spring);
+}
+
+.recommendation-icon > svg {
+  width: 58%;
+  height: 58%;
+}
+
+.recommendation-kind {
+  grid-area: kind;
+  min-width: 0;
+  overflow: hidden;
+  color: color-mix(in srgb, var(--recommendation-hue) 68%, var(--fg));
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-overflow: ellipsis;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+/* The arrow rests faint; it takes the kind's hue and leans the way
+   it points when the card is the one to press, where the icon grows
+   a little. */
+.recommendation-go {
+  grid-area: go;
+  width: 1.15em;
+  height: 1.15em;
+  color: var(--faint);
+  transition:
+    color var(--dur-base),
+    transform var(--dur-base) var(--ease);
+}
+
+.recommendation-row:hover .recommendation-go,
+.recommendation-row:focus-visible .recommendation-go {
+  color: color-mix(in srgb, var(--recommendation-hue) 68%, var(--fg));
+  transform: translate(1px, -1px);
+}
+
+.recommendation-row:hover .recommendation-icon,
+.recommendation-row:focus-visible .recommendation-icon { transform: scale(1.08); }
+
+.recommendation-row:active .recommendation-icon { transform: var(--press); }
 
 /* A card off show (main.js makes it inert, so it takes no click and
    no focus either) is hidden. */
@@ -5268,7 +5563,44 @@ body.compact-mode-on #meta-info { display: none; }
   }
 }
 
+/* The icon of the card that slides in springs up to its size.  It
+   shows after a fifth of the slide, when the card has two thirds of
+   its way behind it (--ease) and the icon is past the two buttons
+   over the corner, see below. */
+.recommendation-row.recommendation-in .recommendation-icon {
+  animation: recommendation-icon-in var(--dur-slide) var(--ease-spring) backwards;
+}
+
+@keyframes recommendation-icon-in {
+  0% {
+    transform: scale(0.4) rotate(-20deg);
+    opacity: 0;
+  }
+
+  20% { opacity: 0; }
+}
+
+/* Nothing of a card's top line is seen passing under the two
+   buttons over the corner (.recommendation-tools), which stay where
+   they are.  The kind's name and the arrow of a card that comes in
+   from their side show when the card is all but at rest, and what
+   heads a card that leaves towards them (a step back) is gone at
+   once.  A folded card, whose one line is its sentence, does not
+   travel: one fades out as the other fades in, in place. */
+#meta-recommendations-list:not(.recommendation-back) > .recommendation-in > :is(.recommendation-kind, .recommendation-go) {
+  animation: recommendation-head-in var(--dur-slide) var(--ease) backwards;
+}
+
+@keyframes recommendation-head-in {
+  0%, 70% { opacity: 0; }
+}
+
+#meta-recommendations-list.recommendation-back > .recommendation-out > :is(.recommendation-icon, .recommendation-kind, .recommendation-go) { visibility: hidden; }
+
+#meta-recommendations.collapsed:not(.kiss-expanded) #meta-recommendations-list { --recommendation-from: 0%; }
+
 .recommendation-row .sidebar-panel-name {
+  grid-area: text;
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -5283,7 +5615,11 @@ body.compact-mode-on #meta-info { display: none; }
    where a body keeps one), so the cards stand in the column of the
    search box over them and the scrollbar rides at the window's edge.
    A card the search box does not ask for (searchRecommendations) has
-   no box.  On a phone a card is a row to press: a row high at least,
+   no box, and neither has the card of a task that is listed no more,
+   which the < button brought back (.recommendation-past): it is the
+   card's again once the section is back at its size.  A card of the
+   list has its icon at the left of the kind's name and the sentence.
+   On a phone a card is a row to press: a row high at least,
    its words in the middle. */
 #meta-recommendations.kiss-expanded .recommendation-step { display: none; }
 
@@ -5295,14 +5631,21 @@ body.compact-mode-on #meta-info { display: none; }
   overflow-y: auto;
 }
 
-#meta-recommendations.kiss-expanded .recommendation-row { flex: none; }
+#meta-recommendations.kiss-expanded .recommendation-row {
+  flex: none;
+  grid-template-areas:
+    "icon kind go"
+    "icon text go";
+  row-gap: var(--space-0-5);
+}
 
 body.remote-mobile #meta-recommendations.kiss-expanded .recommendation-row {
   min-height: var(--touch-min);
   align-content: center;
 }
 
-.recommendation-row.recommendation-unasked { display: none; }
+.recommendation-row.recommendation-unasked,
+#meta-recommendations.kiss-expanded .recommendation-past { display: none; }
 
 /* @@singularity:user-rows-css@@ */
 
@@ -6538,6 +6881,19 @@ a.sidebar-panel-name:focus-visible {
 #settings-panel-close:hover,
 #tricks-panel-close:hover { color: var(--fg); background: var(--hover-strong); }
 
+/* The "x" of the Chats drawer ends a row of its own, in the corner
+   the other two stand in (12px from the top and the right, inside
+   the panel's padding): "New" begins under it, whatever the font
+   makes of its height.  Where it is hidden (a phone and the docked
+   panel, remote-codex.css) it has no row, and "New" is the panel's
+   first. */
+#sidebar-close {
+  position: static;
+  flex: none;
+  align-self: flex-end;
+  margin: calc(12px - var(--space-4)) calc(12px - var(--space-4)) 0 0;
+}
+
 /* The scrolling list pane of the promptlets panel.  The panel is as
    tall as its rows up to its limit, so the section and its list size
    to their content (`auto`, not the 0 of `flex: 1`) and shrink from
@@ -6890,6 +7246,10 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
   align-content: start;
   gap: var(--space-1);
 }
+
+/* The grid is away while the Apps section shows an app in its place
+   (main.js, showInAppsPanel). */
+.launcher-grid[hidden] { display: none; }
 
 .launcher-tile {
   display: flex;
@@ -7935,19 +8295,8 @@ a.content-binary-note:hover { text-decoration: underline; }
   margin-bottom: var(--space-2-5);
 }
 
-/* The first row of the panel: the button that makes the panel fill
-   the window (media/panelExpand.js) at its right end, and the gap
-   under that button.  A row without the button (a phone,
-   remote-codex.css) is empty and takes no room.  The drawer's
-   absolute #sidebar-close (right: 12px, ~28px wide) sits in this
-   row's top-right corner, so the row keeps that strip free (sidebar
-   padding 16px + 32px reaches past the x); remote-codex.css drops
-   the padding where the x is hidden. */
-.sidebar-expand-row { flex: none; display: flex; justify-content: flex-end; padding-right: var(--space-8); }
-
-.sidebar-expand-row > .kiss-expand-btn { margin-bottom: var(--space-1); }
-
-/* The rows under that row (and so under the drawer's x): "+ New"
+/* The first rows of the panel (under the drawer's x, where the
+   panel has one): "+ New"
    opens a new chat, Projects the Projects page and Settings the
    settings sheet.  Projects and Settings are set as a row of the
    list is (a chat's header): the icon, the name, a rounded fill
@@ -10924,12 +11273,11 @@ body.auth-view-open #app { margin: 0 !important; padding: 0 !important; }
 
 /* A panel that fills the window (media/panelExpand.js).  The button
    that makes it do so is last in its header (24px, 28px under a
-   finger), or over the top right corner if it has no header.  (In
-   the short header of a sub panel of the right sidebar it is one of
-   the row's small icon buttons: see below.)  It shows arrows that
+   finger), or over the top right corner if it has no header.  It
+   shows arrows that
    part.  While its panel fills the window it is the close button of
-   that corner: the arrows turned round, so that they meet, bigger
-   still (40px, 44px under a finger), with a frame and a ground of
+   that corner: the arrows turned round, so that they meet, in a
+   button of the same size, with a frame and a ground of
    its own.  Such a panel lies over the drawers and the docked panels
    (--z-expanded) and under what opens over the page: dialogs,
    context menus, tooltips, notifications.  (The finger's sizes are
@@ -10958,65 +11306,12 @@ body.auth-view-open #app { margin: 0 !important; padding: 0 !important; }
 .kiss-expand-btn[aria-expanded="false"] .kiss-expand-shut,
 .kiss-expand-btn[aria-expanded="true"] .kiss-expand-open { display: none; }
 
-.kiss-expand-btn[aria-expanded="true"] {
-  width: var(--expand-close-size);
-  height: var(--expand-close-size);
-  color: var(--fg);
-}
+.kiss-expand-btn[aria-expanded="true"] { color: var(--fg); }
 
-.kiss-expand-btn[aria-expanded="true"] svg { width: 22px; height: 22px; }
-
-/* In the header of a sub panel of the right sidebar the button is one
-   of the row's icon buttons (.meta-section-refresh): as large as they
-   are (--meta-hdr-row, 14px), level with them, with their fill and
-   ring under the pointer and the keyboard focus.  None of the row's
-   height is the button's (its margins take its own height back), so
-   a header is as tall as its title or its other buttons make it: the
-   12px or 14px it had without the button, in every window and on a
-   phone.  A press reaches past the 14px that show (::after) to each
-   side only, 5px (under a finger the button has a column of its
-   bar: the block "Touch targets" at the end of this file).  It
-   reaches neither up nor down: a separator, a drag handle, lies 2px
-   over the button of a 14px row and 1px over the one of a title's
-   12px row (Recommendations; the button stands 1px out of that
-   row), and as near under the button of a folded header.  A
-   pointer's press between two pixel rows is also given to what
-   begins less than 1px under it, so only that clear pixel keeps all
-   of a separator's band the separator's.  (A finger's press is the
-   browser's to place:
-   Chromium gives one on the pixel row of a separator nearest to the
-   button to the button, with or without a press area, and the rest
-   of the separator to the separator: see .meta-section-resizer.)
-   The close button of a panel that fills the window keeps its size. */
-.meta-section-hdr > .kiss-expand-btn[aria-expanded="false"] {
-  position: relative;
-  width: var(--meta-hdr-row);
-  height: var(--meta-hdr-row);
-  margin-block: calc(var(--meta-hdr-row) / -2);
-  border-radius: var(--radius-sm);
-  transition: background var(--dur-base), box-shadow var(--dur-base), color var(--dur-base);
-}
-
-.meta-section-hdr > .kiss-expand-btn[aria-expanded="false"] svg { width: 12px; height: 12px; }
-
-.meta-section-hdr > .kiss-expand-btn[aria-expanded="false"]::after { content: ''; position: absolute; inset: 0 -5px; }
-
-.meta-section-hdr > .kiss-expand-btn[aria-expanded="false"]:hover,
-.meta-section-hdr > .kiss-expand-btn[aria-expanded="false"]:focus-visible {
-  background: var(--hover-strong);
-  box-shadow: 0 0 0 var(--space-0-5) var(--hover-strong);
-  color: var(--fg);
-}
-
-/* The focus outline runs around that ring. */
-.meta-section-hdr > .kiss-expand-btn[aria-expanded="false"]:focus-visible { outline-offset: var(--space-0-5); }
-
-/* Three of the buttons lie against an edge that cuts what is drawn
-   outside them: the one of the Chats panel against the panel's
-   clipped top, the chat view's against the window's top in the docked
+/* Two of the buttons lie against an edge that cuts what is drawn
+   outside them: the chat view's against the window's top in the docked
    layout, the content pane's in its tab row, which clips what leaves
    it.  Their keyboard-focus ring is drawn inside the button. */
-.sidebar-expand-row > .kiss-expand-btn:focus-visible,
 #app > .kiss-expand-btn:focus-visible,
 #content-tab-bar > .kiss-expand-btn:focus-visible { outline-offset: -1px; }
 
@@ -11128,22 +11423,6 @@ body.auth-view-open #app { margin: 0 !important; padding: 0 !important; }
   max-height: none !important;
 }
 
-/* The header of a section that fills the window is the page's title
-   line, not a card's bar. */
-.meta-section.kiss-expanded > .meta-section-hdr {
-  padding-right: 0 !important;
-  border-color: transparent;
-  background: none;
-}
-
-.meta-section.kiss-expanded > .meta-section-hdr > .meta-section-toggle { visibility: hidden; pointer-events: none; }
-
-.meta-section.kiss-expanded > .meta-section-hdr > .meta-section-toggle > span { visibility: visible; }
-
-/* The Chats panel keeps its own ground and padding; its bottom strip
-   stays clear of a home indicator by itself. */
-#sidebar.kiss-expanded { border-bottom-width: 0 !important; }
-
 /* The chat view has no element of its own: #app shows it alone while
    it wears the class.  The side panels and the content pane go; the
    strip along the top of the window, the chat's tab row (the chat
@@ -11161,8 +11440,6 @@ body.auth-view-open #app { margin: 0 !important; padding: 0 !important; }
    are.)  #app holds the strip, so it keeps the whole window, and it
    keeps clear of a home indicator by itself. */
 #app.kiss-expanded {
-  --corner-room: calc(var(--expand-close-size) + var(--space-1));
-
   inset: 0 !important;
   height: 100% !important;
   border-width: 0 !important;
@@ -11198,28 +11475,30 @@ body.remote-chat.remote-desktop #app.kiss-expanded {
 }
 
 /* The chat view's button stands over the top right corner of the
-   transcript, which keeps that room at its start (--corner-room: its
-   top padding): at rest the button covers no text, and what scrolls
-   passes under it.  What the page puts or holds at the chat's top (a
-   task's panel, the sticky task prompt) rests under that room, not
-   under the button: the room is the transcript's scroll padding too,
-   which main.js reads (chatRestTop).  In the column
+   transcript, which keeps that room at its start (--corner-room,
+   set with #app's own rule: its top padding): at rest the button
+   covers no text, and what scrolls passes under it.  What the page
+   puts or holds at the chat's top (a task's panel, the sticky task
+   prompt) rests under that room, not under the button: the room is
+   the transcript's scroll padding too, which main.js reads
+   (chatRestTop).  In the column
    of a stacked surface the button is the item right before the
    transcript (remote-codex.css orders it) and takes no room of its
    own; in the grid of the desktop page it has the transcript's cell.
+   That order is the one equal layers are drawn in, and the panels of
+   the transcript float buttons of their own (Copy, Stop: --z-float):
+   the button is a layer above them, or one of those scrolled to the
+   corner would take its press.
    A file shown in the chat's place has no chat to expand; the button
    of a chat that fills the window stays, to close it. */
-#app:not(.kiss-expanded) { --corner-room: calc(var(--expand-btn-size) + var(--space-1)); }
-
 #app > .kiss-expand-btn {
   position: relative;
   top: auto;
   right: auto;
+  z-index: var(--z-float-top);
   align-self: flex-end;
   margin: 0 var(--space-3) calc(-1 * var(--expand-btn-size)) 0;
 }
-
-#app > .kiss-expand-btn[aria-expanded="true"] { margin-bottom: calc(-1 * var(--expand-close-size)); }
 
 #app > #output { padding-top: var(--corner-room); scroll-padding-top: var(--corner-room); }
 
@@ -11256,9 +11535,8 @@ body.remote-chat.remote-mobile:not(.remote-desktop) #app:not(.kiss-expanded) > #
    at the pane's top right.  None of the row's height is the button's
    (its margins take its own height back): the row is as tall as its
    tabs make it and never too short for the button (its `min-height`,
-   with the row's other rules above).  The close button of the pane
-   that fills the window keeps its height, and the row grows to hold
-   it.
+   with the row's other rules above), while the pane fills the
+   window too.
 
    That pane is a column of its own: the row, which lists every file,
    browser and terminal tab meanwhile on every layout
@@ -11267,10 +11545,10 @@ body.remote-chat.remote-mobile:not(.remote-desktop) #app:not(.kiss-expanded) > #
    contents`, as a sub panel of the right sidebar.)  It is that
    column only while it is on the page: when its last tab closes it
    is gone (the rule next to `display: contents`, above), which
-   panelExpand.js takes for the end of its time over the window. */
-#content-tab-bar > .kiss-expand-btn { margin-left: var(--space-1); }
-
-#content-tab-bar > .kiss-expand-btn[aria-expanded="false"] { margin-block: calc(var(--expand-btn-size) / -2); }
+   panelExpand.js takes for the end of its time over the window.
+   On the desktop page the column is a box of the grid of panes, and
+   the side panel stays beside it (remote-codex.css). */
+#content-tab-bar > .kiss-expand-btn { margin: calc(var(--expand-btn-size) / -2) 0 calc(var(--expand-btn-size) / -2) var(--space-1); }
 
 /* The pane's close button (chat.html) stands before that button, at
    the pane's top right too and clear of it: an "x" as large as the
@@ -11390,9 +11668,10 @@ body.content-tab-open #app > #tab-bar { padding-right: calc(var(--space-2-5) + 2
    it. Keep the corner's 32px column even with the smaller button:
    the password eye in the scrolling pane must pass to the right of
    the "x". The title keeps clear of both. While the panel fills the
-   window the corner has the close button of the window alone: the
-   panel's "x" waits until the panel is back in its row. */
-:is(#settings-panel, #tricks-panel) > .kiss-expand-btn[aria-expanded="false"] {
+   window the corner has the close button of the window alone, where
+   the button stood: the panel's "x" waits until the panel is back
+   in its row. */
+:is(#settings-panel, #tricks-panel) > .kiss-expand-btn {
   top: calc(28px - var(--expand-btn-size) / 2);
   right: calc(28px - var(--expand-btn-size) / 2);
 }
@@ -11403,12 +11682,6 @@ body.content-tab-open #app > #tab-bar { padding-right: calc(var(--space-2-5) + 2
 
 :is(#settings-panel, #tricks-panel).kiss-expanded > :is(#settings-panel-close, #tricks-panel-close),
 #folder-picker.kiss-expanded .folder-picker-close { display: none; }
-
-/* The close button of the window is taller than the title's line: the
-   row of the title, which starts 10px under the button's top, ends
-   where the button does, so what follows the title (the promptlets'
-   search field spans the panel) starts under the button. */
-:is(#settings-panel, #tricks-panel).kiss-expanded .sidebar-hdr { min-height: calc(var(--expand-close-size) - var(--space-2-5)); }
 
 /* The folder picker's button is the last one of the row of its title,
    after the picker's own "x": the title takes the room before the
@@ -11467,7 +11740,9 @@ body.remote-mobile #content-tab-area :is(.content-save-bar > button, .browser-na
 body.remote-mobile .pdf-toolbar :is(button, .pdf-download)::before,
 body.remote-mobile .kiss-notification-close::before,
 body.remote-mobile :is(.sign-in-card-copy, .sign-in-card-cancel, .auth-modal-btn)::before,
-body.remote-mobile .kiss-expand-btn:not(.meta-section-hdr > *)::before,
+body.remote-mobile .kiss-expand-btn::before,
+body.remote-mobile .recommendation-tools > .meta-section-toggle::before,
+body.remote-mobile :is(#meta-collapse-btn, #meta-apps-btn, #meta-app-back)::before,
 body.remote-mobile .folder-picker-close::before,
 body.remote-mobile #settings-panel-close::before,
 body.remote-mobile #tricks-panel-close::before,
@@ -11498,28 +11773,50 @@ body.remote-mobile .kiss-notification-close,
 body.remote-mobile :is(.sign-in-card-copy, .sign-in-card-cancel, .auth-modal-btn),
 body.remote-mobile kiss-tips-panel > .kiss-expand-corner,
 body.remote-mobile .kiss-expand-btn:not(.kiss-expand-corner),
+body.remote-mobile .recommendation-tools > .meta-section-toggle,
+body.remote-mobile :is(#meta-collapse-btn, #meta-app-back),
 body.remote-mobile .folder-picker-close,
 body.remote-mobile .config-update-btn,
 body.remote-mobile .config-help-btn { position: relative; }
 
 body.remote-mobile kiss-tips-panel > .kiss-expand-corner { inset: auto; }
 
-/* The Chats panel clips its top edge, and New starts right under
-   this row. Keep the entire press inside it. In the folder picker
-   and the docked Content pane the two end buttons have a column
-   apiece, clear of each other and of the tabs. */
-body.remote-mobile .sidebar-expand-row > .kiss-expand-btn[aria-expanded="false"] {
+/* In the search row of the Apps the button's box begins where the
+   search box ends: a press at the end of the box is the box's.  The
+   row is a press tall in a short window too, where a header is not
+   (height < 600px, above): with an app open it holds buttons alone,
+   whose boxes would reach over and under it.  So is each line of a
+   row that a narrow docked panel breaks: a button has the room of
+   its box over and under it, and the boxes of two lines meet. */
+body.remote-mobile .meta-section-top {
+  gap: 0 calc((var(--touch-min) - var(--expand-btn-size)) / 2);
+  min-height: var(--touch-min);
+}
+
+body.remote-mobile .meta-section-top > :is(#meta-app-back, #meta-collapse-btn, .kiss-expand-btn) {
   margin-block: calc((var(--touch-min) - var(--expand-btn-size)) / 2);
 }
 
-/* With no Content tab row, the chat's corner meets the Move chat
-   grip. Keep the whole press below the grip and above the text. */
-body.remote-mobile.remote-desktop:not(.content-pane-open) #app:not(.kiss-expanded) { --corner-room: var(--touch-min); }
+/* The back button shares a line while it is a press wide: its box
+   for a finger is then its own, and ends where the next begins. */
+body.remote-mobile #meta-app-back { flex-basis: var(--touch-min); }
 
-body.remote-mobile.remote-desktop:not(.content-pane-open) #app:not(.kiss-expanded) > .kiss-expand-btn {
-  margin-top: calc((var(--touch-min) - var(--expand-btn-size)) / 2);
+/* With no Content tab row, the chat's corner meets the Move chat
+   grip. Keep the whole press below the grip and above the text.  So
+   with the button of a chat that fills the window, under the strip
+   and the chat's tabs: it is that far down in its place, and takes
+   none of the column's height there either. */
+body.remote-mobile.remote-desktop:not(.content-pane-open) #app:not(.kiss-expanded),
+body.remote-mobile #app.kiss-expanded { --corner-room: var(--touch-min); }
+
+body.remote-mobile.remote-desktop:not(.content-pane-open) #app:not(.kiss-expanded) > .kiss-expand-btn,
+body.remote-mobile #app.kiss-expanded > .kiss-expand-btn {
+  top: calc((var(--touch-min) - var(--expand-btn-size)) / 2);
 }
 
+/* In the folder picker and the docked Content pane the two end
+   buttons have a column apiece, clear of each other and of the
+   tabs. */
 body.remote-mobile .folder-picker-hdr {
   padding-block: calc((var(--touch-min) - var(--expand-btn-size)) / 2);
   gap: calc(var(--touch-min) - var(--expand-btn-size));
@@ -11529,7 +11826,7 @@ body.remote-mobile .folder-picker-close { min-width: var(--expand-btn-size); }
 
 body.remote-mobile.content-pane-open .content-pane-close { margin-inline: calc((var(--touch-min) - var(--expand-btn-size)) / 2); }
 
-body.remote-mobile #content-tab-bar > .kiss-expand-btn[aria-expanded="false"] { margin-left: calc((var(--touch-min) - var(--expand-btn-size)) / 2); }
+body.remote-mobile #content-tab-bar > .kiss-expand-btn { margin-left: calc((var(--touch-min) - var(--expand-btn-size)) / 2); }
 
 /* "New output" is a pill twice its text's size high over the
    transcript's foot.  Its box grows upwards alone, to --touch-min
@@ -11670,19 +11967,6 @@ body.remote-mobile .running-item {
   overflow: visible;
 }
 
-/* The Apps card. Each icon button has a column 44px wide, as high
-   as the bar (the icon itself on a bare row). The title has the
-   rest of the bar, its hairline too where it has one. */
-body.remote-mobile .meta-section-hdr :is(.meta-section-refresh, .kiss-expand-btn[aria-expanded="false"]) {
-  margin-inline: calc((var(--touch-min) - var(--meta-hdr-row) - var(--space-2)) / 2);
-}
-
-body.remote-mobile .meta-section-hdr :is(.meta-section-refresh, .kiss-expand-btn[aria-expanded="false"])::after {
-  content: '';
-  position: absolute;
-  inset: calc((var(--meta-hdr-row) - var(--meta-hdr-h)) / 2) calc((var(--meta-hdr-row) - var(--touch-min)) / 2);
-}
-
 /* Even bare rows and the controls below them can fill a phone on its
    side. Give each open body at least one row to press; the card can
    scroll when those rows don't fit (remote-codex.css). */
@@ -11692,15 +11976,19 @@ body.remote-mobile .meta-section-hdr :is(.meta-section-refresh, .kiss-expand-btn
 
 @media (height >= 600px) {
   body.remote-mobile #meta-panel { --meta-hdr-h: var(--touch-min); }
+}
 
-  /* Leave a pixel to the separator above the bar. A short window
-     already leaves two: a 14px icon can stand 1px outside its row. */
-  body.remote-mobile #meta-panel > .meta-section-resizer { margin-bottom: 1px; }
-
-  body.remote-mobile .meta-section-toggle::after {
-    inset: -1px;
-    border-radius: 0;
-  }
+/* The two buttons over the corner of the Recommendations card
+   (.recommendation-tools: the fold button and the expand button)
+   each have a box of --touch-min, so they stand that far apart and
+   as far from the card's border as a box reaches past its button.
+   The card's top line is as tall as lets the boxes begin at the
+   card's top edge, and end at the bottom edge of a folded card,
+   which is that line alone: no press on a button is the
+   separator's over the card or the strip's under it. */
+body.remote-mobile #meta-recommendations {
+  --recommendation-line: max(1.85rem, var(--touch-min) - 2 * var(--space-2) - 2px);
+  --recommendation-tools-reach: calc((var(--touch-min) - var(--expand-btn-size)) / 2);
 }
 
 /* A section of the card, unfolded.  Its tabs keep their pill and
@@ -11925,4 +12213,14 @@ body.remote-mobile #tricks-panel-close {
 
 body.remote-mobile :is(#settings-panel, #tricks-panel):has(> .kiss-expand-btn) > :is(#settings-panel-close, #tricks-panel-close) { right: calc(28px - var(--expand-btn-size) / 2 + var(--touch-min)); }
 
-body.remote-mobile :is(#settings-panel, #tricks-panel):has(> .kiss-expand-btn) .sidebar-hdr { padding-right: calc(2 * var(--touch-min)); }
+/* The boxes the two take a press in end under the title's line.  The
+   title's row, which starts 10px over the middle of the two, ends
+   where those boxes do, so what follows the title (the promptlets'
+   search field spans the panel) starts under them.  The row is no
+   lower than a title of several lines either: a least height of its
+   own would let the panel's column shrink it to that. */
+body.remote-mobile :is(#settings-panel, #tricks-panel):has(> .kiss-expand-btn) .sidebar-hdr {
+  flex-shrink: 0;
+  min-height: calc(var(--touch-min) / 2 + var(--space-2-5));
+  padding-right: calc(2 * var(--touch-min));
+}

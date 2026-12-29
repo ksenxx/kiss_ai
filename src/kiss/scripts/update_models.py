@@ -581,7 +581,7 @@ def fetch_openrouter(verbose: bool = False) -> OpenRouterModels:
     A model whose listing names the effort levels it takes
     (``reasoning.supported_efforts``, e.g. ``["max", "xhigh", "high",
     "medium", "low"]`` for ``openai/gpt-6.3-astra``) carries them as
-    ``"efforts"``; :func:`_sync_openrouter_openai_thinking` reads it.
+    ``"efforts"``; :func:`_sync_openrouter_listed_thinking` reads it.
     """
     if verbose:  # pragma: no branch
         print("  Fetching OpenRouter models...")
@@ -1542,6 +1542,23 @@ _GLM_5_2_MODEL_PREFIXES: tuple[str, ...] = (
 narrower :func:`_is_glm_5_2_family` predicate refines the check to the
 5.2 base name; other GLMs sharing these prefixes stay gated out."""
 
+_OPENROUTER_LISTED_LADDERS: dict[str, tuple[str, ...]] = {
+    "openrouter/deepseek/deepseek-v4.1-flash": ("low", "high", "max"),
+    "openrouter/meta/muse-ember": ("low", "medium", "high", "xhigh", "max"),
+    "openrouter/tencent/hy4.1-flash": ("high",),
+}
+"""Catalog-key prefixes of further OpenRouter-only model families with an effort
+ladder, each with its scale.
+
+The scales are the ``reasoning.supported_efforts`` of OpenRouter's listing
+(2026-12-27): DeepSeek V4.1 Flash takes ``low`` / ``high`` / ``max`` (default
+``high``), Meta's Muse Ember ``low`` … ``max`` (default ``max``; its ``minimal``
+is not materialized) and Tencent's Hy4.1 flash ``high`` alone (its other
+setting, ``none``, turns reasoning off).  OpenRouter answers 200 at every
+level for these models too (live probe, 2026-12-27), so their ladder is not
+probed: :func:`_sync_openrouter_listed_thinking` reads its top off the listing,
+as for the OpenAI slugs (:data:`_OPENROUTER_LISTED_PREFIXES`)."""
+
 
 def _is_grok_effort_family(model_name: str) -> bool:
     """Return True for xAI Grok models that accept ``reasoning_effort``.
@@ -1667,6 +1684,8 @@ def _thinking_scale_for(model_name: str) -> tuple[str, ...]:
       (``low``/``medium``/``high``/``xhigh``/``max``); the open-weight
       ``openrouter/openai/gpt-oss-*`` entries among them naturally top
       at ``high``.
+    * DeepSeek V4.1 Flash, Meta's Muse Ember and Tencent's Hy4.1 flash on
+      OpenRouter use their scale of :data:`_OPENROUTER_LISTED_LADDERS`.
     * Every other model uses the default ladder :data:`_THINKING_LEVELS`
       (``low``/``medium``/``high``/``xhigh``) — including an OpenAI GPT
       id on Bedrock (``bedrock/us.openai.gpt-6-astra``), where ``max``
@@ -1706,6 +1725,9 @@ def _thinking_scale_for(model_name: str) -> tuple[str, ...]:
         return _anthropic_effort_scale(model_name.removeprefix(_CLAUDE_CODE_PREFIX))
     if model_name.startswith(_OPENROUTER_OPENAI_PREFIXES) or _is_direct_openai(model_name):
         return _OPENAI_THINKING_LEVELS
+    for prefix, scale in _OPENROUTER_LISTED_LADDERS.items():
+        if model_name.startswith(prefix):
+            return scale
     return _THINKING_LEVELS
 
 
@@ -1833,7 +1855,8 @@ def detect_thinking_level(
     * ``openrouter/openai/*`` and ``openrouter/~openai/*`` — OpenRouter
       answers 200 at every level for every OpenAI model too (see
       :data:`_OPENROUTER_OPENAI_PREFIXES`); the ladder is read off the
-      listing by :func:`_sync_openrouter_openai_thinking`.
+      listing by :func:`_sync_openrouter_listed_thinking`, as is that of
+      the families of :data:`_OPENROUTER_LISTED_LADDERS`.
     * Every other vendor not yet verified to support the parameter (only
       OpenAI's own models, Kimi K3, the xAI Grok effort family, and z-ai
       GLM-5.2 are probed).
@@ -2193,12 +2216,13 @@ def _probe_capabilities(
             # call them; an untested ``fc`` leaves the transport unverified too.
             results["use_responses_api"] = None
         else:
-            # An OpenRouter Claude, Gemini or OpenAI slug's level is its direct
-            # twin's or the listing's, whatever its own (gated) ladder probe
-            # says: its stored level is asked for, and the sync that gives it
-            # another settles the flag again (_set_mirror_thinking).
+            # The level of an OpenRouter Claude or Gemini slug, or of one whose
+            # ladder the listing names, is its direct twin's or the listing's,
+            # whatever its own (gated) ladder probe says: its stored level is
+            # asked for, and the sync that gives it another settles the flag
+            # again (_set_mirror_thinking).
             mirrored = model_name.startswith(
-                (_OPENROUTER_CLAUDE_PREFIX, _OPENROUTER_GEMINI_PREFIX, *_OPENROUTER_OPENAI_PREFIXES)
+                (_OPENROUTER_CLAUDE_PREFIX, _OPENROUTER_GEMINI_PREFIX, *_OPENROUTER_LISTED_PREFIXES)
             )
             level = UNVERIFIED if mirrored else results["thinking"]
             # Without a v2 entry (a new model has none) an OpenAI-compatible
@@ -2648,18 +2672,23 @@ _OPENROUTER_OPENAI_PREFIXES = ("openrouter/openai/", "openrouter/~openai/")
 OpenRouter answers 200 at every effort level for every one of them and
 runs the highest the model takes (asked for ``max``, ``gpt-5.5`` runs
 ``xhigh``, ``gpt-5.1`` ``high`` and ``gpt-4.1`` none), so their ladder is
-not probed: :func:`_sync_openrouter_openai_thinking` reads it off the
+not probed: :func:`_sync_openrouter_listed_thinking` reads it off the
 listing.
 """
+
+_OPENROUTER_LISTED_PREFIXES = (*_OPENROUTER_OPENAI_PREFIXES, *_OPENROUTER_LISTED_LADDERS)
+"""Catalog-key prefixes of the OpenRouter slugs whose ladder is read off the listing:
+the OpenAI ones and the families of :data:`_OPENROUTER_LISTED_LADDERS`."""
 
 _MIRRORED_PREFIXES = (
     _OPENROUTER_CLAUDE_PREFIX,
     _OPENROUTER_GEMINI_PREFIX,
-    *_OPENROUTER_OPENAI_PREFIXES,
+    *_OPENROUTER_LISTED_PREFIXES,
     _CLAUDE_CODE_PREFIX,
 )
 """Catalog-key prefixes whose thinking level a sync sets (from a direct twin, or
-from the listing for the OpenAI slugs), never their own probe."""
+from the listing for the slugs of :data:`_OPENROUTER_LISTED_PREFIXES`), never their
+own probe."""
 
 
 def _claude_code_twin_key(name: str, names: Iterable[str]) -> str | None:
@@ -2827,10 +2856,18 @@ def _add_bedrock_candidates(
         # The twin's sheet is one to mirror unless the twin has none: an
         # OpenRouter twin listed unpriced, or a direct candidate of this run
         # that waits for its prices (``needs_pricing``, $0, no sibling).
+        # The catalog entry an earlier run wrote for such a candidate is
+        # read back without that flag: at $0 it is no sheet either for a
+        # mirror that holds a price of its own, while a mirror that is
+        # only an estimate ("priced as") still follows it to $0.
+        own_price = (
+            cur is not None and cur.get("input_price_per_1M", 0.0) > 0 and not _priced_as(cur)
+        )
         priced = (
             twin is not None
             and "input_price_per_1M" in twin
             and not (twin.get("needs_pricing") and not _priced_as(twin))
+            and not (own_price and twin["input_price_per_1M"] <= 0)
         )
         if twin is None:
             mirrored: dict[str, Any] = {
@@ -3027,22 +3064,24 @@ def _sync_openrouter_gemini_thinking(
     )
 
 
-def _sync_openrouter_openai_thinking(
+def _sync_openrouter_listed_thinking(
     openrouter: dict[str, dict],
     current: dict[str, dict],
     updates: list[dict],
     new_models: list[dict],
 ) -> None:
-    """Set the ladder top of every OpenRouter OpenAI slug from the listing's ``supported_efforts``.
+    """Set the ladder top of each slug of :data:`_OPENROUTER_LISTED_PREFIXES` from the listing.
 
     The ladder of an ``openrouter/openai/`` or ``openrouter/~openai/`` slug
-    is not probed (:data:`_OPENROUTER_OPENAI_PREFIXES`); the listing names
+    is not probed (:data:`_OPENROUTER_OPENAI_PREFIXES`), nor is that of a
+    family of :data:`_OPENROUTER_LISTED_LADDERS`; the listing names
     it (``efforts`` of :func:`fetch_openrouter`).  A slug new this run and
     a slug with a ladder get the highest level of their scale the listing
     names, hence the ``-max`` alias exactly where OpenRouter lists
     ``max``.  Where the listing names no efforts a new slug gets no ladder
     and an existing one keeps its level, ``max`` excepted: nothing says it
-    has that rung, so it stops at ``xhigh``.  An existing slug without a
+    has that rung, so it stops at the one below (``xhigh``, or ``high`` on
+    a scale without it).  An existing slug without a
     ladder is given none (a ladder brings a default effort the entry has
     not had), and one missing from the listing is left as it is.  Called
     like the mirror syncs, from :func:`compute_changes` and again from
@@ -3058,16 +3097,17 @@ def _sync_openrouter_openai_thinking(
     """
     new_by_name = {nm["name"]: nm for nm in new_models}
     update_by_name = {upd["name"]: upd for upd in updates}
-    for name in _mirror_bases(_OPENROUTER_OPENAI_PREFIXES, current, new_models):
+    for name in _mirror_bases(_OPENROUTER_LISTED_PREFIXES, current, new_models):
         new = name in new_by_name
         level = None if new else _run_thinking_level(name, current, update_by_name)
         if name not in openrouter or not (new or level):
             continue
+        scale = _thinking_scale_for(name)
         efforts = openrouter[name].get("efforts")
         if efforts is None:
-            top = _level_on_scale(level, _THINKING_LEVELS)
+            top = _level_on_scale(level, tuple(lv for lv in scale if lv != "max"))
         else:
-            listed = [lv for lv in _thinking_scale_for(name) if lv in efforts]
+            listed = [lv for lv in scale if lv in efforts]
             top = listed[-1] if listed else None
         _set_mirror_thinking(
             name, top, "openrouter-efforts", current, updates, new_by_name, update_by_name
@@ -3682,7 +3722,7 @@ def compute_changes(
 
     _sync_openrouter_claude_thinking(current, updates, new_models)
     _sync_openrouter_gemini_thinking(current, updates, new_models)
-    _sync_openrouter_openai_thinking(openrouter, current, updates, new_models)
+    _sync_openrouter_listed_thinking(openrouter, current, updates, new_models)
     _sync_claude_code_thinking(current, updates, new_models)
 
     from kiss.core.models.model_info import _OPENAI_PREFIXES
@@ -5172,7 +5212,7 @@ def main() -> None:
         _sync_bedrock_thinking(listed, surviving, updates, new_models)
     _sync_openrouter_claude_thinking(surviving, updates, new_models)
     _sync_openrouter_gemini_thinking(surviving, updates, new_models)
-    _sync_openrouter_openai_thinking(openrouter_models, surviving, updates, new_models)
+    _sync_openrouter_listed_thinking(openrouter_models, surviving, updates, new_models)
     _sync_claude_code_thinking(surviving, updates, new_models)
 
     print("\n[6/6] Applying changes...")

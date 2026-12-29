@@ -17,11 +17,20 @@ defaults to the host.
 
 From then on the two machines dial each other at their URLs and know
 each other by their keys; no password is stored.  The added machine
-and every machine added before learn each other.  Once a machine is
-registered the CHATS panel lists its tasks next to the local ones
-(de-duplicated by task id) and can be filtered by machine name.
+and every machine added before learn each other, and so do the
+machines that each of them had: adding a machine adds the machines
+added to it.  Once a machine is registered the CHATS panel lists its
+tasks next to the local ones (de-duplicated by task id) and can be
+filtered by machine name.
 ``/machine list`` asks each machine what it is made of and shows its
 cores, RAM and disk size (:mod:`kiss.server.machine_specs`).
+
+An add over ssh can stop at something the other machine lacks: this
+machine's key, a running daemon, a tunnel.  The agent has one tool for
+each (``machine_bootstrap_ssh``, ``machine_bootstrap_daemon``,
+``machine_setup_tunnel``), which looks first and changes the other
+machine only when called with ``confirm=True``, after the user said yes
+to the agent's question (``ask_user_question``).
 """
 
 from __future__ import annotations
@@ -29,6 +38,9 @@ from __future__ import annotations
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import WorkerSea
+from kiss.agents.seas.machine.machine_bootstrap_daemon import machine_bootstrap_daemon
+from kiss.agents.seas.machine.machine_bootstrap_ssh import machine_bootstrap_ssh
+from kiss.agents.seas.machine.machine_setup_tunnel import machine_setup_tunnel
 from kiss.agents.sorcar.machines import (
     RENAME_REFUSED,
     AddedUnreachableError,
@@ -60,6 +72,36 @@ Then call `finish` with `success=true` and the tool's text as `summary_in_html`,
 wrapped in `<p>`/`<ul>` and nothing more. If the request is none of these, or a
 required part is missing, finish with `success=false` and one sentence saying
 what is expected. Never retry a failed tool call.
+
+The one exception is a `machine_add` of an SSH login whose text names one of
+three obstacles. Each has a tool, called with that login as `address`:
+- `Permission denied (publickey)`: `machine_bootstrap_ssh` (the machine does not
+  accept this machine's key);
+- `no Sorcar daemon is running on`, or `did not answer: it is not running`:
+  `machine_bootstrap_daemon` (Sorcar is not installed there, or its daemon is
+  stopped);
+- `is added, but its daemon answered the enrolment and cannot be dialled`:
+  `machine_setup_tunnel` (its daemon needs a tunnel to be reached).
+Remove the obstacle like this:
+1. Call its tool without `confirm`. That call changes nothing on the other
+   machine: its text says what it found and what to do next. Do what it says.
+2. A call with `confirm=True` changes the other machine. Before each one, ask the
+   user with `ask_user_question` whether to do it, and say what will be changed
+   on which machine. Make the call only after an answer that clearly agrees.
+3. What a tool's text gives for the user (a sign-in link, a command to run) goes
+   into an `ask_user_question` question as plain text and in full; go on when the
+   user answers that it is done.
+4. When a tool's text says to call `machine_add` again, call it with the
+   arguments of the first call. If its text names another of the three
+   obstacles, remove that one the same way. If it names the same obstacle again
+   although the tool found nothing to do or said it is removed, stop.
+Stop when the machine is added, when the user did not agree or cannot be asked,
+or at a limit: at most two `confirm=True` calls of each tool and four
+`machine_add` calls in one request. Then call `finish`: `success=true` only when
+the last `machine_add` added the machine and dialled it; `summary_in_html` holds
+the text of the last `machine_add`, what the tools found and did, and, as plain
+text in full, every link and command the user still needs. Report nothing as
+done that no tool reported as done.
 """
 
 
@@ -74,7 +116,9 @@ class MachineSea(WorkerSea):
             "once to exchange the machines' keys; no password), `/machine add <name> "
             "<https://url> <password>` (the machine's tunnel URL or `https://host:port`, and its "
             "remote password), `/machine remove <name>`, "
-            "`/machine list`. An added machine and the machines added before learn each other."
+            "`/machine list`. An added machine and the machines added before learn each other, "
+            "and so do the machines each of them had: adding a machine adds the machines "
+            "added to it."
         )
 
     def prompt(self, task: str) -> str:
@@ -89,16 +133,23 @@ class MachineSea(WorkerSea):
         return SYSTEM_PROMPT
 
     def settings(self, settings: dict[str, Any]) -> dict[str, Any]:
-        """A $1 worker with only the registry tools; ``tool_profile`` is locked."""
+        """A $3 worker whose one built-in tool asks the user; ``tool_profile`` is locked.
+
+        The profile ``user`` is ``ask_user_question`` and ``talk``;
+        :meth:`tools` leaves ``talk`` out.
+        """
         return settings | {
-            "tool_profile": "none",
+            "tool_profile": "user",
             "locked": ["tool_profile"],
-            "max_budget": 1.0,
+            "max_budget": 3.0,
         }
 
     def tools(self, tools: list[Any]) -> list[Any]:
-        """Return *tools* plus the registry tools (add, remove, list)."""
-        return tools + [machine_add, machine_remove, machine_list]
+        """Return *tools* without ``talk``, plus the registry tools and the bootstrap tools."""
+        return [tool for tool in tools if getattr(tool, "__name__", "") != "talk"] + [
+            machine_add, machine_remove, machine_list,
+            machine_bootstrap_ssh, machine_bootstrap_daemon, machine_setup_tunnel,
+        ]
 
 
 def machine_add(name: str, address: str, password: str = "") -> str:
@@ -140,8 +191,13 @@ def machine_add(name: str, address: str, password: str = "") -> str:
 
 
 def _where(machine: Machine) -> str:
-    """Return the URL *machine* is dialled at, with its ssh login when it has one."""
-    return f"{machine.address()} ({machine.url})" if machine.ssh else machine.address()
+    """Return the URL *machine* is dialled at, with its ssh login when it has one.
+
+    The login alone for a machine that gave no address when it was added.
+    """
+    if machine.ssh and machine.url:
+        return f"{machine.address()} ({machine.url})"
+    return machine.address()
 
 
 def _with_specs(line: str, specs: object) -> str:

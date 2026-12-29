@@ -43,6 +43,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -1426,6 +1427,42 @@ def test_an_opener_that_hands_the_link_over_ends_the_search(
     # Nothing is on record: the next check asks the opener again.
     assert open_for_user(url) == NOT_OPENED
     assert my_chrome.urls == [url, url]
+    assert _opened(fake_browser) == [] and browser_tab.urls == []
+
+
+def test_no_page_is_opened_where_nobody_is_there_to_sign_in(
+    fake_browser: Path, browser_tab: Any, my_chrome: Any
+) -> None:
+    """Inside ``no_pages()`` a page is opened on no surface, and is not on record.
+
+    A sync in the background calls a connector's sign-in tool and cancels the sign-in that
+    the tool starts instead: the page of that sign-in was opened in the user's browser on
+    every round of the sync, for nobody.
+    """
+    url = _unique_url("nobody")
+    with _browser_handoff.no_pages():
+        assert open_for_user(url) == NOT_OPENED and my_chrome_tab(url) == 0
+        assert "the user must open" in portal_handoff(url)
+        with _browser_handoff.no_pages():  # a block inside a block ends alone
+            assert open_for_user(url) == NOT_OPENED
+        assert open_for_user(url) == NOT_OPENED
+    assert my_chrome.urls == [] and browser_tab.urls == [] and _opened(fake_browser) == []
+    # Nothing was recorded: the page is opened as ever for whoever signs in next.
+    assert open_for_user(url) == MY_CHROME and my_chrome.urls == [url]
+    # A block that ends in an error ends all the same.
+    with pytest.raises(RuntimeError, match="refused"), _browser_handoff.no_pages():
+        raise RuntimeError("refused")
+    after = _unique_url("after")
+    assert open_for_user(after) == MY_CHROME
+    # The block is its caller's alone: a sign-in on another thread of the daemon, with its
+    # user in front of it, has its page opened while a sync runs.
+    elsewhere = _unique_url("elsewhere")
+    with ThreadPoolExecutor(max_workers=1) as signing_in:
+        signing_in.submit(time.monotonic).result()  # the thread is there before the block
+        with _browser_handoff.no_pages():
+            assert signing_in.submit(open_for_user, elsewhere).result() == MY_CHROME
+            assert open_for_user(_unique_url("here")) == NOT_OPENED
+    assert my_chrome.urls == [url, after, elsewhere]
     assert _opened(fake_browser) == [] and browser_tab.urls == []
 
 

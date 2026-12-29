@@ -403,6 +403,49 @@
   }
 
   /**
+   * Whether the asset guard (assetLoadGuard.js) counts a document that
+   * did not load.  It loads the page again when a script or stylesheet
+   * of a document fails, or does not arrive for a minute, while the
+   * document parses, and keeps the count of those documents in the
+   * tab's sessionStorage until one has parsed with all of its assets.
+   */
+  function guardCounts() {
+    try {
+      return (
+        window.sessionStorage.getItem('sorcar-asset-reloads') !== null ||
+        window.sessionStorage.getItem('sorcar-asset-stalls') !== null
+      );
+    } catch {
+      // No storage: the guard reloads no document.
+      return false;
+    }
+  }
+
+  // Set once this document goes, or is asked to go, while the guard
+  // counts it: it opens no tips by itself any more (shouldAutoShow).
+  let givenUp = false;
+
+  /**
+   * Give back the version this document marked as seen when it goes
+   * while the guard counts it: the tips it opened by themselves were
+   * shown to nobody, and the document that takes its place opens them.
+   */
+  function giveVersionBack() {
+    if (!guardCounts()) return;
+    givenUp = true;
+    if (shownVersion !== null && readSeenVersion() === shownVersion) {
+      window.localStorage.removeItem(SEEN_VERSION_KEY);
+    }
+  }
+
+  // `beforeunload` comes as the guard asks for the next document:
+  // WebKit sends no `pagehide` to a document whose parser still waits
+  // for a script.  `pagehide` is for a browser that sends the other
+  // one to no page.
+  window.addEventListener('beforeunload', giveVersionBack);
+  window.addEventListener('pagehide', giveVersionBack);
+
+  /**
    * Persist the "don't show tips automatically" choice.
    *
    * Stores it in localStorage for this browser and dispatches the
@@ -922,10 +965,11 @@
    * daemon's verdict (yes unless the user opted out), the opt-out
    * checkbox overrides it, and `cfg.version`, when the daemon sends
    * one, limits the auto-open to once per version per browser profile
-   * (per page where the browser keeps nothing: shownVersion).
+   * (per page where the browser keeps nothing: shownVersion).  A
+   * document that the asset guard replaces opens none (givenUp).
    */
   function shouldAutoShow(cfg) {
-    if (!cfg || !cfg.show || readOptOut()) return false;
+    if (!cfg || !cfg.show || readOptOut() || givenUp) return false;
     if (configuredTips().length === 0) return false;
     if (shownTips()) return false;
     if (!cfg.version) return true;

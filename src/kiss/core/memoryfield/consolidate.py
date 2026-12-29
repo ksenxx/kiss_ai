@@ -69,6 +69,7 @@ from kiss.core.memoryfield.pages import (
     Page,
     PageChangedError,
     evidence_time,
+    is_generated,
     now_iso,
     read_page_bytes,
     read_page_text,
@@ -182,6 +183,14 @@ def _skip_reason(pages: list[Page], undone: list[set[str]], left: dict[str, str]
         undone: The members of each merge that was restored (:func:`_undone`).
         left: The families examined and not merged (:func:`_left_alone`).
     """
+    # ``/git_extract_knowledge`` writes one such page per file, directory and month of a
+    # source and writes it again when the source changes.
+    generated = [page.name for page in pages if is_generated(page.frontmatter)]
+    if generated:
+        return (
+            f"holds a generated knowledge page ({', '.join(generated)}), "
+            "which its generator maintains"
+        )
     merged = [page.name for page in pages if page.frontmatter.get("writer") == CONSOLIDATION]
     if merged:
         return f"holds a page a merge wrote ({', '.join(merged)}), which is not merged again"

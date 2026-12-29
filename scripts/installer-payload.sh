@@ -9,7 +9,14 @@
 # machine.
 #
 # The script that sources this file sets PROJECT_DIR (the checkout) and
-# defines ``die``.
+# defines ``die``.  An installer is a public download, so the payload has
+# no private package (kiss.core.singularity); a script that installs on a
+# customer's machine itself (rsorcar --customer, or scripts/customer-payload.sh
+# called by /kssync) sets PRIVATE_PACKAGE=1, and the payload has the package
+# of a checkout that has one: the enterprise apps, and the sign-in with
+# Google or Okta.  It sets it after this file is sourced: the caller's
+# environment has no say.
+PRIVATE_PACKAGE=""
 
 project_version() {
     # Print the version of this checkout (kiss/core/_version.py).
@@ -24,11 +31,15 @@ eval "$(sed -n '/^# BEGIN: kiss-app-files/,/^# END: kiss-app-files/p' "$PROJECT_
 list_payload_files() {
     # Print, relative to the checkout, every file of the payload: the
     # app's files, and install.sh with the scripts it installs (rsorcar,
-    # sorcar-docker with its Dockerfile) or runs (scripts/).  An installer
-    # is a public download: the private package that install.sh installs
-    # from a checkout that has one (kiss.core.singularity) stays out.
+    # sorcar-docker with its Dockerfile) or runs (scripts/).  The private
+    # package is one of the app's files, and stays out unless
+    # PRIVATE_PACKAGE is 1.
     local path
-    list_app_files | grep -v '^singularity/'
+    if [ "$PRIVATE_PACKAGE" = 1 ]; then
+        list_app_files
+    else
+        list_app_files | grep -v '^singularity/'
+    fi
     for path in install.sh rsorcar sorcar-docker Dockerfile; do
         if [ -f "$PROJECT_DIR/$path" ]; then
             echo "$path"

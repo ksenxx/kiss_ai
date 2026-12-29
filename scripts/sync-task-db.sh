@@ -10,7 +10,9 @@
 # either machine lists every task either machine ever ran.  A whole copy this
 # script makes of a database holds those two files' rows and not what the
 # machine moved to its archive (history.old.db and events.old.db), and a
-# database it replaces leaves that archive where it is.
+# database it replaces leaves that archive where it is.  What the archive of
+# the machine a whole copy was made on holds follows it in the same run, by
+# the merge that brings any row the other machine lacks.
 #
 # Usage:  scripts/sync-task-db.sh user@ip-address [local-project-dir remote-project-dir]
 #
@@ -229,6 +231,9 @@ REMOTE_INCOMING_MADE=0
 # remote's database is only safe once that has happened, so a pass 1 that
 # could not finish has to be able to stop pass 2 from doing it.
 PULL_COMPLETE=0
+# Set when pass 2's fallback put a whole copy of this machine's database in
+# place on the remote (see "What a whole copy leaves behind").
+WHOLE_COPY_SENT=0
 # What the remote held when pass 1 read it (see
 # src/kiss/scripts/db_fingerprint.py).  A wholesale replacement is only as safe
 # as that is current: anything that happened there since -- a task started, a
@@ -386,10 +391,10 @@ def read_only(path):
     return pathlib.Path(path).absolute().as_uri() + "?mode=ro"
 
 
-def tables(con, schema="main"):
-    """The names of the tables of the database *con* knows as *schema*."""
+def tables(con, schema="main", kind="table"):
+    """The names of the tables (of the indexes, for *kind* ``index``) of the database *con* knows as *schema*."""
     return {row[0] for row in con.execute(
-        f"SELECT name FROM {schema}.sqlite_master WHERE type = 'table'")}
+        f"SELECT name FROM {schema}.sqlite_master WHERE type = ?", (kind,))}
 
 
 def opened(uri):
@@ -442,11 +447,11 @@ def connect_read_only(path):
         creator.close()
 
 
-def tables_of(path):
-    """The names of the tables of the database file *path*."""
+def tables_of(path, kind="table"):
+    """The names of the tables (of the indexes, for *kind* ``index``) of the database file *path*."""
     con = connect_read_only(path)
     try:
-        return tables(con)
+        return tables(con, kind=kind)
     finally:
         con.close()
 
@@ -558,7 +563,12 @@ snapshot_local_db() {
 # reason, and the sync ends there with both databases as they were.  A name
 # that cannot be followed (a link to a disk that is not there, or into a
 # directory that cannot be entered) gets the same answer: ``missing`` is a
-# name that nothing has.
+# name that nothing has.  So does a history whose events file is gone: the
+# history file says that its events are in the file beside it (the index the
+# web app leaves under the name ``events``) and holds every task of that
+# machine with what it cost.  The web app makes the file again when it
+# starts, and the next sync merges both ways; replacing such a database would
+# leave its tasks in a backup nobody looks at.
 #
 # ``unknown`` -- the probe itself did not run, so this says nothing about what
 # is on the remote -- is deliberately a state of its own: a dropped connection
@@ -597,10 +607,10 @@ if not is_file(path):
     raise SystemExit
 
 
-def tables_or_answer(file):
+def tables_or_answer(file, kind="table"):
     """The tables of *file*; where SQLite cannot read it, the answer that says so ends the probe."""
     try:
-        return tables_of(file)
+        return tables_of(file, kind)
     except sqlite3.Error as error:
         # "file is not a database" and "database disk image is malformed" are
         # raised as DatabaseError itself; what could not be opened or was
@@ -613,11 +623,18 @@ def tables_or_answer(file):
 
 
 found = tables_or_answer(path)
-if "events" not in found and is_file(events_file(path)):
-    # A release that keeps the events in a file of their own: the table is
-    # there, or the database has none for a merge to write to.  An events
-    # file that cannot be read is said as a history file that cannot be.
-    found |= tables_or_answer(events_file(path)) & {"events"}
+if "events" not in found:
+    if is_file(events_file(path)):
+        # A release that keeps the events in a file of their own: the table is
+        # there, or the database has none for a merge to write to.  An events
+        # file that cannot be read is said as a history file that cannot be.
+        found |= tables_or_answer(events_file(path)) & {"events"}
+    elif "events" in tables_or_answer(path, "index"):
+        # The history says its events are in the file beside it, and no such
+        # file is there: its tasks are, all of them.
+        print(f"cannot read {events_file(path)}: the history beside it keeps its events in"
+              " this file, which is missing; the web app there makes a new one when it starts")
+        raise SystemExit
 print(("ok" if {"task_history", "events"} <= found else "incompatible") + rule)
 PY
 )"
@@ -751,7 +768,10 @@ own_rows_only() {
 #     interrupted ones once the web app has written their end; a task held
 #     back travels on the next sync after it finishes.  A file the probe
 #     cannot read stops the direction: the only other reading, "nothing is
-#     in flight", is the one that sends an unfinished row.
+#     in flight", is the one that sends an unfinished row.  A whole
+#     snapshot also holds the sending daemon's account of sub-agents on
+#     other machines; of that account, what belongs to a row held back
+#     stays behind with it (see the helper).
 #   * Work directories recorded under the sending checkout are re-pointed at
 #     the receiving one, so the History panel there shows the tasks instead
 #     of filtering them out.  A failure here stops the direction it belongs
@@ -768,6 +788,14 @@ cat > "$OMIT_LIVE_TASKS" <<'PY'
 
 The first line of stdin is running_tasks.py's count (``unknown`` when it
 could not read the file: that is an error here), the rest ``<id> <age>``.
+
+A whole snapshot holds the sending daemon's records of sub-agents on other
+machines too (``remote_subtasks``): each is the baseline that daemon charges
+growth over, to the record's parent and to the rows above it.  A row held
+back arrives by a later sync with that growth in it, so the record of a task
+under one stays behind as well: with it, the receiving daemon would charge
+the row the same growth again.  So do the late charges a held-back row holds
+(``remote_charges``).  A delta has neither table.
 """
 import sqlite3
 import sys
@@ -785,6 +813,19 @@ try:
     con.executemany("INSERT INTO unfinished_tasks(id) VALUES (?)",
                     ((task_id,) for task_id in task_ids))
     con.execute("DELETE FROM events WHERE task_id IN (SELECT id FROM unfinished_tasks)")
+    parents = {
+        table: "parent_task_id" in {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+        for table in ("task_history", "remote_subtasks", "remote_charges")
+    }
+    if parents["task_history"] and parents["remote_subtasks"]:
+        con.execute(
+            "DELETE FROM remote_subtasks WHERE parent_task_id IN ("
+            "WITH RECURSIVE under(id) AS (SELECT id FROM unfinished_tasks"
+            " UNION SELECT t.id FROM task_history t JOIN under u ON t.parent_task_id = u.id)"
+            " SELECT id FROM under)")
+    if parents["remote_charges"]:
+        con.execute(
+            "DELETE FROM remote_charges WHERE parent_task_id IN (SELECT id FROM unfinished_tasks)")
     removed = con.execute(
         "DELETE FROM task_history WHERE id IN (SELECT id FROM unfinished_tasks)").rowcount
     con.commit()
@@ -876,6 +917,7 @@ print(con.execute("SELECT count(*) FROM task_history").fetchone()[0])' "$1"
 pull_from_remote() {
     if [[ ! -f "$DB" ]]; then
         download_remote_db
+        if (( PULL_COMPLETE )); then merge_remote_archive; fi
         return 0
     fi
     relocation_ready || return 0
@@ -896,6 +938,46 @@ pull_from_remote() {
     else
         incomplete "Could not merge $TARGET's tasks into $DB — they were left there." \
                    "This machine's own history is untouched."
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# What a whole copy leaves behind
+#
+# A whole copy holds the rows of a machine's live files (see "A consistent,
+# self-contained copy of a live database" above): the tasks of the chats that
+# machine moved to its archive, and what they cost, are not in it.  sync_db.py
+# reads a source's archive like its live files, so where the machine the copy
+# was made on has one, the merge follows the copy and brings what it left
+# there.  What the copy brought is in place either way (a first download that
+# found a database made here meanwhile was merged into it), and what it
+# decided stays decided (PULL_COMPLETE and the fingerprint pass 2's fallback
+# compares against are the copy's): a merge that cannot run or fails leaves
+# the archive's tasks for the next sync, and the run says that the two
+# machines are not in sync yet.
+# ---------------------------------------------------------------------------
+merge_remote_archive() {
+    local there
+    # Only "no" is an answer: a connection that dropped says nothing, and the
+    # merge then says what it could not do.
+    there="$(ssh "$TARGET" '[ -f "$HOME/.kiss/history.old.db" ] && echo yes || echo no' \
+                 2>/dev/null | tr -d '[:space:]' || true)"
+    [[ "$there" != "no" ]] || return 0
+    step "Merging what $TARGET keeps in its archive into $DB ..."
+    if [[ ! -f "$SYNC_DB" ]] || ! python3 "$SYNC_DB" "$TARGET:~/.kiss/history.db" "$DB" \
+            --edit-delta "$(prepare_delta_command "$REMOTE_DIR" "$LOCAL_DIR")"; then
+        incomplete "Could not bring here what $TARGET keeps in its archive" \
+                   "— those tasks were left there."
+    fi
+}
+
+merge_local_archive() {
+    [[ -f "$KISS_DIR/history.old.db" ]] || return 0
+    step "Merging what this machine keeps in its archive into $TARGET:~/.kiss/history.db ..."
+    if [[ ! -f "$SYNC_DB" ]] || ! python3 "$SYNC_DB" "$DB" "$TARGET:~/.kiss/history.db" \
+            --edit-delta "$(prepare_delta_command "$LOCAL_DIR" "$REMOTE_DIR")"; then
+        incomplete "Could not send $TARGET what this machine keeps in its archive" \
+                   "— those tasks were left here."
     fi
 }
 
@@ -1085,6 +1167,7 @@ push_to_remote() {
     may_replace_remote_db || return 0
     snapshot_outgoing_db || return 0
     upload_whole_db "$SNAPSHOT_TASKS"
+    if (( WHOLE_COPY_SENT )); then merge_local_archive; fi
 }
 
 # The whole database as the fallback uploads it: a consistent copy of the live
@@ -1466,6 +1549,7 @@ SWAP
     # The swap's last step renamed the file into place; there is nothing to
     # remove any more.
     REMOTE_INCOMING_MADE=0
+    WHOLE_COPY_SENT=1
     backup="$(sed -n 's/^SORCAR_DB_BACKUP=//p' "$TMP_DIR/swap.out" | tail -1)"
     events_backup="$(sed -n 's/^SORCAR_EVENTS_BACKUP=//p' "$TMP_DIR/swap.out" | tail -1)"
     # The name comes back from the remote: only one the swap gives is repeated.
@@ -1490,7 +1574,13 @@ SWAP
 # down with the file, in the one step that is supposed to lose nothing.  They
 # are put back from the copy the replacement kept: rows only it had are
 # inserted and every counter is raised to the larger of the two values, so
-# running this twice changes nothing the second time.
+# running this twice changes nothing the second time.  The same goes for what
+# a task cost: the database arriving holds this machine's copy of a task that
+# ran there, which says what the task cost when the copy was made, and the
+# replaced database may have charged its row since.  Tokens, cost and steps of
+# a task both hold are raised to the larger value, and that machine's account
+# of the sub-agents its tasks ran on other machines comes back with it (see
+# src/kiss/scripts/carry_over_tables.py).
 #
 # A failure here is worth saying out loud but not worth failing the sync over:
 # the history -- what the two passes exist for -- is already in place.

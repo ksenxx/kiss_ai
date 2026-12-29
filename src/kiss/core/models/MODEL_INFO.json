@@ -9750,7 +9750,47 @@
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.018
+    "cache_read_price_per_1M": 0.018,
+    "thinking": "high"
+  },
+  "openrouter/deepseek/deepseek-v4.1-flash-1214-high": {
+    "context_length": 500000,
+    "input_price_per_1M": 0.02,
+    "output_price_per_1M": 0.1,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.018,
+    "thinking": "high",
+    "alias_of": "openrouter/deepseek/deepseek-v4.1-flash-1214"
+  },
+  "openrouter/deepseek/deepseek-v4.1-flash-1214-low": {
+    "context_length": 500000,
+    "input_price_per_1M": 0.02,
+    "output_price_per_1M": 0.1,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.018,
+    "thinking": "low",
+    "alias_of": "openrouter/deepseek/deepseek-v4.1-flash-1214"
+  },
+  "openrouter/deepseek/deepseek-v4.1-flash-1214-max": {
+    "context_length": 500000,
+    "input_price_per_1M": 0.02,
+    "output_price_per_1M": 0.1,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.018,
+    "thinking": "max",
+    "alias_of": "openrouter/deepseek/deepseek-v4.1-flash-1214"
   },
   "openrouter/elorian/glimpse": {
     "context_length": 262144,
@@ -11146,7 +11186,73 @@
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.002
+    "cache_read_price_per_1M": 0.002,
+    "thinking": "high"
+  },
+  "openrouter/meta/muse-ember-1.1-high": {
+    "context_length": 500000,
+    "input_price_per_1M": 0.07,
+    "output_price_per_1M": 0.35,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.002,
+    "thinking": "high",
+    "alias_of": "openrouter/meta/muse-ember-1.1"
+  },
+  "openrouter/meta/muse-ember-1.1-low": {
+    "context_length": 500000,
+    "input_price_per_1M": 0.07,
+    "output_price_per_1M": 0.35,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.002,
+    "thinking": "low",
+    "alias_of": "openrouter/meta/muse-ember-1.1"
+  },
+  "openrouter/meta/muse-ember-1.1-max": {
+    "context_length": 500000,
+    "input_price_per_1M": 0.07,
+    "output_price_per_1M": 0.35,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.002,
+    "thinking": "max",
+    "alias_of": "openrouter/meta/muse-ember-1.1"
+  },
+  "openrouter/meta/muse-ember-1.1-medium": {
+    "context_length": 500000,
+    "input_price_per_1M": 0.07,
+    "output_price_per_1M": 0.35,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.002,
+    "thinking": "medium",
+    "alias_of": "openrouter/meta/muse-ember-1.1"
+  },
+  "openrouter/meta/muse-ember-1.1-xhigh": {
+    "context_length": 500000,
+    "input_price_per_1M": 0.07,
+    "output_price_per_1M": 0.35,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.002,
+    "thinking": "xhigh",
+    "alias_of": "openrouter/meta/muse-ember-1.1"
   },
   "openrouter/meta/muse-glimmer-1.5": {
     "context_length": 500000,
@@ -14608,7 +14714,21 @@
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.0015
+    "cache_read_price_per_1M": 0.0015,
+    "thinking": "high"
+  },
+  "openrouter/tencent/hy4.1-flash-high": {
+    "context_length": 500000,
+    "input_price_per_1M": 0.035,
+    "output_price_per_1M": 0.1405,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.0015,
+    "thinking": "high",
+    "alias_of": "openrouter/tencent/hy4.1-flash"
   },
   "openrouter/thedrummer/cydonia-24b-v4.1": {
     "context_length": 131072,

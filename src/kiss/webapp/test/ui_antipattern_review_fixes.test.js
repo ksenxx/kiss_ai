@@ -136,17 +136,27 @@ function actionError(win) {
   );
 }
 
-/** A file arrives over an app without a user click closing its row menu. */
-function openFileOverMenu(win, row) {
+/**
+ * The task-info drawer of a narrow page closes under the open menu of
+ * a row of an app it shows: a swipe on a phone is no mouse press,
+ * which would close the menu first.
+ */
+function closeDrawerUnderMenu(win) {
+  h.click(win, h.byId(win, 'meta-drawer-btn'));
+  assert.ok(h.byId(win, 'meta-panel').hasAttribute('inert'), 'closed');
+  assert.ok(!h.byId(win, 'sidebar-context-menu').hidden, 'menu still open');
+}
+
+/** Open the file notes.md of the chat on screen in a content tab. */
+function showFile(win) {
   h.send(win, {
     type: 'fileContent',
     tabId: win._testApi.getActiveTabId(),
-    path: h.WD + '/other.txt',
-    name: 'other.txt',
-    content: 'another tab',
+    path: h.WD + '/notes.md',
+    name: 'notes.md',
+    content: 'x',
+    version: 'v1',
   });
-  assert.strictEqual(row.closest('.kapp-tab-view').style.display, 'none');
-  assert.ok(!h.byId(win, 'sidebar-context-menu').hidden, 'menu still open');
 }
 
 /** Rename the Explorer entry at *from* to *to*; returns the request. */
@@ -888,14 +898,19 @@ async function main() {
     h.click(win, h.questionButton(h.question(win, 'fs-delete'), 'Delete'));
     assert.strictEqual(actionError(win), gone('a.txt'));
     assert.strictEqual(h.ofType(posted, 'fsAction').length, 3, 'none sent');
-    // A file takes the place of Explorer under the open menu of b.txt,
-    // which the tree lists still.
-    h.rightClick(win, rows[1]);
-    openFileOverMenu(win, rows[1]);
-    h.click(win, h.menuItem(win, 'Delete'));
-    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'not asked');
-    assert.strictEqual(actionError(win), gone('b.txt'));
     win.close();
+    // On a phone the drawer of the Explorer closes under the open menu
+    // of b.txt, which the tree lists still.
+    const phone = h.makePage({narrow: true});
+    h.openExplorer(phone.win, phone.posted, [
+      {name: 'b.txt', path: paths[1], isDir: false},
+    ]);
+    h.rightClick(phone.win, h.explorerRow(phone.win, paths[1]));
+    closeDrawerUnderMenu(phone.win);
+    h.click(phone.win, h.menuItem(phone.win, 'Delete'));
+    assert.strictEqual(h.all(phone.win, '.inline-question').length, 0);
+    assert.strictEqual(actionError(phone.win), gone('b.txt'));
+    phone.win.close();
   });
 
   await test('C1 Find in Folder asked on a second folder leaves one question, in that folder', () => {
@@ -1102,20 +1117,30 @@ async function main() {
     win.close();
   });
 
-  await test('C1 a clash covered by an expanded panel is reported; in an expanded content pane or a phone showing Explorer it is asked', () => {
+  await test('C1 a clash answered under a panel that fills the window, or under the collapsed side panel, is reported; beside the content pane that fills the window, and in a drawer over the chat that fills a phone, it is asked', () => {
     const {win, posted} = h.makePage({scripts: ['panelExpand.js']});
     // Connected, the page shows #app, which a panel can then fill.
     h.send(win, {type: 'daemonStatus', connected: true});
     const entries = ['a', 'b'].map(name => ({name, isDir: false}));
     h.openExplorer(win, posted, entries);
-    const content = h.byId(win, 'content-pane');
-    for (const panel of [h.byId(win, 'app'), h.byId(win, 'sidebar'), content]) {
+    const refused =
+      "A file or folder named 'b' already exists in the destination " +
+      'folder. Nothing was replaced.';
+    // The chat view leaves the side panel out, and the Recommendations
+    // lie over the Apps section, which shows the Explorer.  The
+    // content pane is on the page while it shows a file; the side
+    // panel of the desktop page stays beside it when it fills the
+    // window.
+    const over = h.byId(win, 'meta-recommendations');
+    const pane = h.byId(win, 'content-pane');
+    showFile(win);
+    for (const panel of [h.byId(win, 'app'), over, pane]) {
       const request = renameTo(win, posted, h.WD + '/a', 'b');
       win.PanelExpand.expand(panel);
       assert.strictEqual(win.PanelExpand.expanded(), panel, 'precondition');
       exists(win, request);
       const asked = h.all(win, '.inline-question');
-      if (panel === content) {
+      if (panel === pane) {
         assert.strictEqual(asked.length, 1, 'asked in the Explorer on screen');
         assert.strictEqual(
           asked[0].parentNode,
@@ -1125,17 +1150,21 @@ async function main() {
         h.click(win, h.questionButton(asked[0], 'Keep existing'));
       } else {
         assert.strictEqual(asked.length, 0, 'not asked under #' + panel.id);
-        assert.strictEqual(
-          actionError(win),
-          "A file or folder named 'b' already exists in the destination " +
-            'folder. Nothing was replaced.',
-        );
+        assert.strictEqual(actionError(win), refused);
         h.toast(win, 'sidebar-action-error').remove();
       }
       win.PanelExpand.close();
     }
+    // The side panel collapsed to its Apps icon keeps the Explorer out
+    // of reach as a panel over it does.
+    const late = renameTo(win, posted, h.WD + '/a', 'b');
+    h.click(win, h.byId(win, 'meta-collapse-btn'));
+    assert.ok(win.document.body.classList.contains('meta-collapsed'));
+    exists(win, late);
+    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'not asked');
+    assert.strictEqual(actionError(win), refused);
     win.close();
-    // On a phone Explorer replaces the chat even when #app fills the window.
+    // On a phone the drawers open over a chat that fills the window.
     const phone = h.makePage({narrow: true, scripts: ['panelExpand.js']});
     h.send(phone.win, {type: 'daemonStatus', connected: true});
     h.openExplorer(phone.win, phone.posted, entries);
@@ -1143,11 +1172,23 @@ async function main() {
     phone.win.PanelExpand.expand(h.byId(phone.win, 'app'));
     exists(phone.win, request);
     const asked = h.all(phone.win, '.inline-question');
-    assert.strictEqual(asked.length, 1, 'asked in the Explorer on screen');
+    assert.strictEqual(asked.length, 1, 'asked in the drawer over the chat');
     assert.strictEqual(
       asked[0].parentNode,
       h.explorerRow(phone.win, h.WD + '/b'),
     );
+    h.click(phone.win, h.questionButton(asked[0], 'Keep existing'));
+    phone.win.PanelExpand.close();
+    // The content pane that fills a phone's window lies over the
+    // drawer: under it nothing is asked.
+    showFile(phone.win);
+    const under = renameTo(phone.win, phone.posted, h.WD + '/a', 'b');
+    assert.ok(!h.byId(phone.win, 'meta-panel').hasAttribute('inert'));
+    phone.win.PanelExpand.expand(h.byId(phone.win, 'content-pane'));
+    exists(phone.win, under);
+    assert.strictEqual(h.all(phone.win, '.inline-question').length, 0);
+    assert.strictEqual(actionError(phone.win), refused);
+    phone.win.PanelExpand.close();
     phone.win.close();
   });
 
@@ -1234,7 +1275,7 @@ async function main() {
     win.close();
   });
 
-  await test('C1 a commit menu whose commit is gone or whose app is off screen asks nothing and leaves an open question alone', () => {
+  await test('C1 a commit menu whose commit is gone, or whose drawer is closed, asks nothing and leaves an open question alone', () => {
     const gone =
       'Source Control no longer shows the repository of commit ' +
       h.SHA_B.slice(0, 7) +
@@ -1260,41 +1301,26 @@ async function main() {
     assert.strictEqual(draft.previousElementSibling, commitRow(win, h.SHA_A));
     assert.strictEqual(actionError(win), gone);
     win.close();
-    // On a phone the chat takes the place of the graph under the menu.
+    // On a phone the drawer of the graph closes under the open menu.
     const phone = h.makePage({narrow: true});
-    const chat = phone.win._testApi.getActiveTabId();
     h.openScm(phone.win, phone.posted);
+    const rowA = commitRow(phone.win, h.SHA_A);
+    h.runMenuItem(phone.win, rowA, 'Create Branch...');
+    const kept = h.question(phone.win, 'git-create-branch');
     h.rightClick(phone.win, commitRow(phone.win, h.SHA_B));
-    phone.win._testApi.switchToTab(chat);
-    assert.strictEqual(
-      h.byId(phone.win, 'content-tab-area').style.display,
-      'none',
-    );
-    assert.ok(!h.byId(phone.win, 'sidebar-context-menu').hidden);
+    closeDrawerUnderMenu(phone.win);
     h.click(phone.win, h.menuItem(phone.win, 'Create Branch...'));
-    assert.strictEqual(h.all(phone.win, '.inline-question').length, 0);
-    assert.strictEqual(actionError(phone.win), gone);
-    phone.win.close();
-    // On a desktop a file takes the place of the graph under the menu.
-    const covered = h.makePage();
-    h.openScm(covered.win, covered.posted);
-    const rowA = commitRow(covered.win, h.SHA_A);
-    h.runMenuItem(covered.win, rowA, 'Create Branch...');
-    const kept = h.question(covered.win, 'git-create-branch');
-    h.rightClick(covered.win, commitRow(covered.win, h.SHA_B));
-    openFileOverMenu(covered.win, rowA);
-    h.click(covered.win, h.menuItem(covered.win, 'Create Branch...'));
-    assert.strictEqual(h.question(covered.win, 'git-create-branch'), kept);
+    assert.strictEqual(h.question(phone.win, 'git-create-branch'), kept);
     assert.strictEqual(kept.previousElementSibling, rowA, 'not replaced');
-    assert.strictEqual(actionError(covered.win), gone);
+    assert.strictEqual(actionError(phone.win), gone);
     // Cancelled, it does not send the focus to its row, out of sight.
     h.questionInput(kept).focus();
-    h.key(covered.win, h.questionInput(kept), 'Escape');
+    h.key(phone.win, h.questionInput(kept), 'Escape');
     assert.strictEqual(
-      covered.win.document.activeElement,
-      h.byId(covered.win, 'task-input'),
+      phone.win.document.activeElement,
+      h.byId(phone.win, 'task-input'),
     );
-    covered.win.close();
+    phone.win.close();
   });
 
   // ---- R2-1 -----------------------------------------------------------

@@ -3,23 +3,25 @@
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
 
-"""A memory search abandoned by a Stop ends after its embedding batch; it does not search.
+"""A memory search abandoned by a Stop leaves no ``import numpy`` running behind it.
 
 ``MemoryTools.search`` leaves its sync-and-search worker running when
 the task thread is stopped (``cancel`` set, pool shut down without a
-join).  The worker used to go on to ``VectorIndex.search`` once the sync
-had finished: a result nobody reads, computed seconds later on a pool
-thread, whose lazy ``import numpy`` then ran in the background of
-whatever the process did next.  In the test suite that half-initialised
-``numpy`` module was found by ``pytest.approx`` (which reads
-``sys.modules`` without the import lock) and failed an unrelated pricing
-test with ``partially initialized module 'numpy' has no attribute
-'isscalar'``.  The worker now returns as soon as the sync ends when the
-search was cancelled.
+join).  The worker used to import numpy itself, lazily, seconds later on
+a pool thread, in the background of whatever the process did next.  In
+the test suite that half-initialised ``numpy`` module was found by
+``pytest.approx`` (which reads ``sys.modules`` without the import lock)
+and failed an unrelated pricing test with ``partially initialized module
+'numpy' has no attribute 'isscalar'``.
 
-The scenario runs in a fresh interpreter so that "numpy was never
-imported" is observable: the sync path does not import numpy, only the
-search path does.
+The index now needs numpy as soon as it writes a row (the 1-bit codes),
+so the task thread imports it, whole, before it starts a worker; and a
+worker whose search was cancelled still returns when its sync ends.
+
+The scenario runs in a fresh interpreter so that the import is
+observable: nothing has imported numpy before the search (an agent that
+never searches does not pay for it), and it is complete by the time the
+worker embeds its first page.
 """
 
 from __future__ import annotations
@@ -53,11 +55,19 @@ def _pool_threads() -> list[str]:
     ]
 
 
+def _numpy_is_whole() -> bool:
+    """Whether numpy is in ``sys.modules`` and its import has finished."""
+    module = sys.modules.get("numpy")
+    # ``_initializing`` is how the import system marks a module still being executed.
+    return module is not None and not getattr(module.__spec__, "_initializing", False)
+
+
 def run_child(root: str) -> None:
     """Stop a first search inside its sync's embedding, wait out the abandoned worker, report."""
     threading.excepthook = ignore_thread_interrupt
     tools = MemoryTools(Path(root) / "memory", embed=held_embedding)
     tools.memory.write("page", "a page the first search has to embed")
+    before_search = "numpy" in sys.modules
     outcome: list[object] = []
 
     def call() -> None:
@@ -70,6 +80,7 @@ def run_child(root: str) -> None:
     worker.start()
     try:
         assert EMBEDDING.wait(30), "the search never started embedding"
+        whole = _numpy_is_whole()
         assert inject(worker) == 1
         worker.join(5.0)
         assert not worker.is_alive(), "the stop did not land while the sync ran"
@@ -80,10 +91,14 @@ def run_child(root: str) -> None:
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline and _pool_threads():
         time.sleep(0.05)
-    print(json.dumps({"pool_threads": _pool_threads(), "numpy_imported": "numpy" in sys.modules}))
+    print(json.dumps({
+        "pool_threads": _pool_threads(),
+        "numpy_before_search": before_search,
+        "numpy_whole_when_embedding": whole,
+    }))
 
 
-def test_a_stopped_search_does_not_search_after_its_sync(tmp_path: Path) -> None:
+def test_a_stopped_search_leaves_no_import_running(tmp_path: Path) -> None:
     # Imported here: the child imports this module, and the conftest imports numpy.
     from kiss.tests.conftest import source_pinned_env
 
@@ -96,5 +111,8 @@ def test_a_stopped_search_does_not_search_after_its_sync(tmp_path: Path) -> None
     )
     assert completed.returncode == 0, completed.stderr
     report = json.loads(completed.stdout.strip().splitlines()[-1])
-    assert report["pool_threads"] == [], report
-    assert report["numpy_imported"] is False, report
+    assert report == {
+        "pool_threads": [],
+        "numpy_before_search": False,
+        "numpy_whole_when_embedding": True,
+    }

@@ -61,14 +61,20 @@ def showcase_data() -> dict[str, Any]:
 
 
 # What the page has that the tour leaves out, of the Apps grid: the tiles that open the apps
-# of KISS Office (Documents, Presentations, Spreadsheets), a private feature
+# of KISS Office's own page (Documents, Presentations, Spreadsheets, Drive), a private feature
 # (singularity/office) that the public repository lacks, and the tiles that a release has
-# in the place of the enterprise version's apps (those three, KISS Meetings, KISS Connect,
-# SDLC, Baby TV), which open nothing (``data-enterprise`` in ``chat.html``).
-LEFT_OUT = (
-    "<style>.launcher-tile[data-office-app], .launcher-tile[data-enterprise] "
-    "{ display: none !important; }</style>"
-)
+# in the place of the enterprise version's apps (the seven of KISS Office, KISS Connect,
+# SDLC, Baby TV), which open nothing (``data-enterprise`` in ``chat.html``).  They are hidden
+# as the page hides a tile of its own, so that the page alone judges what is on show
+# (``filterLauncherTiles`` in ``main.js``): the search finds no tile that is left out, and
+# says that no app is found where it leaves none of the others.
+# The page hears of a change to its grid, so they are hidden once its scripts have run.
+LEFT_OUT = """<script>
+document.addEventListener('DOMContentLoaded', () => {
+  const tiles = '.launcher-tile[data-office-app], .launcher-tile[data-enterprise]';
+  for (const tile of document.querySelectorAll(tiles)) tile.hidden = true;
+});
+</script>"""
 
 
 def app_html() -> str:

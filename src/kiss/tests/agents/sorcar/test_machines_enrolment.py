@@ -614,12 +614,19 @@ def _lets_in_too_early(
 
 
 def test_adding_by_url_and_password_links_the_two_machines(remote: RemoteDaemon) -> None:
-    """Each side holds the other's key and no password; requests and streams work from then on."""
+    """Each side holds the other's key and no password; requests and streams work from then on.
+
+    The entry also says when the machine told where it is dialled: an older word of it, which
+    another machine may pass on later, does not move it.
+    """
     added = mach.add_and_introduce("box", remote.url, PASSWORD)
     box = added.machine
 
     text = mach.machines_file().read_text(encoding="utf-8")
-    assert json.loads(text)["machines"] == [{"name": "box", "url": remote.url, "key": box.key}]
+    assert box.at.isdigit()
+    assert json.loads(text)["machines"] == [
+        {"name": "box", "url": remote.url, "key": box.key, "at": box.at},
+    ]
     assert PASSWORD not in text
     assert mach.own_card()["key"] in [entry["key"] for entry in held_by(remote)]
     assert PASSWORD not in (remote.home / mach.MACHINES_FILE).read_text(encoding="utf-8")
@@ -1287,6 +1294,22 @@ def test_an_introduction_that_is_no_list_of_cards_registers_nobody(
     introduced = mach.link_for(box).request(introduce, "machineIntroduced")
     assert introduced["added"] == []
     assert introduced["error"] == "an introduction is a list of not too many cards"
+    assert "ghost" not in _names_held_by(remote)
+
+
+@pytest.mark.parametrize(
+    "spread", ["all", [5], ["key"] * (mach.MAX_CARDS + 1)],
+    ids=["no list", "a key that is no text", "too many keys"],
+)
+def test_an_introduction_to_tell_on_to_no_list_of_keys_registers_nobody(
+    spread: object, remote: RemoteDaemon,
+) -> None:
+    """The machines that are told the cards as well are named by their keys, in a list."""
+    box = mach.add_and_introduce("box", remote.url, PASSWORD).machine
+    introduce = {"type": "machineIntroduce", "cards": [_ghost_card()], "spread": spread, **OWNERS}
+    introduced = mach.link_for(box).request(introduce, "machineIntroduced")
+    assert introduced["added"] == []
+    assert introduced["error"] == "the machines to tell are a list of not too many keys"
     assert "ghost" not in _names_held_by(remote)
 
 

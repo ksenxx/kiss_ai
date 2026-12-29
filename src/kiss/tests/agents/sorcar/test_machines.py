@@ -125,6 +125,22 @@ def remote_leaf(tmp_path_factory: pytest.TempPathFactory) -> Iterator[RemoteDaem
     daemon.stop()
 
 
+@pytest.fixture
+def strangers(tmp_path: Path) -> Iterator[tuple[RemoteDaemon, RemoteDaemon]]:
+    """Two daemons of the test's own, with the password ``pw``, that know no machine.
+
+    The module's daemons know each other from the tests that added both, and a machine
+    that is added brings the machines it knows: for a test whose adds race, an add of
+    one of them would be an add of the other as well.
+    """
+    with ExitStack() as cleanup:
+        one = start_remote_daemon(tmp_path / "one", password="pw")
+        cleanup.callback(one.stop)
+        two = start_remote_daemon(tmp_path / "two", password="pw")
+        cleanup.callback(two.stop)
+        yield one, two
+
+
 def _titles(page: mach.HistoryPage) -> list[str]:
     return [str(r["title"]) for r in page.rows]
 
@@ -1127,37 +1143,28 @@ def test_pin_certificate_gives_up_on_a_peer_that_is_no_daemon(
 
 
 def test_concurrent_adds_keep_both_machines(
-    remote: RemoteDaemon, remote_leaf: RemoteDaemon,
+    strangers: tuple[RemoteDaemon, RemoteDaemon],
 ) -> None:
-    """Two registrations at once both land (the registry edit is locked)."""
+    """Two registrations at once both land (the registry edit is locked).
+
+    The adds of one name come first, while neither daemon knows the other: the adds of
+    two names name each daemon to the other, and a machine that is added from then on
+    brings the other one, under the name it has there, which an add cannot change.
+    """
+    one, two = strangers
     errors: list[BaseException] = []
 
-    def add(name: str, url: str, password: str) -> None:
+    def add(name: str, url: str) -> None:
         try:
-            mach.add_and_introduce(name, url, password)
+            mach.add_and_introduce(name, url, "pw")
         except BaseException as exc:  # noqa: BLE001 — reported by the assertion below
             errors.append(exc)
 
-    threads = [
-        threading.Thread(target=add, args=("box", remote.url, "secret-1"), daemon=True),
-        threading.Thread(target=add, args=("leaf", remote_leaf.url, LEAF_PASSWORD), daemon=True),
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(60)
-    assert not any(thread.is_alive() for thread in threads), "a registration never ended"
-    assert errors == []
-    assert {m.name for m in mach.load_machines()} == {"box", "leaf"}
-
     # Two registrations of the SAME name at once: whichever lands last
     # publishes its own pin with its own entry, so the survivor works.
-    mach.remove_and_tell("box")
-    mach.remove_and_tell("leaf")
-    assert mach.load_machines() == []
     threads = [
-        threading.Thread(target=add, args=("same", remote.url, "secret-1"), daemon=True),
-        threading.Thread(target=add, args=("same", remote_leaf.url, LEAF_PASSWORD), daemon=True),
+        threading.Thread(target=add, args=("same", one.url), daemon=True),
+        threading.Thread(target=add, args=("same", two.url), daemon=True),
     ]
     for thread in threads:
         thread.start()
@@ -1171,9 +1178,23 @@ def test_concurrent_adds_keep_both_machines(
     assert mach.machine_status(same[0]) == "reachable"
     assert not list(same[0].cert_file().parent.glob(".same.pem.*"))
 
+    mach.remove_and_tell("same")
+    assert mach.load_machines() == []
+    threads = [
+        threading.Thread(target=add, args=("box", one.url), daemon=True),
+        threading.Thread(target=add, args=("leaf", two.url), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert not any(thread.is_alive() for thread in threads), "a registration never ended"
+    assert errors == []
+    assert {m.name for m in mach.load_machines()} == {"box", "leaf"}
+
 
 def test_an_add_whose_name_another_add_took_reports_no_failed_dial(
-    remote: RemoteDaemon, remote_leaf: RemoteDaemon,
+    strangers: tuple[RemoteDaemon, RemoteDaemon],
 ) -> None:
     """An add that loses its name to another add before its first dial is no failed add.
 
@@ -1186,14 +1207,16 @@ def test_an_add_whose_name_another_add_took_reports_no_failed_dial(
     key: the add raises nothing and introduces its machine to no other
     machine (not even to the second daemon, which was registered as
     ``leaf`` when the first add registered and then removed), and the
-    registry holds the add that landed last.
+    registry holds the add that landed last.  Neither daemon knows the
+    other before (``strangers``): one that did would bring it.
     """
-    mach.add_and_introduce("leaf", remote_leaf.url, LEAF_PASSWORD)
+    remote, remote_leaf = strangers
+    mach.add_and_introduce("leaf", remote_leaf.url, "pw")
     outcome: dict[str, Any] = {}
 
     def first_add() -> None:
         try:
-            outcome["added"] = mach.add_and_introduce("same", remote.url, "secret-1")
+            outcome["added"] = mach.add_and_introduce("same", remote.url, "pw")
         except BaseException as exc:  # noqa: BLE001 — reported by the assertion below
             outcome["error"] = exc
 
@@ -1205,7 +1228,7 @@ def test_an_add_whose_name_another_add_took_reports_no_failed_dial(
         first.start()
         assert held.paused.wait(30)
         mach.remove_and_tell("leaf")
-        second = mach.add_and_introduce("same", remote_leaf.url, LEAF_PASSWORD).machine
+        second = mach.add_and_introduce("same", remote_leaf.url, "pw").machine
     first.join(60)
 
     assert not held.expired, "the first add was dialled before the second landed"
@@ -2610,8 +2633,9 @@ def test_ssh_enrolment_failures_are_reported_and_store_nothing(
         assert list(inbox.iterdir()) == [] and mach.load_machines() == []
         assert not list(pins.glob("*127.0.0.1*"))
         # A daemon that answers and is not dialled where it says: the
-        # machine is registered all the same (a tunnel turned on there is
-        # all it takes), and the error tells that.
+        # machine is registered all the same, by its key and its login
+        # and without the address that did not answer (a tunnel turned on
+        # there is all it takes), and the error tells that.
         ghost_url = f"https://127.0.0.1:{find_free_port()}"
         ghost = {
             "card": {"name": "far", "url": "", "key": UNUSED_KEY},
@@ -2625,9 +2649,7 @@ def test_ssh_enrolment_failures_are_reported_and_store_nothing(
         with _inbox_answered(inbox, ghost):
             with pytest.raises(mach.MachineError, match=cannot_be_dialled):
                 mach.add_and_introduce("ghost", idle.login)
-        assert mach.load_machines() == [
-            mach.Machine("ghost", ghost_url, ssh=idle.login, key=UNUSED_KEY),
-        ]
+        assert mach.load_machines() == [mach.Machine("ghost", ssh=idle.login, key=UNUSED_KEY)]
         assert mach.remove_and_tell("ghost") is not None
         # An inbox the login cannot write to (root writes to it all the
         # same: there is nothing to see then).
@@ -2714,6 +2736,8 @@ def test_ssh_enrolment_pins_an_explicit_certificate_and_resolves_aliases(
         assert machine.key and machine == mach.Machine(
             "leaf-alias", remote_leaf.url, ssh=f"{user}@leaf-alias", key=machine.key,
         )
+        # With the machines that the daemon knew from the tests before, which it brings.
+        registered = mach.load_machines()
         endpoint = json.loads((remote_leaf.home / "sorcar-local.json").read_text("utf-8"))
         assert machine.cert_file().read_bytes() == Path(endpoint["ca"]).read_bytes()
         assert _titles(mach.fetch_history(machine, "", "", 50)) == ["leaf task"]
@@ -2722,7 +2746,7 @@ def test_ssh_enrolment_pins_an_explicit_certificate_and_resolves_aliases(
         # A second login cannot change the name or the pinned certificate.
         with pytest.raises(mach.MachineError, match="cannot be renamed"):
             mach.add_and_introduce("custom", f"{user}@leaf-alias")
-        assert mach.load_machines() == [machine]
+        assert mach.load_machines() == registered
         assert machine.cert_file().read_bytes() == Path(endpoint["ca"]).read_bytes()
         assert mach.machine_hosts(machine) == {"127.0.0.1", "leaf-alias"}
         assert mach.find_machine("elsewhere") is None
@@ -2977,7 +3001,7 @@ def test_removing_a_machine_waits_for_a_stream_handshake_in_flight(remote: Remot
         dialling.join(30)
         removing.join(30)
         assert not dialling.is_alive() and not removing.is_alive()
-        assert mach.load_machines() == [] and not link._dialing
+        assert machine not in mach.load_machines() and not link._dialing
         assert len(streams) + len(errors) == 1, "the handshake ended one way or the other"
     finally:
         for thread in (dialling, removing):

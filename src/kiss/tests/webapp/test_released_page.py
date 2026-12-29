@@ -12,7 +12,8 @@ those parts.  The first test opens it in a browser: it loads without an
 error, shows the composer and opens the Machines app of a machine with
 one user, has the tiles of a release in its Apps section and no element
 of a private panel, and asks the daemon for no file but the released
-ones.  Ten tiles stand for features only the enterprise version has.
+ones.  The free apps come first, by name; the ten tiles after them,
+by name too, stand for features only the enterprise version has.
 The second test presses each on a phone, where the side panel is a
 card that fills the window: a notice over the card says that the
 feature is of the enterprise version and where to ask, and the card
@@ -84,17 +85,29 @@ PRIVATE_LISTS = ("#meta-users-list", "#meta-groups-list")
 # Those of the selectors given that match an element of the page.
 PRESENT = "selectors => selectors.filter(selector => document.querySelector(selector))"
 
-# The tiles of the Apps section of a release, in order, each with the name
+# The tiles of the Apps section of a release, in the grid's order (the
+# free apps by the name under the icon, then those of the enterprise
+# version by that name: Baby TV, Calendar, Chat, Connect, Documents,
+# Drive, Meetings, Presentations, SDLC, Spreadsheets), each with the name
 # it gives the feature of the enterprise version it stands for.
 APP_TILES = [
-    ["terminal-btn", ""], ["browser-btn", ""],
-    ["documents-btn", "KISS Documents"], ["presentations-btn", "KISS Presentations"],
-    ["spreadsheets-btn", "KISS Spreadsheets"], ["meetings-btn", "KISS Meetings"],
-    ["drive-btn", "KISS Drive"], ["calendar-btn", "Calendar"], ["chat-btn", "Chat"],
-    ["connect-btn", "KISS Connect"], ["sdlc-btn", "SDLC"], ["simpleapp-btn", "Baby TV"],
-    ["explorer-app-btn", ""], ["source-control-app-btn", ""], ["machines-app-btn", ""],
-    ["skills-app-btn", ""], ["extensions-app-btn", ""], ["plugins-app-btn", ""],
-    ["connectors-app-btn", ""], ["schedule-app-btn", ""], ["spend-app-btn", ""],
+    ["browser-btn", ""], ["connectors-app-btn", ""], ["explorer-app-btn", ""],
+    ["extensions-app-btn", ""], ["machines-app-btn", ""], ["plugins-app-btn", ""],
+    ["schedule-app-btn", ""], ["skills-app-btn", ""], ["source-control-app-btn", ""],
+    ["spend-app-btn", ""], ["terminal-btn", ""],
+    ["simpleapp-btn", "Baby TV"], ["calendar-btn", "KISS Calendar"],
+    ["chat-btn", "KISS Chat"],
+    ["connect-btn", "KISS Connect"], ["documents-btn", "KISS Documents"],
+    ["drive-btn", "KISS Drive"], ["meetings-btn", "KISS Meetings"],
+    ["presentations-btn", "KISS Presentations"], ["sdlc-btn", "SDLC"],
+    ["spreadsheets-btn", "KISS Spreadsheets"],
+]
+
+# The seven of them that stand for the apps of KISS Office, which each
+# says in ``data-suite``: tiles of the grid like the others, in its order.
+OFFICE_TILES = [
+    "calendar-btn", "chat-btn", "documents-btn", "drive-btn", "meetings-btn",
+    "presentations-btn", "spreadsheets-btn",
 ]
 
 # The window of a phone, where the side panel is a card that fills it.
@@ -240,20 +253,26 @@ def test_the_page_without_the_private_features_is_whole(
 ) -> None:
     """The released page loads clean, serves its one user and holds no private part."""
     page, problems, answers = open_chat_page(browser, released_daemon)
-    # Machines opens in the content pane, with this machine listed and
-    # no private user or group tabs beside the list.
+    # Machines opens in the side panel, in the place of the Apps grid,
+    # with this machine listed and no private user or group tabs
+    # beside the list.
     page.click("#machines-app-btn")
-    machines = page.locator(".kapp-tab-view #machines-app")
+    machines = page.locator("#meta-app-host #machines-app")
     machines.locator("#meta-machines-pane .machines-row[data-machine='']").wait_for()
     assert machines.locator(".kapp-title").inner_text() == "Machines"
     assert machines.get_by_role("tab").count() == 0
     assert page.evaluate(PRESENT, list(PRIVATE_ELEMENTS + PRIVATE_LISTS)) == []
-    # The Apps section holds the apps of a release,
-    # a tile each; ten stand for a feature of the enterprise version.
+    # The Apps section holds the apps of a release, a tile each: the
+    # free ones, then the ten that stand for a feature of the
+    # enterprise version.
     assert page.eval_on_selector_all(
         "#meta-launcher .launcher-tile",
         "tiles => tiles.map(tile => [tile.id, tile.dataset.enterprise || ''])",
     ) == APP_TILES
+    assert page.eval_on_selector_all(
+        "#meta-launcher > .launcher-tile[data-suite]",
+        "tiles => tiles.map(tile => [tile.id, tile.dataset.suite])",
+    ) == [[tile, "KISS Office"] for tile in OFFICE_TILES]
     # The Filter and group menu has the rows of a release, each with its submenu.
     assert page.evaluate(FILTER_SETTINGS) == {
         "rows": RELEASED_SETTINGS, "submenus": RELEASED_SETTINGS,

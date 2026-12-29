@@ -8,8 +8,9 @@ Same protocol as :mod:`kiss.agents.seas.bestrouter.bestrouter_sea` (one
 frontier model does the work, a second one reviews it read-only through
 a non-blocking ``run_agent`` on at most 75% of the budget), with every model taken from
 the OpenRouter vendor: :data:`SIMPLE_MODEL` is Claude Opus 5.6 (high effort) for
-simple questions, :data:`PRIMARY_MODEL` is Claude Fable 5.2 (max effort) and
-:data:`REVIEW_MODEL` is GPT-6.2 Astra, all as ``openrouter/...`` catalog
+simple questions, :data:`PRIMARY_MODEL` is Claude Fable 5.2 (max effort),
+:data:`REVIEW_MODEL` and :data:`ART_MODEL` are GPT-6.3 Astra (max effort) and
+:data:`SECURITY_MODEL` is Kimi K3.2 Flash (max effort), all as ``openrouter/...`` catalog
 entries, so one OpenRouter key runs the whole session.
 
 Three ways to run it::
@@ -36,14 +37,29 @@ PRIMARY_MODEL = "openrouter/anthropic/claude-fable-5.2-max"
 """The model for every other task: Claude Fable 5.2 at max effort via OpenRouter."""
 
 REVIEW_MODEL = "openrouter/openai/gpt-6.3-astra-max"
-"""The model that reviews and debugs the primary model's work: GPT-6.2 Astra via OpenRouter."""
+"""The model that reviews and debugs the primary model's work: GPT-6.3 Astra at max effort
+via OpenRouter."""
 
 WRITER_MODEL = "openrouter/google/gemini-4-neon-xhigh"
 """The model that writes documents, papers, reports and results: Gemini 4 Neon at xhigh effort
 via OpenRouter (the bestrouter writes on ``gemini-4-neon-high``)."""
 
+ART_MODEL = "openrouter/openai/gpt-6.3-astra-max"
+"""The model that makes the art of a task: GPT-6.3 Astra at max effort via OpenRouter, this
+router's reviewer (the bestrouter makes its art on ``gpt-6.3-astra-high``)."""
+
+SECURITY_MODEL = "openrouter/moonshotai/kimi-k3.2-flash-max"
+"""The model used when any model refuses to answer: Kimi K3.2 Flash at max effort via
+OpenRouter, the bestrouter's."""
+
 SYSTEM_PROMPT = routing_prompt(
-    "orbestrouter", SIMPLE_MODEL, PRIMARY_MODEL, REVIEW_MODEL, WRITER_MODEL
+    "orbestrouter",
+    SIMPLE_MODEL,
+    PRIMARY_MODEL,
+    REVIEW_MODEL,
+    WRITER_MODEL,
+    ART_MODEL,
+    SECURITY_MODEL,
 )
 """The routing protocol added to the system prompt of every run."""
 
@@ -55,10 +71,10 @@ class OrbestrouterSea(BaseSea):
         """Return the one-sentence help text shown by ``/orbestrouter help``."""
         return (
             f"Answers simple questions on {SIMPLE_MODEL}, writes on {WRITER_MODEL}, "
-            "runs every other task on "
+            f"makes art on {ART_MODEL}, runs every other task on "
             f"{PRIMARY_MODEL} and has {REVIEW_MODEL} review and debug the "
             "result read-only through a non-blocking run_agent on at most 75% of the task "
-            "budget (the "
+            f"budget; when any model refuses to answer it uses {SECURITY_MODEL} (the "
             "bestrouter on OpenRouter models only); pick `orbestrouter` in the model picker, "
             "use `/orbestrouter <task>` in the chat, or "
             'run_agent(agent="orbestrouter", task="...").'

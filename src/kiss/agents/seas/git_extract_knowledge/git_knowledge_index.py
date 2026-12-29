@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Deterministic indexing of a git repository into knowledge blocks.
+"""Deterministic indexing of a git repository (or a plain folder) into its knowledge store.
 
 :func:`index_locked` walks every tracked file and every commit reachable
 from any ref and writes one
@@ -17,10 +17,22 @@ an unshallowed history and a rewritten history (whose dropped commits
 are deleted) are all handled by the same code.  Agent-written ``note``
 blocks are never touched here.
 
-The repository named in a prompt is resolved by :func:`resolve_repo`: a
-local absolute path (any directory inside a work tree) is indexed in
-place; a URL is cloned under ``$KISS_HOME/knowledge/checkouts/<name>``
-and reset to the remote's default branch on every run.  Both tiers of a
+The same run stores what the blocks were built from (:func:`file_entry`):
+one row per file with its mode, size, language and class, its exact
+bytes, its definitions (Python through the syntax tree, other languages
+through the definition patterns) and imports, the text and the tables
+extracted from documents and data files.  Every lookup is answered from
+the store, so a source that is gone can still be read, searched and
+exported (:func:`open_store`).
+
+A source is a git repository or a plain folder (:func:`resolve_source`);
+:func:`index_source` indexes either one.
+
+The source named in a prompt is resolved by :func:`resolve_source`: a
+local absolute path (any directory inside a work tree, or a plain folder)
+is indexed in place; a URL is cloned under
+``$KISS_HOME/knowledge/checkouts/<name>`` and reset to the remote's
+default branch on every run (:func:`sync_checkout`).  Both tiers of a
 repository's memory — the curated pages and the block store — live in
 the repository's domain memory directory (:func:`memory_location`), the
 same directory every Sorcar run inside that repository attaches through
@@ -29,23 +41,41 @@ its ``memory_*`` tools.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import io
 import json
 import os
 import re
+import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 
-from kiss.agents.seas.git_extract_knowledge.git_knowledge_store import KINDS, Block, KnowledgeStore
+from kiss.agents.seas.git_extract_knowledge.git_knowledge_extract import (
+    Table,
+    extract,
+    ignored_warnings,
+)
+from kiss.agents.seas.git_extract_knowledge.git_knowledge_store import (
+    KINDS,
+    SCHEMA_VERSION,
+    Block,
+    FileEntry,
+    FileRow,
+    KnowledgeError,
+    KnowledgeStore,
+    Symbol,
+    stored_meta,
+)
 from kiss.agents.sorcar.git_worktree import _guarded
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
@@ -80,6 +110,43 @@ MAX_LINE_CHARS = 400
 MAX_CONTENT_BYTES = 64 << 20
 """Text files larger than this get a metadata-only ``file`` block that says so."""
 
+MAX_STORED_BYTES = 64 << 20
+"""Files larger than this are described by their row only: their bytes are not stored."""
+
+STORE_NAME = "knowledge.sqlite3"
+"""The store's file name in the memory directory of its source."""
+
+SYMLINK_MODE = "120000"
+"""The git mode of a symbolic link, whose content is its target."""
+
+DOC_LANGUAGES = frozenset({"Markdown", "reStructuredText", "Text", "LaTeX", "BibTeX"})
+"""Languages of class ``doc``."""
+
+CONFIG_LANGUAGES = frozenset(
+    {"JSON", "YAML", "TOML", "XML", "INI", "Dockerfile", "Makefile", "CMake"}
+)
+"""Languages of class ``config``."""
+
+DOC_SUFFIXES = frozenset({".pdf", ".docx", ".pptx", ".doc", ".odt", ".rtf"})
+"""Suffixes of documents (class ``doc``), binary or not."""
+
+DATA_SUFFIXES = frozenset({
+    ".csv", ".tsv", ".jsonl", ".ndjson", ".xlsx", ".xlsm", ".xls", ".parquet", ".sqlite",
+    ".sqlite3",
+})
+"""Suffixes of data files (class ``data``), beside every file a table was extracted from."""
+
+DOC_NAMES = frozenset(
+    {"readme", "license", "licence", "copying", "notice", "authors", "changelog", "contributing"}
+)
+"""Lower-case names of documents that have no extension."""
+
+TEST_DIRS = frozenset({"test", "tests", "__tests__", "testing", "spec", "specs"})
+"""Directories whose code files are of class ``test``."""
+
+_TEST_NAME_RE = re.compile(r"test_.*|.*_test|.*\.(?:test|spec)|conftest|.*Tests?")
+_QUOTED_MODULE_RE = re.compile(r"""["'<]([^"'<>]+)["'>]""")
+
 MAX_PATCH_CHARS = 8000
 """Characters of a patch per ``change`` block; longer patches continue in more blocks."""
 
@@ -95,6 +162,9 @@ SYMBOL_CONTEXT_LINES = 12
 MAX_DIR_ENTRIES = 300
 """Entries listed in a ``dir`` block."""
 
+NESTED_REPOSITORY = "nested git repository, index it separately"
+"""What a ``dir`` block says of a directory of a plain folder that is a repository."""
+
 GENERATED_SUFFIXES = (".min.js", ".min.css", ".map")
 """Derived artifacts whose content carries no fact of its own; metadata only."""
 
@@ -103,6 +173,12 @@ _IMPORT_RE = re.compile(
     r"^\s*(?:import\b|from\s+\S+\s+import\b|require\(|#include\b|use\s+\w|using\s+\w|"
     r"package\s+\w|@import\b)"
 )
+_PYTHON_LINE_END_RE = re.compile(r"\r\n?|\n")  # where Python's tokenizer ends a line
+
+PARSED_NAME = "<knowledge source>"
+"""The file name a Python source is parsed under (:func:`python_symbols`).  What the
+compiler warns about in the source (an invalid escape sequence) carries that name, which
+tells such a warning from the application's own."""
 _ESCAPE_RE = re.compile(rb'\\([abtnvfr"\\]|[0-7]{1,3})')
 _QUOTED_PAIR_RE = re.compile(r'^("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$')
 _ESCAPES = {b"a": b"\a", b"b": b"\b", b"t": b"\t", b"n": b"\n", b"v": b"\v", b"f": b"\f",
@@ -197,10 +273,6 @@ _FAMILIES = {
 }
 
 
-class KnowledgeError(Exception):
-    """A repository cannot be indexed (not a repository, no commits, git failure)."""
-
-
 @dataclass
 class Commit:
     """One commit of the ``git log`` stream, with its numstat and per-file patches."""
@@ -237,7 +309,11 @@ class _Author:
 
 @dataclass
 class IndexReport:
-    """What one :func:`index_locked` run did."""
+    """What one index run did (:func:`index_source`).
+
+    For a plain folder, ``head`` and ``previous_head`` are the ids of its last two
+    snapshots and ``new_commits`` the snapshot of the run, if it found a change.
+    """
 
     repo: str
     slug: str
@@ -259,6 +335,30 @@ class IndexReport:
     top_dirs: list[tuple[str, int]]
     authors: list[str]
     tags: list[str]
+    kind: str = "git"
+    """``git`` or ``folder``."""
+    files_read: int = 0
+    """Files whose bytes the run read."""
+    notes: list[str] = field(default_factory=list)
+    """What the reader should know beside the counts: files that are not stored, nested
+    repositories left out."""
+
+
+@dataclass(frozen=True)
+class Source:
+    """A source of knowledge: a git repository or a plain folder.
+
+    Attributes:
+        root: The top level of the work tree, or the folder.
+        kind: ``git`` or ``folder``.
+        slug: The name of the source's memory.
+        memory_dir: The memory directory, which holds the pages and the store.
+    """
+
+    root: Path
+    kind: str
+    slug: str
+    memory_dir: Path
 
 
 def now_iso() -> str:
@@ -274,10 +374,14 @@ def _started_in(repo: Path, args: tuple[str, ...]) -> tuple[list[str], dict[str,
     write names no program git runs here, and no command that reaches the
     network is run there (:func:`kiss.agents.sorcar.git_worktree._guarded`).
 
+    Git is told to ignore replacement objects (``git replace``): with one, an
+    object's id named the bytes of another object, and the store kept those under
+    the id of the file.
+
     Raises:
         PermissionError: For such a command.
     """
-    argv = ["git", "-C", str(repo), *args]
+    argv = ["git", "--no-replace-objects", "-C", str(repo), *args]
     return _guarded(argv, repo, child_environ(), None) or (argv, None)
 
 
@@ -369,72 +473,382 @@ def _checkout_lock(dest: Path) -> Iterator[None]:
         yield
 
 
-def _sync_checkout(url: str) -> Path:
-    """Clone *url* under :func:`checkouts_dir`, or bring its checkout up to the remote.
+def _cloned_from(checkout: Path) -> str | None:
+    """The URL that the checkout at *checkout* was cloned from, ``''`` when git says it
+    has none, None when no checkout is there.
+
+    The URL is the one as cloned: ``git remote get-url`` answers with
+    ``url.<base>.insteadOf`` applied, which is not it, and the URL's own checkout passed
+    for another's.  So it did when git could not read the checkout's configuration: asked
+    without a default, git fails for a value that is not set as it does for a file it
+    cannot read, and both were read as "none".
+
+    Raises:
+        KnowledgeError: When git fails: what the checkout was cloned from is not known.
+        OSError: When the directory cannot be looked at (:func:`mode_of`).
+    """
+    if not mode_of(checkout / ".git"):
+        return None
+    return run_git(checkout, "config", "--default", "", "--get", "remote.origin.url").strip()
+
+
+def _checkouts(url: str) -> tuple[Path, Path]:
+    """The two directories under :func:`checkouts_dir` that *url* can be cloned into: the
+    one of the repository's name and, for when that is the checkout of another URL, the
+    name plus a hash of the URL."""
+    name = _checkout_name(url)
+    hashed = f"{name}-{hashlib.sha1(url.encode()).hexdigest()[:8]}"
+    return checkouts_dir() / name, checkouts_dir() / hashed
+
+
+def checkout_of(url: str) -> Path | None:
+    """The root of the checkout that :func:`sync_checkout` keeps of *url*, None when it
+    has made none.  Nothing is cloned or fetched, and no directory is listed: the two
+    that *url* can be cloned into are looked at.
+
+    Raises:
+        KnowledgeError: When git cannot tell what a checkout there was cloned from, or
+            *url* is text that names nothing (:func:`_spec`).
+        OSError: When a directory cannot be looked at.
+    """
+    url = _spec(url)
+    return next((real_path(each) for each in _checkouts(url) if _cloned_from(each) == url), None)
+
+
+def _mirror(url: str, dest: Path, cloned: bool) -> Path:
+    """Make *dest*, whose lock the caller holds, mirror the remote *url*: fetch into the
+    checkout that is there (*cloned*) and hard-reset it to the remote's default branch,
+    or clone *url* there.  Return the root of the checkout."""
+    if cloned:
+        run_git(dest, "fetch", "--quiet", "--prune", "origin")
+        run_git(dest, "remote", "set-head", "origin", "--auto")
+        run_git(dest, "reset", "--quiet", "--hard", "refs/remotes/origin/HEAD")
+    else:
+        _clone(url, dest)
+    return dest.resolve()
+
+
+def sync_checkout(url: str) -> Path:
+    """Clone *url* under :func:`checkouts_dir` on first use; on later calls fetch into its
+    checkout and hard-reset it to the remote's default branch, so that it mirrors the
+    remote.  Return the root of the checkout.
 
     The checkout is the directory of the repository's name (also the memory slug,
     so the memory matches the one a user's own clone attaches) or, when that one
-    is the checkout of another URL, the name plus a hash of the URL.  Each of the
-    two is looked at and changed under its own lock, across processes, and fetched
-    into only when its origin is *url*: two URLs of one name both saw no checkout
-    yet and took the plain directory, and the hashed one was never checked, so a
-    run fetched into the clone of another repository and returned it.
+    is the checkout of another URL, the name plus a hash of the URL.  Both are
+    looked at before one is changed, under the locks of both, across processes:
+    the one whose origin is *url* is fetched into, and only when there is none is
+    the first vacant one cloned into.  Two URLs of one name both saw no checkout
+    yet and took the plain directory; and a plain name that another URL had vacated
+    was cloned into while the checkout of *url* stood under the hashed name, which
+    gave the URL a second checkout and a second store.
+
+    The lock of the hashed name is taken first and held to the end: it is this
+    URL's, and that of a repository whose own name is the hashed one, which no URL
+    of another name takes.  The lock of the plain name, which every URL of that
+    name takes, is held for the look, and longer only for the work in the plain
+    directory: a clone into the hashed one does not keep another URL's checkout
+    locked.
 
     Raises:
-        KnowledgeError: When git fails, both directories are checkouts of other
-            repositories, or another process holds a lock for :data:`GIT_TIMEOUT`
-            seconds.
+        KnowledgeError: When git fails (also where it is asked what a checkout was
+            cloned from), both directories are checkouts of other repositories, or
+            another process holds a lock for :data:`GIT_TIMEOUT` seconds.
+        OSError: When a directory cannot be looked at.
     """
-    name = _checkout_name(url)
-    names = [name, f"{name}-{hashlib.sha1(url.encode()).hexdigest()[:8]}"]
-    for dest in (checkouts_dir() / candidate for candidate in names):
-        with _checkout_lock(dest):
-            if not (dest / ".git").exists():
-                _clone(url, dest)
-                return dest.resolve()
-            # The URL as cloned: ``git remote get-url`` answers with ``url.<base>.insteadOf``
-            # applied, which is not *url*, and the URL's own checkout passed for another's.
-            origin = run_git(dest, "config", "--get", "remote.origin.url", check=False)
-            if origin.strip() == url:
-                run_git(dest, "fetch", "--quiet", "--prune", "origin")
-                run_git(dest, "remote", "set-head", "origin", "--auto")
-                run_git(dest, "reset", "--quiet", "--hard", "refs/remotes/origin/HEAD")
-                return dest.resolve()
+    plain, hashed = _checkouts(url)
+    with _checkout_lock(hashed):
+        with _checkout_lock(plain):
+            at_plain, at_hashed = _cloned_from(plain), _cloned_from(hashed)
+            if at_plain == url or (at_hashed != url and at_plain is None):
+                return _mirror(url, plain, at_plain == url)
+        if at_hashed == url or at_hashed is None:
+            return _mirror(url, hashed, at_hashed == url)
     raise KnowledgeError(
-        f"{' and '.join(names)} in {checkouts_dir()} are checkouts of other repositories "
-        f"than {url}"
+        f"{plain.name} and {hashed.name} in {checkouts_dir()} are checkouts of other "
+        f"repositories than {url}"
     )
 
 
-def resolve_repo(spec: str) -> Path:
-    """Resolve the repository named by *spec* to the root of a local checkout.
-
-    A local absolute path (any directory inside a git work tree) resolves
-    to the work tree's top level.  A URL is cloned under
-    :func:`checkouts_dir` on first use and, on later calls, fetched and
-    hard-reset to the remote's default branch so the checkout mirrors the
-    remote.
+def real_path(path: str | Path) -> Path:
+    """*path* with its symbolic links resolved; an end of it that names nothing (it is
+    missing, or below a file) is kept as it is written.
 
     Raises:
-        KnowledgeError: When *spec* is relative (the tools run in the
-            daemon, whose working directory is not the task's), is not a
-            work tree, or is not a cloneable URL.
+        OSError: When the links cannot be resolved: a directory on the way may not be
+            searched, or the links form a loop.  ``Path.resolve`` keeps the rest of the
+            path as written then: a link below a directory that may not be searched
+            passed for a directory of the source above it, whose store was the answer
+            and whose memory took a page written for another directory.
     """
-    spec = spec.strip()
-    if is_url(spec):
-        return _sync_checkout(spec)
-    path = Path(spec).expanduser()
+    try:
+        return Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
+    except NotADirectoryError:  # below a file: all before it was resolved, nothing is after
+        return Path(os.path.realpath(path))
+
+
+def _directory(spec: str) -> Path:
+    """The existing local directory that the absolute path *spec* names, with its links
+    resolved.
+
+    Raises:
+        KnowledgeError: When *spec* is relative or no directory.
+        OSError: When its links cannot be resolved (:func:`real_path`).
+    """
+    path = Path(os.path.expanduser(spec))
     if not path.is_absolute():
         raise KnowledgeError(
             f"{spec!r} is a relative path; pass the repository's absolute path (run `pwd` "
             "with Bash to find the working directory) or its clone URL"
         )
+    path = real_path(path)
     if not path.is_dir():
         raise KnowledgeError(f"{spec!r} is not a directory or a repository URL")
+    return path
+
+
+def _top_level(path: Path) -> Path | None:
+    """The top level of the git work tree the directory *path* is in, or None."""
     top = run_git(path, "rev-parse", "--show-toplevel", check=False).strip()
-    if not top:
-        raise KnowledgeError(f"{path} is not inside a git work tree")
-    return Path(top).resolve()
+    return Path(top).resolve() if top else None
+
+
+def folder_slug(root: Path) -> str:
+    """The memory name of the plain folder *root*: its slugified name, as a repository's."""
+    from kiss.core.memoryfield.pages import slugify
+    from kiss.core.memoryfield.tools import GENERAL
+
+    slug = slugify(root.name)
+    return f"{slug}-repo" if slug == GENERAL else slug
+
+
+def _spec(spec: str) -> str:
+    """*spec*, the text a caller gave to name a source or a memory, without the spaces
+    around it.
+
+    Raises:
+        KnowledgeError: When it can name none: it has a NUL character, or one that UTF-8
+            cannot encode (half of a surrogate pair, which is how the name of a file that
+            is not UTF-8 is read).  The file system and git refuse the first with a
+            ``ValueError``; SQLite refuses the second with a ``UnicodeEncodeError`` when
+            an index run records the folder at such a path.
+    """
+    try:
+        spec.encode()
+    except UnicodeEncodeError as exc:
+        raise KnowledgeError(
+            f"{spec!r} is not valid UTF-8 text ({exc.reason}): it names nothing"
+        ) from exc
+    if "\0" in spec:
+        raise KnowledgeError(f"{spec!r} has a NUL character: it names nothing")
+    return spec.strip()
+
+
+def resolve_source(spec: str) -> Source:
+    """Resolve *spec* to the source it names: a git repository or a plain folder.
+
+    A clone URL is the checkout :func:`sync_checkout` keeps of it.  A local absolute
+    path inside a git work tree is that repository; any other existing directory
+    is a plain folder, indexed as it is on disk.  The root of the file system is
+    none: its memory would be the one of every directory.  A ``~user`` whose home
+    directory is not known stays as it is, a relative path.
+
+    Raises:
+        KnowledgeError: When *spec* is relative (the tools run in the daemon, whose
+            working directory is not the task's), is no directory, is the root of the
+            file system, is a URL that cannot be cloned, or is text that names nothing
+            (:func:`_spec`).
+        OSError: When the links of a path cannot be resolved (:func:`real_path`).
+    """
+    from kiss.agents.sorcar.sorcar_agent import _memory_settings
+
+    spec = _spec(spec)
+    root = sync_checkout(spec) if is_url(spec) else _directory(spec)
+    top = root if is_url(spec) else _top_level(root)
+    if top is not None:
+        slug, memory_dir = memory_location(top)
+        return Source(top, "git", slug, memory_dir)
+    if root == root.parent:
+        raise KnowledgeError(f"{spec!r} is the root of the file system: name a folder below it")
+    slug = folder_slug(root)
+    return Source(root, "folder", slug, _memory_settings()[1] / slug)
+
+
+class NoStoreError(KnowledgeError):
+    """No store was indexed for what a lookup named.  :func:`find_store` raises it only
+    when it knows that; a store that may be there and cannot be read is another error."""
+
+
+def mode_of(path: Path) -> int:
+    """The ``st_mode`` of what is at *path* (a link is followed), 0 when nothing is there.
+
+    Raises:
+        OSError: When that cannot be told, as for a file in a directory that may not be
+            searched.  ``Path.exists``, ``is_file`` and ``is_dir`` answer ``False`` then,
+            which is how a store that was there was called absent.
+    """
+    try:
+        return path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+
+
+def _stores(memories: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """The stores below *memories*: for each memory whose store says so, the directory the
+    store was indexed from (its ``repo`` meta; ``''`` for a new store, which has no meta:
+    no index run has written to it), and for each memory whose store may be that of any
+    directory, why: the store cannot be read, or it has meta and no ``repo`` (it was
+    indexed, and the value was lost or the first run of an earlier version did not end;
+    a run of this version records it with its first write).
+
+    The directory is listed and each store looked at with ``stat``; ``Path.glob`` leaves
+    out what it may not read.  A store that a newer version of this code wrote names its
+    directory, so that opening it says what it is.
+
+    Raises:
+        OSError: When *memories* exists and cannot be listed.
+    """
+    sources: dict[str, str] = {}
+    unmatched: dict[str, str] = {}
+    try:
+        names = sorted(os.listdir(memories))
+    except FileNotFoundError:  # no memory was written yet
+        names = []
+    for name in names:
+        database = memories / name / STORE_NAME
+        try:
+            if stat.S_ISREG(mode_of(database)):
+                meta = stored_meta(database)
+                if meta and not meta.get("repo"):
+                    unmatched[name] = "does not say what it was indexed from"
+                else:
+                    sources[name] = meta.get("repo", "")
+        except (OSError, sqlite3.Error) as exc:
+            unmatched[name] = f"cannot be read ({exc})"
+    return sources, unmatched
+
+
+def _stored_at(path: Path, sources: dict[str, str]) -> str:
+    """The memory of *sources* (:func:`_stores`) whose store was indexed from the directory
+    *path* or from the nearest one above it, ``''`` when there is none: the one whose
+    ``repo`` meta names that directory, whatever the memory is called (a linked work tree
+    is kept in the memory of its repository)."""
+    memory_of = {root: memory for memory, root in sources.items()}
+    roots = (str(root) for root in (path, *path.parents))
+    return next((memory_of[root] for root in roots if root in memory_of), "")
+
+
+def _indexed_memory(spec: str, memories: Path) -> str:
+    """The memory whose store was indexed for the absolute path or the clone URL *spec*,
+    ``''`` when there is none.
+
+    The stores are found through their ``repo`` meta (:func:`_stores`), so the answer is
+    certain when every store says what it was indexed from, or one that does was indexed
+    from exactly what *spec* names.  Otherwise a store that does not say may be the one,
+    or one nearer than the one found: a directory inside a work tree then names the memory
+    of its repository when that has a store (where an index run of it goes), and any
+    other path is refused, as is a URL.  The path is the one its links resolve to
+    (:func:`real_path`): where they cannot be resolved, the store of the directory it
+    names may be there under another text, and the store of a directory above the text
+    is not its store.
+
+    The store of a URL is the one indexed from a checkout that was cloned from it, which
+    the store's ``origin`` meta says or, when it has none (a store of the version before
+    that meta, a first run that has not ended), the checkout itself; a store indexed from
+    a checkout of which neither says may be the one.
+
+    Raises:
+        KnowledgeError: When the memory cannot be told; the message names each memory
+            whose store does not say what it is the store of, why, and the nearest
+            memory that was found.
+        OSError: When the directory of memories cannot be listed, the links of the path
+            cannot be resolved, or a checkout or the store of the repository cannot be
+            looked at.
+    """
+    sources, unmatched = _stores(memories)
+    if is_url(spec):
+        memory_of = {root: memory for memory, root in sources.items()}
+        # The plain name is the checkout of the first URL of that name, not of every one.
+        for each in _checkouts(spec):
+            checkout = real_path(each)
+            memory = memory_of.get(str(checkout), "")
+            if not memory:
+                continue
+            origin = stored_meta(memories / memory / STORE_NAME).get("origin")
+            origin = origin or _cloned_from(checkout)
+            if origin == spec:
+                return memory
+            if not origin:
+                unmatched[memory] = "does not say which URL its checkout was cloned from"
+        if not unmatched:
+            return ""
+        above = ""
+    else:
+        path = real_path(os.path.expanduser(spec))
+        memory = _stored_at(path, sources)
+        certain = not unmatched or sources.get(memory) == str(path)
+        if memory and certain:
+            return memory
+        top = _top_level(path) if stat.S_ISDIR(mode_of(path)) else None
+        slug = memory_location(top)[0] if top is not None else ""
+        if certain or (slug and stat.S_ISREG(mode_of(memories / slug / STORE_NAME))):
+            return slug
+        above = f" ({memory} was indexed from a directory above it)" if memory else ""
+    reasons = "; ".join(f"the store of {name} {why}" for name, why in unmatched.items())
+    raise KnowledgeError(
+        f"cannot tell which memory {spec!r} belongs to: {reasons}. Pass the name of the "
+        f"memory instead{above}."
+    )
+
+
+def find_store(spec: str) -> Path:
+    """The file of the store of the source *spec* names, which is not opened.
+
+    *spec* is a path at or below the directory of the source, its clone URL, or the
+    name of its memory.  The source itself is not needed: a path names the store
+    that was indexed from it or from the nearest directory above it, whether it
+    still exists or not, and a URL the store indexed from the checkout that was
+    cloned from it, without cloning or fetching.  A directory inside a work tree
+    names the store of its repository, whichever work tree that was indexed from.
+    A name is the one store file of that memory, and no other store is read for it.
+
+    Raises:
+        NoStoreError: When no store was indexed for *spec*.
+        KnowledgeError: When the store of a path or URL cannot be told
+            (:func:`_indexed_memory`), or *spec* is text that names nothing (:func:`_spec`).
+        OSError: When the store, the path or the directory of memories cannot be looked
+            at.
+        sqlite3.Error: When a store that could be read a moment ago cannot be any more.
+    """
+    from kiss.agents.sorcar.sorcar_agent import _memory_settings
+
+    spec = _spec(spec)
+    memories = _memory_settings()[1]
+    if is_url(spec) or Path(os.path.expanduser(spec)).is_absolute():
+        memory = _indexed_memory(spec, memories)
+    else:  # the name of a memory, which is one directory name
+        memory = spec if spec not in ("", "..") and Path(spec).name == spec else ""
+    if not memory or not stat.S_ISREG(mode_of(memories / memory / STORE_NAME)):
+        sources, unmatched = _stores(memories)
+        known = ", ".join(sorted([*sources, *unmatched])) or "none yet"
+        raise NoStoreError(
+            f"no knowledge store for {spec!r}: pass the absolute path or the clone URL of an "
+            f"indexed source, or the name of its memory ({known})"
+        )
+    return memories / memory / STORE_NAME
+
+
+def open_store(spec: str) -> KnowledgeStore:
+    """Open the store of the source *spec* names (:func:`find_store`), for lookups.
+
+    Raises:
+        NoStoreError: When no store was indexed for *spec*.
+        KnowledgeError: When a newer version of this code wrote the store, or it cannot
+            be found (:func:`find_store`).
+        OSError: When the store, or what is looked at to find it, cannot be opened.
+        sqlite3.Error: When the store's file cannot be opened as a database.
+    """
+    return KnowledgeStore(find_store(spec))
 
 
 def memory_domains(repo: Path) -> dict[str, str]:
@@ -468,7 +882,7 @@ def memory_location(repo: Path) -> tuple[str, Path]:
 
 def store_path(repo: Path) -> Path:
     """The block-store database of *repo*: ``<domain memory>/knowledge.sqlite3``."""
-    return memory_location(repo)[1] / "knowledge.sqlite3"
+    return memory_location(repo)[1] / STORE_NAME
 
 
 # ----- files ------------------------------------------------------------------
@@ -543,6 +957,278 @@ def find_symbols(lines: list[str], language: str) -> list[tuple[int, str, str]]:
     return found
 
 
+def regex_symbols(path: str, lines: list[str], language: str) -> list[Symbol]:
+    """Return the definitions :func:`find_symbols` finds, each with the lines it spans.
+
+    A definition ends on the line before the next one that is indented as much or
+    less (a Markdown heading: before the next heading of its level or a higher
+    one), without the blank lines at its end; the last ones end with the file.  A
+    definition inside another is named ``outer.inner`` (a heading ``outer > inner``).
+    """
+    markdown = _FAMILIES.get(language) == "markdown"
+    found: list[Symbol] = []
+    enclosing: list[tuple[int, int]] = []  # (depth, index in found) of the open definitions
+    for number, kind, name in find_symbols(lines, language):
+        line = lines[number - 1]
+        depth = len(line) - len(line.lstrip("#" if markdown else None))
+        while enclosing and enclosing[-1][0] >= depth:
+            _end_symbol(found, enclosing.pop()[1], number - 1, lines)
+        outer = found[enclosing[-1][1]].qualname + (" > " if markdown else ".") if enclosing else ""
+        enclosing.append((depth, len(found)))
+        found.append(Symbol(path, name, outer + name, kind, number, number, _cut(line.strip())))
+    for _, index in enclosing:
+        _end_symbol(found, index, len(lines), lines)
+    return found
+
+
+def _end_symbol(found: list[Symbol], index: int, end: int, lines: list[str]) -> None:
+    """End the definition ``found[index]`` on the last line up to *end* that is not blank."""
+    symbol = found[index]
+    while end > symbol.line and not lines[end - 1].strip():
+        end -= 1
+    found[index] = replace(symbol, end_line=end)
+
+
+def python_symbols(path: str, text: str) -> tuple[list[Symbol], list[str]] | None:
+    """Return the definitions and the imports of the Python source *text*, read from its
+    syntax tree; None when the text is not valid Python.
+
+    Every ``def`` and ``class``, however deep, is a definition from its first
+    decorator to its last line, named by the definitions around it
+    (``Ledger.deposit``), with its header on one line and the first line of its
+    docstring.  A name assigned at the top level of the module or of a class is a
+    ``variable``; a string that follows the assignment is its docstring and belongs
+    to it.  The imports are dotted names (:func:`_imported`).
+
+    The line numbers are those of the lookups (:func:`split_lines`).  Python ends a line
+    at a carriage return alone as well: in a text that holds one, a line of the syntax
+    tree is named by the line of the lookups that holds it, and several definitions
+    may be at one line.
+
+    The compiler's warnings about the source are not ours to report.  They are ignored
+    through a filter on :data:`PARSED_NAME` alone (:func:`ignored_warnings`), which
+    takes no warning from the threads that index other sources.
+    """
+    symbols: list[Symbol] = []
+    imports: dict[str, None] = {}  # in order, each once
+    lone = re.search(r"\r(?!\n)", text) is not None
+    try:
+        with ignored_warnings(re.escape(PARSED_NAME) + "$"):
+            tree = ast.parse(text, PARSED_NAME)
+        lines = _PYTHON_LINE_END_RE.split(text) if lone else split_lines(text)
+        _python_scope(tree, path, "", True, lines, symbols, imports)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    if lone:
+        held = _holding_lines(text)
+        symbols = [
+            replace(symbol, line=held[symbol.line - 1], end_line=held[symbol.end_line - 1])
+            for symbol in symbols
+        ]
+    symbols.sort(key=_symbol_position)
+    return symbols, list(imports)
+
+
+def _holding_lines(text: str) -> list[int]:
+    """For each line that Python's tokenizer counts in *text* (it ends one at ``\\r\\n``,
+    ``\\n`` or a carriage return alone), the number of the line of :func:`split_lines`
+    (which ends one at a newline only) that holds it."""
+    number = 1
+    numbers = [number]
+    for end in _PYTHON_LINE_END_RE.finditer(text):
+        if end[0] != "\r":  # a newline: the next line of the lookups begins
+            number += 1
+        numbers.append(number)
+    return numbers
+
+
+def _symbol_position(symbol: Symbol) -> tuple[int, int]:
+    """Sort key of a definition: by its first line, the one around another first."""
+    return symbol.line, -symbol.end_line
+
+
+def _python_scope(
+    node: ast.AST, path: str, prefix: str, variables: bool, lines: list[str],
+    symbols: list[Symbol], imports: dict[str, None],
+) -> None:
+    """Add the definitions and the imports below *node* to *symbols* and *imports*.
+
+    Args:
+        node: The module, definition or compound statement whose statements are read.
+        path: The file.
+        prefix: The qualified name of the definitions around *node*, with its dot.
+        variables: Whether an assignment here defines a variable: in a module or a
+            class body, not in a function.
+        lines: The lines of the file.
+        symbols: Filled with the definitions.
+        imports: Filled with the imported names.
+    """
+    assigned = range(0)  # where in symbols the variables of the statement before are
+    for child in ast.iter_child_nodes(node):
+        doc = _attribute_doc(child) if assigned else None
+        if doc:
+            for index in assigned:
+                symbols[index] = replace(symbols[index], doc=_cut(doc[0]), end_line=doc[1])
+        assigned = range(0)
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            symbols.append(_python_definition(path, prefix, child, lines))
+            inner = f"{prefix}{child.name}."
+            _python_scope(
+                child, path, inner, isinstance(child, ast.ClassDef), lines, symbols, imports
+            )
+        elif isinstance(child, (ast.Import, ast.ImportFrom)):
+            imports.update(dict.fromkeys(_imported(child, path)))
+        elif isinstance(child, (ast.Assign, ast.AnnAssign)) and variables:
+            targets = child.targets if isinstance(child, ast.Assign) else [child.target]
+            header = _cut(lines[child.lineno - 1].strip()) if child.lineno <= len(lines) else ""
+            names = [name for target in targets for name in _target_names(target)]
+            assigned = range(len(symbols), len(symbols) + len(names))
+            symbols.extend(
+                Symbol(
+                    path, name, prefix + name, "variable", child.lineno,
+                    child.end_lineno or child.lineno, header,
+                )
+                for name in names
+            )
+        elif isinstance(child, (ast.stmt, ast.excepthandler, ast.match_case)):
+            _python_scope(child, path, prefix, variables, lines, symbols, imports)
+
+
+def _attribute_doc(node: ast.AST) -> tuple[str, int] | None:
+    """``(first line, last line number)`` of *node* when it is a string that stands as a
+    statement, the docstring of the variable assigned before it; else None."""
+    if (
+        isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    ):
+        return node.value.value.strip().split("\n", 1)[0], node.end_lineno or node.lineno
+    return None
+
+
+def _target_names(target: ast.expr) -> list[str]:
+    """The plain names the assignment target *target* binds (``a``; ``a, b``; not ``a.b``)."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [name for element in target.elts for name in _target_names(element)]
+    if isinstance(target, ast.Starred):
+        return _target_names(target.value)
+    return []
+
+
+def _python_definition(
+    path: str, prefix: str, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+    lines: list[str],
+) -> Symbol:
+    """The :class:`Symbol` of the ``def`` or ``class`` *node* of the file with the lines
+    *lines*, named below *prefix*."""
+    generic = ", ".join(ast.unparse(parameter) for parameter in node.type_params)
+    name = node.name + (f"[{generic}]" if generic else "")
+    if isinstance(node, ast.ClassDef):
+        kind = "class"
+        bases = ", ".join(ast.unparse(base) for base in [*node.bases, *node.keywords])
+        signature = f"class {name}" + (f"({bases})" if bases else "")
+    else:
+        kind = "def"
+        keyword = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+        returns = f" -> {ast.unparse(node.returns)}" if node.returns else ""
+        signature = f"{keyword} {name}({ast.unparse(node.args)}){returns}"
+    first = min([node.lineno, *(decorator.lineno for decorator in node.decorator_list)])
+    # A decorator in parentheses begins above its expression, on the line of its ``@``.
+    while node.decorator_list and 1 < first <= len(lines) and (
+        not lines[first - 1].lstrip().startswith("@")
+    ):
+        first -= 1
+    doc = (ast.get_docstring(node) or "").split("\n", 1)[0]
+    return Symbol(
+        path, node.name, prefix + node.name, kind, first, node.end_lineno or node.lineno,
+        _cut(signature), _cut(doc),
+    )
+
+
+def _imported(node: ast.Import | ast.ImportFrom, path: str) -> list[str]:
+    """The dotted names the import statement *node* of the file at *path* brings in.
+
+    ``import a.b`` gives ``a.b``; ``from a.b import c`` gives ``a.b`` and ``a.b.c``
+    (``c`` may be a module of the package).  A relative import is resolved against
+    the directory of *path*: in ``pkg/sub/mod.py``, ``from . import x`` gives
+    ``pkg.sub`` and ``pkg.sub.x``.
+    """
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    package = path.split("/")[:-1]
+    base = package[:max(0, len(package) - node.level + 1)] if node.level else []
+    module = ".".join(base + ([node.module] if node.module else []))
+    names = [alias.name for alias in node.names if alias.name != "*"]
+    return ([module] if module else []) + [f"{module}.{name}" if module else name for name in names]
+
+
+def module_names(path: str) -> list[str]:
+    """The dotted names under which the Python file at *path* may be imported, longest first.
+
+    Every suffix of the path is one (``src/pkg/mod.py``: ``src.pkg.mod``, ``pkg.mod``,
+    ``mod``), since the directories on the import path are not known; a package's
+    ``__init__.py`` goes by its directory.  :meth:`KnowledgeStore.importers_of` finds
+    with them the files that import *path*.
+    """
+    parts = path.rsplit(".", 1)[0].split("/")
+    if parts[-1] == "__init__":
+        parts.pop()
+    return [".".join(parts[start:]) for start in range(len(parts))]
+
+
+def imported_modules(lines: list[str]) -> list[str]:
+    """The modules that the import lines among *lines* name, each once, in order.
+
+    The quoted name of a line that has one (``#include <x.h>``, ``import x from 'y'``),
+    else the word after the keyword (``use std::io;``); a ``package`` line declares,
+    it imports nothing.
+    """
+    modules: dict[str, None] = {}
+    for line in lines:
+        if not _IMPORT_RE.match(line) or line.lstrip().startswith("package"):
+            continue
+        quoted = _QUOTED_MODULE_RE.search(line)
+        words = line.replace(";", " ").replace("(", " ").split()
+        word = words[1].partition("{")[0].rstrip(",:") if len(words) > 1 else ""
+        name = quoted.group(1) if quoted else word
+        if name:
+            modules[name] = None
+    return list(modules)
+
+
+def file_class(path: str, mode: str, binary: bool, tables: bool) -> str:
+    """Return the class of a file: ``code``, ``test``, ``doc``, ``data``, ``config``,
+    ``binary`` or ``other``.
+
+    Args:
+        path: Path below the root of the source.
+        mode: The git file mode; a symbolic link is ``other``.
+        binary: Whether the content is not text.
+        tables: Whether a table was extracted from the file, which makes it ``data``.
+    """
+    parts = path.split("/")
+    name = parts[-1]
+    stem, suffix = Path(name).stem, Path(name).suffix.lower()
+    language = language_of(path)
+    if mode == SYMLINK_MODE:
+        return "other"
+    if suffix in DOC_SUFFIXES:
+        return "doc"
+    if tables or suffix in DATA_SUFFIXES:
+        return "data"
+    if binary:
+        return "binary"
+    if language in DOC_LANGUAGES or (not language and stem.lower() in DOC_NAMES):
+        return "doc"
+    if language in CONFIG_LANGUAGES or name.endswith(".lock") or name.startswith("."):
+        return "config"
+    if not language:
+        return "other"
+    tested = not TEST_DIRS.isdisjoint(parts[:-1]) or _TEST_NAME_RE.fullmatch(stem)
+    return "test" if tested else "code"
+
+
 def chunk_spans(lines: list[str]) -> list[tuple[int, int, int]]:
     """Split *lines* into ``(start, end, piece)`` spans (0-based, half-open).
 
@@ -574,18 +1260,22 @@ def chunk_spans(lines: list[str]) -> list[tuple[int, int, int]]:
 
 def chunk_blocks(
     path: str, blob: str, lines: list[str], symbols: list[tuple[int, str, str]],
+    extracted: bool = False,
 ) -> list[Block]:
     """Build the ``chunk`` blocks that together hold the whole file (:func:`chunk_spans`).
 
     *symbols* are in line order, as the spans are: each chunk is named after the
     symbols that follow those of the chunks before it, not after a scan of all of them.
+    With *extracted*, *lines* are the text an extractor read from the file, and the
+    chunks say so.
     """
     blocks = []
     first = 0  # the first symbol below the lines of the chunks built so far
+    source = f"{path} extracted text" if extracted else path
     for start, end, piece in chunk_spans(lines):
         if piece:
             offset = (piece - 1) * CHUNK_CHARS
-            label = f"{path} line {start + 1} part {piece}"
+            label = f"{source} line {start + 1} part {piece}"
             blocks.append(Block(
                 "chunk", f"chunk:{path}:{start + 1}:p{piece}", label,
                 f"{label}\n{lines[start][offset:offset + CHUNK_CHARS]}", path, blob,
@@ -594,7 +1284,7 @@ def chunk_blocks(
         while first < len(symbols) and symbols[first][0] <= start:
             first += 1
         names = [name for number, _, name in symbols[first:first + 5] if number <= end]
-        label = f"{path} lines {start + 1}-{end}"
+        label = f"{source} lines {start + 1}-{end}"
         title = label + (" · " + ", ".join(names) if names else "")
         body = "\n".join(lines[start:end])
         blocks.append(
@@ -603,10 +1293,161 @@ def chunk_blocks(
     return blocks
 
 
+def _short(commit: str) -> str:
+    """The id of *commit* as it is shown: the first 12 characters of a hash, the whole id
+    of a folder snapshot."""
+    return commit if commit.startswith("snap-") else commit[:12]
+
+
+def _file_meta(
+    path: str, language: str, size: int, last_touch: tuple[str, str] | None,
+) -> list[str]:
+    """The first lines of the ``file`` block of the file at *path*."""
+    meta = [f"path: {path}", f"language: {language or 'unknown'}", f"size: {size} bytes"]
+    if last_touch:
+        meta.append(f"last commit: {_short(last_touch[0])} ({last_touch[1]})")
+    return meta
+
+
+def _table_lines(tables: Sequence[Table]) -> list[str]:
+    """One ``file`` block line per table extracted from the file: its label, rows and columns."""
+    return [
+        f"table {table.label}: {table.total_rows} rows; columns: "
+        + _cut(", ".join(str(column) for column in table.columns))
+        for table in tables
+    ]
+
+
+def file_entry(
+    path: str, blob: str, mode: str, data: bytes, last_touch: tuple[str, str] | None,
+    mtime_ns: int = 0,
+) -> FileEntry:
+    """Build everything the store keeps of one file.
+
+    A text file has its lines as ``chunk`` blocks, its definitions as ``symbol``
+    blocks and rows (Python: :func:`python_symbols`, else :func:`regex_symbols`),
+    its imports, and the tables found in it (csv, json, ...).  Of a file from which
+    an extractor reads text (pdf, docx, pptx, a notebook, the schema of a sqlite
+    database; its bytes binary or not), that text is the text of the file: it is
+    chunked instead, the row says so (``extracted``), and the tables are kept.  Any
+    other binary file, a generated one and a text above :data:`MAX_CONTENT_BYTES`
+    get a ``file`` block that says why their content is not indexed.  The bytes are
+    kept, as they are, up to :data:`MAX_STORED_BYTES`.
+
+    Args:
+        path: Path below the root of the source.
+        blob: The git blob id of *data*.
+        mode: The git file mode (:data:`SYMLINK_MODE`: *data* is the link's target).
+        data: The file content.
+        last_touch: ``(commit, date)`` of the latest commit or snapshot touching the
+            file, if known.
+        mtime_ns: The file's modification time in a plain folder.
+
+    Returns:
+        The entry; the ``file`` block is the last of its blocks, the marker that the
+        file is completely indexed.
+    """
+    link = mode == SYMLINK_MODE
+    language = "" if link else language_of(path)
+    size = len(data)
+    binary = is_binary(data)
+    stored = size <= MAX_STORED_BYTES
+    skipped = (
+        "binary" if binary else "generated" if path.endswith(GENERATED_SUFFIXES)
+        else "too large" if size > MAX_CONTENT_BYTES else ""
+    )
+    extracted = extract(path, data) if stored and size <= MAX_CONTENT_BYTES and not link else None
+    tables = list(extracted.tables) if extracted else []
+    text = extracted.text if extracted else ""
+    readable = bool(text)  # what an extractor reads of a file is its text, binary or not
+    if not readable and not binary and skipped != "too large":  # too large: not decoded either
+        text = data.decode("utf-8", errors="replace")
+    lines = split_lines(text)
+    indexed = readable or not skipped  # whether the lines become chunks
+    meta = _file_meta(path, language, size, last_touch)
+    if link:
+        meta.append(f"symbolic link to: {text}")
+    symbols: list[Symbol] = []
+    imports: list[str] = []
+    blocks: list[Block] = []
+    if not indexed:
+        limit = f": {size} bytes, limit {MAX_CONTENT_BYTES}" if skipped == "too large" else ""
+        meta.append(f"content: not indexed ({skipped}{limit})")
+        meta.extend(_table_lines(tables))
+        title = f"{path} ({skipped} file)"
+    else:
+        if not readable:
+            parsed = python_symbols(path, text) if language == "Python" else None
+            symbols, imports = parsed or (
+                regex_symbols(path, lines, language), imported_modules(lines)
+            )
+        named = [(s.line, s.kind, s.name) for s in symbols if s.kind != "variable"]
+        meta.append(f"extracted text: {len(lines)} lines" if readable else f"lines: {len(lines)}")
+        shown = [_cut(line.strip()) for line in lines if _IMPORT_RE.match(line)][:50]
+        if shown and not readable:
+            meta.append("imports:\n  " + "\n  ".join(shown))
+        if named:
+            meta.append("symbols: " + ", ".join(f"{kind} {name}" for _, kind, name in named[:200]))
+        meta.extend(_table_lines(tables))
+        meta.append("head:\n" + "\n".join(_cut(line) for line in lines[:HEAD_LINES]))
+        what = "extracted text" if readable else language or "file"
+        title = f"{path} ({what}, {len(lines)} lines)"
+        blocks = chunk_blocks(path, blob, lines, named, extracted=readable)
+        for number, kind, name in named:
+            context = "\n".join(
+                _cut(line) for line in lines[number - 1:number + SYMBOL_CONTEXT_LINES]
+            )
+            blocks.append(Block(
+                "symbol", f"symbol:{path}:{number}:{name}", f"{kind} {name} — {path}:{number}",
+                f"{kind} {name}\n{path}:{number}\n{context}", path, blob,
+            ))
+    blocks.append(Block("file", f"file:{path}", title, "\n".join(meta), path, blob))
+    note = extracted.note if extracted else ""
+    if not stored or skipped == "too large":
+        reason = f"too large ({size} bytes)"
+    else:
+        reason = note or ("" if indexed or tables else skipped)
+    row = FileRow(
+        path, blob, mode, size, len(lines), language, file_class(path, mode, binary, bool(tables)),
+        stored, binary, reason, mtime_ns, extracted=readable,
+    )
+    return FileEntry(
+        row, data if stored else None, text if readable else None, symbols, imports, tables,
+        blocks,
+    )
+
+
+def unread_entry(
+    path: str, blob: str, mode: str, size: int, reason: str,
+    last_touch: tuple[str, str] | None, mtime_ns: int = 0,
+) -> FileEntry:
+    """Build the entry of a file whose content is not read: its row, which says why in
+    *reason*, and a ``file`` block of its facts.
+
+    Args:
+        path: Path below the root of the source.
+        blob: The git blob id of the content when it is known, else ``''``.
+        mode: The git file mode.
+        size: Bytes of the file.
+        reason: Why the content is not stored.
+        last_touch: ``(snapshot, date)`` of the latest snapshot touching the file, if known.
+        mtime_ns: The file's modification time.
+    """
+    language = language_of(path)
+    meta = [*_file_meta(path, language, size, last_touch), f"content: not stored ({reason})"]
+    row = FileRow(
+        path, blob, mode, size, 0, language, file_class(path, mode, False, False), False, False,
+        reason, mtime_ns,
+    )
+    block = Block("file", f"file:{path}", f"{path} (not stored)", "\n".join(meta), path, blob)
+    return FileEntry(row, blocks=[block])
+
+
 def file_blocks(
     path: str, blob: str, data: bytes, last_touch: tuple[str, str] | None,
 ) -> list[Block]:
-    """Build the ``chunk``, ``symbol`` and (last) ``file`` blocks of one file.
+    """Build the ``chunk``, ``symbol`` and (last) ``file`` blocks of one regular file
+    (:func:`file_entry`).
 
     Args:
         path: Repository-relative path.
@@ -614,57 +1455,32 @@ def file_blocks(
         data: The file content.
         last_touch: ``(sha, date)`` of the latest commit touching the file, if known.
     """
-    language = language_of(path)
-    size = len(data)
-    meta = [f"path: {path}", f"language: {language or 'unknown'}", f"size: {size} bytes"]
-    if last_touch:
-        meta.append(f"last commit: {last_touch[0][:12]} ({last_touch[1]})")
-    reason = (
-        "binary" if is_binary(data) else "generated" if path.endswith(GENERATED_SUFFIXES)
-        else "too large" if size > MAX_CONTENT_BYTES else ""
-    )
-    if reason:
-        limit = f": {size} bytes, limit {MAX_CONTENT_BYTES}" if reason == "too large" else ""
-        meta.append(f"content: not indexed ({reason}{limit})")
-        return [
-            Block("file", f"file:{path}", f"{path} ({reason} file)", "\n".join(meta), path, blob)
-        ]
-    lines = split_lines(data.decode("utf-8", errors="replace"))
-    symbols = find_symbols(lines, language)
-    meta.append(f"lines: {len(lines)}")
-    imports = [_cut(line.strip()) for line in lines if _IMPORT_RE.match(line)][:50]
-    if imports:
-        meta.append("imports:\n  " + "\n  ".join(imports))
-    if symbols:
-        meta.append(
-            "symbols: " + ", ".join(f"{kind} {name}" for _, kind, name in symbols[:200])
-        )
-    meta.append("head:\n" + "\n".join(_cut(line) for line in lines[:HEAD_LINES]))
-    title = f"{path} ({language or 'file'}, {len(lines)} lines)"
-    blocks = chunk_blocks(path, blob, lines, symbols)
-    for number, kind, name in symbols:
-        context = "\n".join(_cut(line) for line in lines[number - 1:number + SYMBOL_CONTEXT_LINES])
-        blocks.append(Block(
-            "symbol", f"symbol:{path}:{number}:{name}", f"{kind} {name} — {path}:{number}",
-            f"{kind} {name}\n{path}:{number}\n{context}", path, blob,
-        ))
-    # The file block comes last: it is the marker that the file is completely
-    # indexed, so an interrupted run re-indexes the file next time.
-    blocks.append(Block("file", f"file:{path}", title, "\n".join(meta), path, blob))
-    return blocks
+    return list(file_entry(path, blob, "100644", data, last_touch).blocks)
+
+
+def ls_entries(repo: Path) -> dict[str, tuple[str, str, str]]:
+    """Map the path of every tracked file (a submodule is none) to its
+    ``(mode, blob hash, name)`` (``git ls-files -s``).
+
+    The name is the one by which git finds the file (``os.fsdecode`` of its bytes).  It
+    need not be the path: the store spells a byte that is no UTF-8 as ``\\xNN``
+    (:func:`run_git`), which is not the file's name, and by it git finds no commit, or
+    those of another file.
+    """
+    entries: dict[str, tuple[str, str, str]] = {}
+    with _git_stream(repo, "ls-files -s -z", [], GIT_TIMEOUT, "ls-files", "-s", "-z") as stdout:
+        listed = stdout.read()
+    for entry in listed.split(b"\0")[:-1]:  # a NUL ends every entry
+        info, _, name = entry.partition(b"\t")
+        mode, blob = info.decode().split()[:2]
+        if mode != "160000":  # skip submodule gitlinks
+            entries[name.decode(errors="backslashreplace")] = (mode, blob, os.fsdecode(name))
+    return entries
 
 
 def ls_files(repo: Path) -> dict[str, str]:
     """Map every tracked path to its blob hash (``git ls-files -s``)."""
-    files: dict[str, str] = {}
-    for entry in run_git(repo, "ls-files", "-s", "-z").split("\0"):
-        if not entry:
-            continue
-        info, path = entry.split("\t", 1)
-        mode, blob = info.split()[:2]
-        if mode != "160000":  # skip submodule gitlinks
-            files[path] = blob
-    return files
+    return {path: blob for path, (_, blob, _) in ls_entries(repo).items()}
 
 
 class _DeadlinePipe(io.RawIOBase):
@@ -801,17 +1617,18 @@ def read_blobs(
             yield blob, data
 
 
-def indexed_file_blocks(
-    repo: Path, paths: list[str], files: dict[str, str],
+def file_entries(
+    repo: Path, paths: list[str], files: dict[str, str], modes: dict[str, str],
     last_touch: dict[str, tuple[str, str]],
-) -> Iterator[Block]:
-    """Yield the blocks of every path in *paths*, reading blobs in one batch."""
+) -> Iterator[FileEntry]:
+    """Yield the entry of every path in *paths* (:func:`file_entry`), reading the blobs
+    in one batch."""
     by_blob: dict[str, list[str]] = {}
     for path in paths:
         by_blob.setdefault(files[path], []).append(path)
     for blob, data in read_blobs(repo, list(by_blob)):
         for path in by_blob[blob]:
-            yield from file_blocks(path, blob, data, last_touch.get(path))
+            yield file_entry(path, blob, modes[path], data, last_touch.get(path))
 
 
 # ----- commits ----------------------------------------------------------------
@@ -966,13 +1783,53 @@ def iter_commits(repo: Path, shas: list[str], timeout: float = GIT_TIMEOUT) -> I
         yield commit
 
 
-def commit_blocks(commit: Commit) -> list[Block]:
-    """Build the ``commit`` block and the ``change`` blocks of every touched file.
+def merge_changes(
+    repo: Path, shas: list[str], timeout: float = GIT_TIMEOUT,
+) -> dict[str, set[str]]:
+    """Map every merge among *shas* to the paths of its combined diff: the files it left
+    unlike every one of its parents (a resolved conflict, an edit made while merging).
 
-    A patch longer than :data:`MAX_PATCH_CHARS` continues in
-    ``change:<sha>#2:<path>``, ``#3``, ... so the whole patch is searchable.
+    Those are the files a merge changed itself.  Its file list (:func:`iter_commits`) is
+    its diff against the first parent, which also has every file the merge took over as
+    another parent had it: such a file was changed by a commit of that parent's history.
+    A merge that changed no file itself is a key without a path.
+
+    Args:
+        repo: The repository.
+        shas: The commit hashes; the ones that are no merges are passed over.
+        timeout: Seconds git may run in all.
+
+    Raises:
+        KnowledgeError: When git fails or runs past *timeout*.
     """
-    short = commit.sha[:12]
+    merged: dict[str, set[str]] = {}
+    if not shas:
+        return merged  # git reads HEAD when it is given no commit
+    sha = ""
+    with _git_stream(
+        repo, "log", shas, timeout, "-c", "core.quotePath=false", "log", "--stdin",
+        "--no-walk=unsorted", "--merges", "--no-renames", "--diff-merges=combined",
+        "--name-only", "-z", "--format=%x00/%H%x00",
+    ) as stdout:
+        for segment in _segments(stdout):
+            if segment.startswith(b"/"):  # a commit: no path of a repository begins so
+                sha = segment[1:].decode()
+                merged[sha] = set()
+            elif segment:  # a name as git has it, byte for byte: spelt as a numstat path is
+                merged[sha].add(segment.decode("utf-8", errors="backslashreplace"))
+    return merged
+
+
+def commit_blocks(commit: Commit) -> list[Block]:
+    """Build the ``change`` blocks of every file *commit* touched (:func:`change_blocks`)
+    and, last, its ``commit`` block (:func:`commit_block`), which marks the commit as
+    completely indexed."""
+    return [*change_blocks(commit), commit_block(commit)]
+
+
+def commit_block(commit: Commit) -> Block:
+    """Build the ``commit`` block of *commit*: its author, date, parents, refs, message
+    and the files it changed with their added and deleted lines."""
     changed = [f"  {added:>5} {deleted:>5} {path}" for added, deleted, path in commit.numstat]
     lines = [
         f"commit {commit.sha}",
@@ -989,6 +1846,19 @@ def commit_blocks(commit: Commit) -> list[Block]:
         lines.append(
             f"files changed ({len(changed)}):\n  added deleted path\n" + "\n".join(changed)
         )
+    return Block(
+        "commit", f"commit:{commit.sha}", f"{_short(commit.sha)} {commit.subject}"[:200],
+        "\n".join(lines), "", commit.sha,
+    )
+
+
+def change_blocks(commit: Commit) -> list[Block]:
+    """Build the ``change`` blocks of every file *commit* touched, each with its patch.
+
+    A patch longer than :data:`MAX_PATCH_CHARS` continues in
+    ``change:<sha>#2:<path>``, ``#3``, ... so the whole patch is searchable.
+    """
+    short = _short(commit.sha)
     blocks = []
     for added, deleted, path in commit.numstat:
         patch = commit.patches.get(path, "")
@@ -1007,33 +1877,52 @@ def commit_blocks(commit: Commit) -> list[Block]:
                 f"{short} {path} (+{added} -{deleted}){part}", f"{header}{part}\n{piece}",
                 path, commit.sha,
             ))
-    # The commit block comes last: it marks the commit as completely indexed.
-    blocks.append(Block(
-        "commit", f"commit:{commit.sha}", f"{short} {commit.subject}"[:200],
-        "\n".join(lines), "", commit.sha,
-    ))
     return blocks
+
+
+def _changed_itself(sha: str, path: str, merged: dict[str, set[str]]) -> bool:
+    """Whether the commit *sha*, whose file list has *path*, changed that file itself:
+    every commit but a merge did, a merge only the files of its combined diff (*merged*,
+    :func:`merge_changes`)."""
+    return sha not in merged or path in merged[sha]
 
 
 def history_blocks(
     commits: Iterable[Commit], on_head: set[str], last_touch: dict[str, tuple[str, str]],
-    subjects: list[str],
+    subjects: list[str], merged: dict[str, set[str]], brought: dict[str, tuple[str, str]],
 ) -> Iterator[Block]:
-    """Yield the blocks of every commit, recording each file's newest touching commit.
+    """Yield the blocks of every commit, recording each file's last commit.
+
+    The last commit of a file is the newest commit of HEAD's history that changed it; a
+    merge counts only for the files it changed itself (:func:`merge_changes`).  A file
+    that a merge took over from a branch was changed by a commit of that branch: this
+    stream names it when it reads that commit, and a lookup finds it otherwise
+    (:func:`last_touch_of`).  Until then the merge is the provisional last commit of the
+    file (*brought*) for the run that reads it: the ``file`` block which that run writes
+    names the merge where the run knows no commit that changed the file.
+
+    A file is its path as the store spells it, here as in every block: two names that
+    the store spells alike (a byte that is no UTF-8, and that byte written out as
+    ``\\xNN``) are one file to this stream.
 
     Args:
         commits: The commit stream, newest first (children before parents).
         on_head: The commits in HEAD's history; only they describe the
             checked-out content, so only they attribute files.
-        last_touch: Filled with ``path -> (sha, date)`` of the first commit
-            seen touching each path (the newest, given the order).
+        last_touch: Filled with ``path -> (sha, date)`` of the first commit seen
+            that changed each path itself (the newest, given the order).
         subjects: Filled with ``"<sha7> <subject>"`` for every commit.
+        merged: The paths that each merge of HEAD's history among *commits* changed
+            itself.
+        brought: Filled with ``path -> (sha, date)`` of the first merge seen whose file
+            list has the path although the merge did not change the file itself.
     """
     for commit in commits:
         subjects.append(f"{commit.sha[:7]} {commit.subject}")
         if commit.sha in on_head:
             for _, _, path in commit.numstat:
-                last_touch.setdefault(path, (commit.sha, commit.authored))
+                touched = last_touch if _changed_itself(commit.sha, path, merged) else brought
+                touched.setdefault(path, (commit.sha, commit.authored))
         yield from commit_blocks(commit)
 
 
@@ -1154,12 +2043,16 @@ def author_blocks(log: str) -> tuple[list[Block], int, str, str]:
     return blocks, total, first, last
 
 
-def dir_blocks(files: dict[str, str], readmes: dict[str, str]) -> list[Block]:
+def dir_blocks(
+    files: dict[str, str], readmes: dict[str, str], nested: Iterable[str] = (),
+) -> list[Block]:
     """Build one ``dir`` block per directory of the tree (the root is ``.``).
 
     Args:
         files: Tracked paths.
         readmes: Directory to the head of its README.
+        nested: Directories of a plain folder that are git repositories of their own:
+            their files are not in *files*, and the block of their parent says so.
     """
     children: dict[str, set[str]] = {"": set()}
     counts: Counter[str] = Counter()
@@ -1170,6 +2063,9 @@ def dir_blocks(files: dict[str, str], readmes: dict[str, str]) -> list[Block]:
             entry = parts[depth] + ("/" if depth < len(parts) - 1 else "")
             children.setdefault(parent, set()).add(entry)
             counts[parent] += 1
+    for path in nested:
+        parent, _, name = path.rpartition("/")
+        children.setdefault(parent, set()).add(f"{name}/ ({NESTED_REPOSITORY})")
     blocks = []
     for directory, entries in children.items():
         shown = sorted(entries)
@@ -1187,19 +2083,43 @@ def dir_blocks(files: dict[str, str], readmes: dict[str, str]) -> list[Block]:
     return blocks
 
 
-def readme_heads(repo: Path, files: dict[str, str]) -> dict[str, str]:
-    """Map each directory holding a README to the first :data:`HEAD_LINES` lines of it."""
+def readme_heads(store: KnowledgeStore, files: dict[str, str]) -> dict[str, str]:
+    """Map each directory holding a README to the first :data:`HEAD_LINES` lines of it,
+    read from the bytes *store* holds of the files (path to blob id)."""
     candidates = {
         path.rsplit("/", 1)[0] if "/" in path else "": blob
         for path, blob in sorted(files.items())
         if path.rsplit("/", 1)[-1].lower().startswith("readme")
     }
     heads = {}  # by blob: READMEs with the same content share one
-    for blob, data in read_blobs(repo, list(dict.fromkeys(candidates.values()))):
-        if not is_binary(data):
+    for blob in dict.fromkeys(candidates.values()):
+        data = store.blob(blob)
+        if data is not None and not is_binary(data):
             text = data.decode("utf-8", errors="replace")
             heads[blob] = "\n".join(_cut(line) for line in text.splitlines()[:HEAD_LINES])
     return {directory: heads[blob] for directory, blob in candidates.items() if blob in heads}
+
+
+def tree_stats(files: Iterable[str]) -> tuple[dict[str, int], list[tuple[str, int]]]:
+    """Count the paths *files* by language and by top-level directory, most frequent first.
+
+    Returns:
+        ``(language to files, [(directory, files)])``; files without a known language
+        count as ``other``, files of the root as ``.``.
+    """
+    paths = list(files)
+    languages = Counter(language_of(path) or "other" for path in paths)
+    top_dirs = Counter(path.split("/", 1)[0] if "/" in path else "." for path in paths)
+    return dict(languages.most_common()), top_dirs.most_common()
+
+
+def tree_lines(languages: dict[str, int], top_dirs: list[tuple[str, int]]) -> list[str]:
+    """The lines of a ``repo`` block that tell what :func:`tree_stats` counted."""
+    return [
+        "languages: " + ", ".join(f"{name} {count}" for name, count in languages.items()),
+        "top-level directories: "
+        + ", ".join(f"{name} ({count} files)" for name, count in top_dirs),
+    ]
 
 
 def repo_block(
@@ -1224,9 +2144,7 @@ def repo_block(
         f"commits: {commits} on all refs, {on_head} on HEAD ({first} … {last})",
         f"contributors: {authors}",
         f"tags: {len(tags)}" + (f" (latest: {', '.join(tags[-10:])})" if tags else ""),
-        "languages: " + ", ".join(f"{name} {count}" for name, count in languages.items()),
-        "top-level directories: "
-        + ", ".join(f"{name} ({count} files)" for name, count in top_dirs),
+        *tree_lines(languages, top_dirs),
     ]
     return Block("repo", "repo", f"repository {repo.name}", "\n".join(lines), "", head)
 
@@ -1258,11 +2176,17 @@ def pending_touches(store: KnowledgeStore) -> list[str]:
 
 
 def last_touch_of(repo: Path, path: str, head: str = "HEAD") -> tuple[str, str] | None:
-    """``(sha, date)`` of the newest commit in the history of *head* touching *path*, if any.
+    """``(sha, date)`` of the newest commit in the history of *head* that changed *path*,
+    if any.
+
+    Git passes over a merge that left the file as one of its parents had it and goes on
+    in the history of that parent, so it names a merge only for a file the merge changed
+    itself: the rule of :func:`history_blocks`, answered by git.
 
     HEAD's history, not every ref: the checked-out content is HEAD's, and
     another branch may have touched the file more recently.  A run passes the
     HEAD commit it indexes, which a checkout meanwhile does not change.
+    *path* is the file's name as git takes it (:func:`ls_entries`).
     """
     out = run_git(
         repo, "--literal-pathspecs", "log", head, "-1", "--format=%H%x1f%aI", "--", path,
@@ -1348,6 +2272,11 @@ class _State:
     """The boundary commits of a shallow clone."""
     files: dict[str, str]
     """The staged files, path to blob."""
+    modes: dict[str, str]
+    """The staged files, path to git file mode."""
+    names: dict[str, str]
+    """The staged files that git finds by another name than their path, path to that name
+    (:func:`ls_entries`)."""
 
 
 def _state(repo: Path) -> _State:
@@ -1359,6 +2288,7 @@ def _state(repo: Path) -> _State:
     head = run_git(repo, "rev-parse", "--verify", "HEAD", check=False).strip()
     if not head:
         raise KnowledgeError(f"{repo} has no commits yet")
+    entries = ls_entries(repo)
     return _State(
         head=head,
         branch=run_git(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False).strip(),
@@ -1367,7 +2297,9 @@ def _state(repo: Path) -> _State:
             repo, "for-each-ref", "refs/tags", "refs/heads", "refs/remotes", _REFS_FORMAT,
         ),
         shallow=shallow_boundary(repo),
-        files=ls_files(repo),
+        files={path: blob for path, (_, blob, _) in entries.items()},
+        modes={path: mode for path, (mode, _, _) in entries.items()},
+        names={path: name for path, (_, _, name) in entries.items() if name != path},
     )
 
 
@@ -1415,6 +2347,15 @@ def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
     ``file`` block, changes before the ``commit`` block), so an interrupted
     run leaves no object that looks complete but is not.
 
+    A re-indexed file is written with its row, bytes, symbols, imports and
+    tables in one transaction (:func:`file_entry`), and the bytes no file has
+    any more are dropped, so after the run the store holds every tracked file
+    as it is staged; a file whose executable bit alone changed is not read
+    again.  A store whose ``schema`` meta is before
+    :data:`~kiss.agents.seas.git_extract_knowledge.git_knowledge_store.SCHEMA_VERSION`
+    is filled from every file; one whose ``schema`` is after it is refused and left
+    as it is.
+
     One run at a time per store, across processes (the tool, the daily job and
     every worktree of a repository share one store): the caller holds
     :func:`index_lock` on *store*, from before the call until what it tells of the
@@ -1422,22 +2363,28 @@ def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
     that held blocks of both checkouts, which no later run repaired.
 
     Args:
-        repo: Root of a local checkout (:func:`resolve_repo`).
+        repo: Root of a local checkout (:func:`resolve_source`).
         store: The repository's block store.
 
     Raises:
         KnowledgeError: When the repository has no commits, git fails, the repository
-            keeps moving, or a sync holds the checkout of a URL for
-            :data:`GIT_TIMEOUT` seconds.
+            keeps moving, a sync holds the checkout of a URL for
+            :data:`GIT_TIMEOUT` seconds, or a newer version of this code wrote *store*.
     """
+    store.check_schema()  # not in the constructor alone: the caller waited for the lock
     started = time.monotonic()
     stamp = now_iso()
     state, all_shas, on_head, authors_log = _snapshot(repo)
     head, files, shallow = state.head, state.files, state.shallow
     # Cleared by the run's last write.  A run that failed or died between a delete and
     # the blocks written in its place left the store without them under the HEAD of the
-    # run before, and the lookups answered from it as from a whole index.
-    store.set_meta(unfinished=stamp)
+    # run before, and the lookups answered from it as from a whole index.  The first
+    # write names the source too: a store that says nothing of it may be any path's
+    # (:func:`_stores`), and a first run that died left one.  It names the URL as cloned
+    # with it, by which :func:`find_store` knows the checkout of a URL: written last, a
+    # run that died in the directory that another URL's checkout had held left that
+    # URL's name on a store of this one's files.
+    store.set_meta(unfinished=stamp, repo=str(repo), kind="git", origin=_cloned_from(repo) or "")
     store.delete_orphans()  # what a run that died left of files and commits now gone
     stored = {key[len("commit:"):] for key in store.keys("commit")}
     # One commit in common means the same repository (a shallow clone shares
@@ -1453,8 +2400,14 @@ def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
     previous = store.get_meta("head")
     mode = "incremental" if same_repo else "full"
     known = store.file_shas()
-    changed = {path for path, blob in files.items() if known.get(path) != blob}
-    removed = sorted(path for path in known if path not in files)
+    rows = {row.path: row for row in store.file_rows()}
+    refill = store.get_meta("schema") != SCHEMA_VERSION
+    changed = {
+        path for path, blob in files.items()
+        if refill or known.get(path) != blob
+        or _row_differs(rows.get(path), blob, state.modes[path])
+    }
+    removed = sorted(path for path in known.keys() | rows.keys() if path not in files)
 
     # A commit that stopped being a boundary got its parents, and one that became
     # one is a root from now on (no parents, a patch against nothing): both are
@@ -1470,14 +2423,33 @@ def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
     store.delete_shas(stale)
 
     last_touch: dict[str, tuple[str, str]] = {}
+    brought: dict[str, tuple[str, str]] = {}
     subjects: list[str] = []
     new = [sha for sha in all_shas if sha not in stored or sha in reshaped]
-    store.upsert(history_blocks(iter_commits(repo, new), on_head, last_touch, subjects), stamp)
+    # The merges of the commits that tell a file's last commit: the ones this run reads
+    # and, where the store is filled anew, the stored ones of HEAD's history too.
+    merged = merge_changes(repo, [sha for sha in (all_shas if refill else new) if sha in on_head])
+    store.upsert(
+        history_blocks(iter_commits(repo, new), on_head, last_touch, subjects, merged, brought),
+        stamp,
+    )
     refresh_decorations(store, _decorations(state.tips), stamp)
+    # Not before: a file that lost a commit has lost its block, the commits that are gone
+    # tell nothing any more and the new ones are stored.
+    kept = (
+        _kept_touches(repo, store, files, rows, state.modes, all_shas, on_head, merged)
+        if refill and known else {}
+    )
+    fresh = changed - kept.keys()  # the files that are not what the store held of them
+    # The last commit of a file is the newest commit of HEAD's history that changed
+    # it; a merge counts only for the files it changed itself (:func:`merge_changes`).
     # Per-file ``git log -1`` lookups, at most MAX_LAST_TOUCH_LOOKUPS per run,
     # for the files whose "last commit" the new-commit stream cannot settle:
     # changed files it did not attribute (a checkout of another branch
-    # changes files without any new commit); files it attributed to a commit
+    # changes files without any new commit; a new merge took the file over
+    # from a branch whose commits a run before had stored as those of
+    # another ref, and is the file's provisional last commit, *brought*,
+    # until the lookup has answered); files it attributed to a commit
     # that is OLDER than the previous run's HEAD (history revealed by
     # ``fetch --unshallow`` or a re-indexed former boundary commit — the
     # newest commit touching the file may be one indexed long ago) or than
@@ -1491,7 +2463,12 @@ def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
     # ``pending_touch`` meta and drained by the next runs.  The meta holds
     # every path of the queue until the run's last write: stored without
     # the paths looked up before their blocks were written again, it lost
-    # them to a run that died in between.
+    # them to a run that died in between.  A run that fills a store of another
+    # schema writes every file again; the ones the store held as they are
+    # (*kept*) are no changed files here, and each tells the last commit that
+    # the stored history gives it by the same rule (:func:`_kept_touches`).
+    # One that a lookup of this run answers for counts as changed and tells
+    # what the lookup found.
     old_history = (
         set(run_git(repo, "rev-list", previous, check=False).split())
         if previous and mode == "incremental" else set()
@@ -1500,19 +2477,35 @@ def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
     doubtful |= store.paths_of_shas(_resumed(all_shas, set(new), on_head - old_history))
     moved = store.paths_of_shas(old_history ^ on_head) if old_history else set()
     queue = list(dict.fromkeys(
-        [path for path in sorted(changed) if path not in last_touch or path in doubtful]
-        + [path for path in sorted(last_touch) if path in files and path not in changed]
+        [path for path in sorted(fresh) if path not in last_touch or path in doubtful]
+        + [
+            path for path in sorted(last_touch.keys() | brought.keys())
+            if path in files and path not in fresh
+        ]
         + [path for path in sorted(moved) if path in files and path not in last_touch]
         + [path for path in pending_touches(store) if path in files],
     ))
     store.set_meta(pending_touch=json.dumps(queue))
     for path in queue[:MAX_LAST_TOUCH_LOOKUPS]:
-        touch = last_touch_of(repo, path, head)
+        touch = last_touch_of(repo, state.names.get(path, path), head)
         if touch:
             last_touch[path] = touch
             changed.add(path)  # a no-op for a path already changed
-    store.delete_paths(removed + sorted(changed))
-    store.upsert(indexed_file_blocks(repo, sorted(changed), files, last_touch), stamp)
+            kept.pop(path, None)
+    store.delete_files(removed)
+    store.set_stats({
+        path: (mode, 0) for path, mode in state.modes.items()
+        if path not in changed and rows[path].mode != mode  # the executable bit alone
+    })
+    # No search finds the old lines of a changed file while the new are read.  A file kept
+    # as it was keeps its blocks until its entry replaces them: a run that dies before
+    # leaves the next one a file that the store holds as it is.
+    store.delete_paths(sorted(changed - kept.keys()))
+    store.put_files(
+        file_entries(repo, sorted(changed), files, state.modes, brought | last_touch | kept),
+        stamp,
+    )
+    store.drop_unreferenced_blobs()
 
     for kind in ("tag", "branch", "author", "dir"):
         store.delete(kind=kind)
@@ -1520,21 +2513,18 @@ def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
     store.upsert(refs, stamp)
     authors, commit_count, first, last = author_blocks(authors_log)
     store.upsert(authors, stamp)
-    store.upsert(dir_blocks(files, readme_heads(repo, files)), stamp)
+    store.upsert(dir_blocks(files, readme_heads(store, files)), stamp)
 
-    languages = Counter(language_of(path) or "other" for path in files)
-    top_dirs = Counter(path.split("/", 1)[0] if "/" in path else "." for path in files)
     tags = [block.key[len("tag:"):] for block in refs if block.kind == "tag"]
-    languages_sorted = dict(languages.most_common())
-    dirs_sorted = top_dirs.most_common()
+    languages_sorted, dirs_sorted = tree_stats(files)
     store.upsert([repo_block(
         repo, head, state.branch, files, languages_sorted, dirs_sorted, commit_count,
         len(on_head), first, last, tags, len(authors),
     )], stamp)
     store.set_meta(
-        head=head, indexed_at=stamp, repo=str(repo), previous_head=previous, mode=mode,
+        head=head, indexed_at=stamp, previous_head=previous, mode=mode,
         shallow=" ".join(sorted(shallow)), unfinished="",
-        pending_touch=json.dumps(queue[MAX_LAST_TOUCH_LOOKUPS:]),
+        pending_touch=json.dumps(queue[MAX_LAST_TOUCH_LOOKUPS:]), schema=SCHEMA_VERSION,
     )
     slug, memory_dir = memory_location(repo)
     return IndexReport(
@@ -1542,27 +2532,125 @@ def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
         mode=mode, head=head, previous_head=previous,
         seconds=round(time.monotonic() - started, 1), counts=store.counts(),
         files_total=len(files), files_indexed=len(changed), files_removed=len(removed),
-        changed_paths=sorted(changed), commits_indexed=len(subjects),
+        changed_paths=sorted(changed - kept.keys()), commits_indexed=len(subjects),
         commits_removed=len(stale), new_commits=subjects, languages=languages_sorted,
         top_dirs=dirs_sorted, authors=[block.title for block in authors[:20]], tags=tags,
+        files_read=len(changed),
+        notes=[*([REFILL_NOTE] if refill and known else []), *unstored_notes(store)],
     )
+
+
+def _kept_touches(
+    repo: Path, store: KnowledgeStore, files: dict[str, str], rows: dict[str, FileRow],
+    modes: dict[str, str], all_shas: list[str], on_head: set[str],
+    merged: dict[str, set[str]],
+) -> dict[str, tuple[str, str]]:
+    """The last commit of every file that *store* holds as it is staged, by path, as the
+    history that *store* holds tells it: the newest commit of HEAD's history with a
+    ``change`` block of the file that changed the file itself (:func:`_changed_itself`).
+
+    A run that fills a store of another schema writes every file again, and the commits
+    it reads need not tell the last one of a file that did not change.  What the ``file``
+    block of such a file told is not kept: a store of the version that counted a merge
+    for every file it took over from a branch named the merge.  A store from before the
+    file tables holds the block and no row.  A file that no stored commit changed is
+    not among the result, and is looked up as a changed file is.  The stored ``change``
+    blocks are taken for every change of a file: a commit whose list of files alone is
+    longer than :data:`MAX_RECORD_BYTES` is stored without the ones beyond the cut, and a
+    file whose newest change is one of those is told an older commit that the store holds
+    a change of, and is looked up where it holds none.
+
+    Args:
+        repo: The repository, for the dates of the commits.
+        store: The store, once it holds every commit and before the run writes a file.
+        files: The blob of every staged path.
+        rows: The stored rows by path.
+        modes: The git file mode of every staged path.
+        all_shas: Every commit, children first.
+        on_head: The commits in HEAD's history.
+        merged: The paths that each merge of HEAD's history changed itself
+            (:func:`merge_changes`).
+    """
+    held = set()
+    for path, blob in store.file_shas().items():
+        row = rows.get(path)
+        if files.get(path) == blob and not (row and _row_differs(row, blob, modes[path])):
+            held.add(path)
+    rank = {sha: position for position, sha in enumerate(all_shas) if sha in on_head}
+    newest: dict[str, str] = {}
+    for sha, path in store.changed_paths():
+        if path not in held or sha not in rank or not _changed_itself(sha, path, merged):
+            continue
+        if path not in newest or rank[sha] < rank[newest[path]]:
+            newest[path] = sha
+    listing = run_git(
+        repo, "rev-list", "--no-walk=unsorted", "--stdin", "--format=%aI",
+        stdin="".join(f"{sha}\n" for sha in sorted(set(newest.values()))),
+    ).split()  # of each commit: "commit", its hash and its author date
+    dates = dict(zip(listing[1::3], listing[2::3]))
+    return {path: (sha, dates[sha]) for path, sha in newest.items()}
+
+
+REFILL_NOTE = (
+    "the store was written by an older version of /git_extract_knowledge: every file was "
+    "read again; \"changed files\" lists only the files that are not what the store held "
+    "of them"
+)
+"""The report line of a run that filled a store of an older schema anew."""
+
+
+def _row_differs(row: FileRow | None, blob: str, mode: str) -> bool:
+    """Whether a file must be read again: its stored *row* is not that of its staged *blob*,
+    or the file became or stopped being a symbolic link (*mode*)."""
+    return (
+        row is None or row.sha != blob
+        or (row.mode != mode and SYMLINK_MODE in (row.mode, mode))
+    )
+
+
+def unstored_notes(store: KnowledgeStore) -> list[str]:
+    """One report line per file whose bytes *store* does not hold, with the reason."""
+    return [
+        f"not stored: {row.path} ({row.reason})" for row in store.file_rows() if not row.stored
+    ]
+
+
+def index_source(source: Source, store: KnowledgeStore) -> IndexReport:
+    """Index *source* into *store*: a git repository by :func:`index_locked`, a plain
+    folder by ``git_knowledge_folder.index_folder_locked``.
+
+    The caller holds :func:`index_lock` on *store*, as for :func:`index_locked`.
+
+    Raises:
+        KnowledgeError: When the source cannot be indexed.
+    """
+    if source.kind == "folder":
+        from kiss.agents.seas.git_extract_knowledge.git_knowledge_folder import (
+            index_folder_locked,
+        )
+
+        return index_folder_locked(source.root, store)
+    return index_locked(source.root, store)
 
 
 def format_report(report: IndexReport, list_limit: int = 100) -> str:
     """Render an :class:`IndexReport` as the text the agent reads."""
+    folder = report.kind == "folder"
+    head = "snapshot" if folder else "HEAD"
     lines = [
-        f"repository: {report.repo}",
+        f"{'folder' if folder else 'repository'}: {report.repo}",
         f"memory slug: {report.slug}",
         f"memory directory: {report.memory_dir}",
         f"block store: {report.store_path}",
         f"mode: {report.mode}" + (
-            f" (previous HEAD {report.previous_head[:12]})" if report.previous_head else ""
+            f" (previous {head} {_short(report.previous_head)})" if report.previous_head else ""
         ),
-        f"HEAD: {report.head}",
+        f"{head}: {report.head}",
         f"seconds: {report.seconds}",
         "blocks: " + ", ".join(f"{kind} {count}" for kind, count in sorted(report.counts.items())),
-        f"tracked files: {report.files_total}; indexed now: {report.files_indexed}; "
-        f"removed: {report.files_removed}",
+        f"{'files' if folder else 'tracked files'}: {report.files_total}; indexed now: "
+        f"{report.files_indexed}; removed: {report.files_removed}"
+        + (f"; read now: {report.files_read}" if folder else ""),
         f"commits indexed now: {report.commits_indexed}; dropped from history: "
         f"{report.commits_removed}",
         "languages: " + ", ".join(f"{k} {v}" for k, v in report.languages.items()),
@@ -1583,4 +2671,8 @@ def format_report(report: IndexReport, list_limit: int = 100) -> str:
             "new commits (newest first):\n  " + "\n  ".join(shown)
             + (f"\n  … {more} more" if more else "")
         )
+    if report.notes:
+        shown = report.notes[:list_limit]
+        more = len(report.notes) - len(shown)
+        lines.append("notes:\n  " + "\n  ".join(shown) + (f"\n  … {more} more" if more else ""))
     return "\n".join(lines)

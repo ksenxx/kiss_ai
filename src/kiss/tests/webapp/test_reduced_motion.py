@@ -252,7 +252,7 @@ def test_the_states_of_the_microphone_and_of_a_refresh_stand_still_under_reduced
     try:
         session.page.emulate_media(reduced_motion=motion)
         session.page.click("#skills-app-btn")
-        session.page.wait_for_selector(".kapp-tab-view #meta-skills-refresh")
+        session.page.wait_for_selector("#meta-app-host #meta-skills-refresh")
         session.press("#more-btn")
         session.page.wait_for_selector("#voice-btn")
         session.wait(500)

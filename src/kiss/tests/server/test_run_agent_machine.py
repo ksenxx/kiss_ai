@@ -351,9 +351,12 @@ class TwoDaemonsCase(IsolatedAsyncioTestCase):
             vc._config_path().read_text() if vc._config_path().exists() else None,
         )
         vc.save_config(config)
+        # Neither daemon looks at its running tasks to start their first update
+        # (``updates`` here, ``_no_sweep`` below): the tests count the tabs and the
+        # history rows of what they run and script every answer of the model.
         self.remote = await asyncio.to_thread(
             start_remote_daemon, Path(self.tmpdir) / "remote-home", password="pw-remote",
-            config=config,
+            config=config, updates=False,
         )
         self.addCleanup(self.remote.stop)
         certfile = Path(self.tmpdir) / "cert.pem"
@@ -372,6 +375,7 @@ class TwoDaemonsCase(IsolatedAsyncioTestCase):
         # Registered before the start: one that fails part-way is stopped too.
         self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
+        await self._no_sweep()
         self.reader, self.writer = await open_local_connection(self.server)
         self.addCleanup(self.writer.close)
         await self._send({
@@ -385,6 +389,24 @@ class TwoDaemonsCase(IsolatedAsyncioTestCase):
             if m.get("type") == "machines" and m.get("action") == "add"
         )
         self.assertEqual(added["error"], "")
+
+    async def _no_sweep(self) -> None:
+        """Stop the local daemon's own look at its tasks, which starts the first update of each.
+
+        The look comes 30 s after the daemon started and every 30 s from then on, and
+        the update of a task is a sub-task of it (``/eta``): one more ``new_tab`` under
+        the caller's tab, whose calls take answers of the script that the caller and its
+        sub-agents are then short of.  Only a run that a loaded machine kept going until
+        the look met it (``/sync`` with its two sub-tasks on Windows, run 2026-12-28:
+        three tabs for two).  The box is started without its look (``updates=False``):
+        that one leaves out the sub-task of a caller, but not a task which a test runs
+        on the box at the top level, whose update is one more row of the box's history.
+        """
+        sweeper = self.server._task_eta_sweep_task
+        assert sweeper is not None
+        sweeper.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await sweeper
 
     async def _send(self, cmd: dict[str, Any]) -> None:
         await _write(self.writer, cmd)
@@ -1113,6 +1135,45 @@ def test_a_two_daemons_test_leaves_the_machine_state_as_found() -> None:
         assert _machine_state() == before
     finally:
         _restore_machine_state(*found)
+
+
+def test_a_two_daemons_test_is_not_met_by_a_daemons_look_at_its_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither daemon of a :class:`TwoDaemonsCase` starts an update of what a test runs.
+
+    Each looks at its running tasks every 30 s and starts the first
+    update of every top-level one: a task of its own (``/eta``) under
+    the tab of the task it is about, which asks the model.  A run that a
+    loaded machine kept going until that look had three tabs for its two
+    sub-agents, and one answer of its script went to the update
+    (``/sync`` on Windows, run 2026-12-28).  Here the local daemon's
+    look would come every 50 ms, ten times while the sub-agent's answer
+    is held; the box, a process of its own, is started without one.
+    """
+    from kiss.server import web_server
+
+    class _Delegates(TwoDaemonsCase):
+        async def test_one_tab_and_the_scripted_answers(self) -> None:
+            tab = "tab-looked-at"
+            _DelegatingModel.script = [
+                _run_agent(task=CHILD_TASK, machine="box"),
+                _finish(CHILD_SUMMARY, pause=0.5),
+                _finish(PARENT_SUMMARY),
+            ]
+            seen, _ = await self._delegate(tab)
+            opened = [
+                m["task_id"] for m in seen
+                if m["type"] == "new_tab" and m["parent_tab_id"] == tab
+            ]
+            self.assertEqual(len(opened), 1, f"the tabs under the caller's: {opened}")
+            self.assertEqual(_DelegatingModel.calls, 3, "an answer went to no task of the test")
+            self.assertIn("--no-updates", self.remote.process.args)
+
+    monkeypatch.setattr(web_server, "_TASK_ETA_SWEEP_S", 0.05)
+    result = unittest.TestResult()
+    _Delegates("test_one_tab_and_the_scripted_answers").run(result)
+    assert result.errors + result.failures == []
 
 
 def _listening(port: int) -> bool:

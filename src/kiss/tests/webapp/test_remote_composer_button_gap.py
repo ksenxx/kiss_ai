@@ -536,6 +536,13 @@ def _open_window(
             page.wait_for_selector("body.remote-mobile #input-drawer-btn")
             assert not page.locator("#task-input").is_visible()
             page.tap("#input-drawer-btn")
+            # The composer takes its room in steps (main.js moveRow), and
+            # the transcript's corner is where it stays only once it has:
+            # touched before, the touch fell 68 to 134px lower, on the
+            # switcher, the composer's edge or, in 3 loads of 48, New chat,
+            # which gives the text field the focus that fades the switcher.
+            page.wait_for_selector("#input-area:not(.drawer-collapsed)")
+            page.wait_for_function(_COMPOSER_AT_REST_JS)
             _touch_the_transcript(page)
         page.wait_for_selector("#task-input", state="visible", timeout=30000)
         page.wait_for_function(_MODEL_BUTTON_SEEN_JS, timeout=30000)

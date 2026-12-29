@@ -1513,7 +1513,9 @@ attachment for a model that cannot see — is attributed the same way,
 keyed per call, so a retry or a stop never
 bills one twice and a session hand-off carries the record along, and
 a helper call that ends after its run billed for the last time (a
-picture still being described when a forced Stop abandoned the call)
+picture still being described when a forced Stop abandoned the call or,
+since 2026-12-27, an OpenRouter generation record fetched in the
+background after a stream was cut before reporting usage)
 is charged to the run's task all the same, once per key, through the
 run's `late_helper_charge_hook`
 (`SorcarAgent._charge_late_helper_call`); a
@@ -2818,7 +2820,14 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   Chrome opens a web page nowhere and leaves the link to the user
   (`HAND_OVER`), who is signed in in the browser they look from; a
   sign-in that ends on a redirect to this machine's loopback, or a
-  `file` page, goes to the Browser tab instead.  The tool's result
+  `file` page, goes to the Browser tab instead.  Inside a
+  `browser_handoff.no_pages()` context (backed by a `ContextVar`, so
+  nested blocks stay suppressed until the outermost exits),
+  `open_for_user` answers `NOT_OPENED` without opening any browser or
+  tab and without recording the page as opened (`_recent`), so the
+  same page still opens for whoever signs in next; code that calls a
+  connector's sign-in tool with nobody there to sign in (a sync in the
+  background) runs it inside such a block.  The tool's result
   says where the page is and what to do there
   (`browser_handoff_note`): in the user's Chrome (with
   `use_my_chrome`) and in the Browser tab the agent works the page
@@ -3358,7 +3367,15 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   daemon (a popup followed just before is found by the target id
   recorded at adoption, `BrowserTabService.tab_for_target`) and the
   next call starts a new driver that reconnects to the daemon's
-  browser and opens a new tab (`_attach_live`).  A driver that is
+  browser and opens a new tab (`_attach_live`).  On Windows, since
+  12-26, a driver that the tool itself killed counts as dead from the
+  kill on regardless of what its event loop has seen
+  (`web_use_tool._KILLED_DRIVERS`, filled by `_kill_with_descendants`
+  after ending the driver's descendants and read by
+  `_driver_is_dead`), because the driver can answer the killed call
+  with its browser's death before the loop sees the driver exit, so
+  the next call used to launch its browser on the dying driver.  A
+  driver that is
   alive but no longer answers is bounded the same way: the page reads
   whose `timeout` only the driver enforces (`wait_for_function`,
   `aria_snapshot`, `inner_text`) get the loop's own deadline a round
@@ -3377,7 +3394,30 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   waiting for good, and a start that does not return, by that failure
   or by a Stop, which is held until the start has ended, ends the
   driver it spawned with the start's event loop
-  (`WebUseTool._start_playwright`, `_end_start`).  Every other request
+  (`WebUseTool._start_playwright`, `_end_start`).  The event loop of a
+  driver ended by `_end_start` or whose `stop()` failed
+  (`_stop_playwright` kills and reaps the driver and calls
+  `_close_stopped_loop`) is closed by `web_use_tool._close_loop` only
+  when it is neither running nor already closed (a running loop in
+  `_end_start` goes to `_stop_playwright`, and `_close_stopped_loop`
+  skips a running or closed loop instead of running
+  `connection.cleanup()`, cancelling tasks and closing it).  It runs a
+  plain `loop.close()` on macOS and Linux; on Windows, since 12-26,
+  `_forget_finished_operations` first unregisters non-pending
+  `_OverlappedFuture` operations of the loop's proactor and calls
+  `proactor._poll(0)` (a Stop raised in `select` as
+  `GetQueuedCompletionStatus` returned took the pipe read's completion
+  report with it, and the completion port reports nothing twice, so
+  `loop.close()` waited for good), and a loop that is neither the
+  exact class `asyncio.SelectorEventLoop` (`type(loop) is`, not a
+  subclass) nor a proactor loop with the expected private layout
+  (`_proactor`, callable `_unregister`, `_cache`, `_OverlappedFuture`,
+  `_poll`) is left open with a warning (`The event loop of a stopped
+  Playwright driver is neither asyncio's selector loop nor a proactor
+  loop laid out as expected: it is left open`) and a permanent
+  reference (`Py_IncRef`) so its memory and handles stay until process
+  exit rather than blocking.
+  Every other request
   the tool waits on, the launch, a new tab, a navigation, a click, a
   screenshot, a pause, is ended on the tool's side a round trip after
   the timeout the driver was given with it (`WebUseTool._driver_call`):
@@ -3414,12 +3454,32 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   signal and refuses a pid it cannot verify; on Linux the signals go
   through a pidfd opened before the first check, and on Windows a
   handle on the browser (`processes.pin_process`) keeps its pid from
-  being reused, and once the browser is killed its descendants are
-  ended in the same step (`processes.end_pinned_descendants`: only a
-  process that records the browser's pid as its parent and started no
-  earlier than it, each held open while it is checked), since Windows
+  being reused; with a pinned handle, each attempted signal also sweeps
+  the browser's descendants (`processes.end_pinned_descendants`:
+  recursively sweeps every process recording a pinned parent's pid
+  that started no earlier than that parent, requiring a known parent
+  creation time, terminating each matched descendant and holding its
+  handle open as a parent for further matches, repeating snapshots
+  until none are added or `_DESCENDANT_SWEEP_SECONDS`, 5 s, elapses),
+  even when the browser exited between the identity check and the
+  signal (no sweep runs if the browser is already dead at `_pid_alive`
+  or its identity is unavailable before the signal), since Windows
   ends no child with its parent and a killed Chromium used to leave
-  its renderer, GPU and utility processes running.
+  its renderer, GPU and utility processes running.  A throwaway
+  profile (sub-agents: a `kiss_web_profile_…` directory made in
+  `self._tmp_dir`, by default the system temp dir, on the first
+  launch) is deleted by `WebUseTool.close` (`_rmtree_logged`, logging
+  a warning if removal fails or leaves the directory behind); on
+  Windows, since 12-26, `web_use_tool._rmtree_when_free` retries any
+  `OSError` other than `FileNotFoundError` every 0.05 s for up to 5 s
+  (`_PROFILE_FREE_SECS`) while a killed browser's processes finish
+  closing open files (Windows deletes no open file, so an ended
+  browser used to leave the profile behind; on macOS and Linux one try
+  runs), refusing removal if the initial `os.lstat` fails or returns
+  no file id (`st_ino == 0`) and checking via `os.path.samestat`
+  before each `shutil.rmtree` try that the path is still the original
+  directory (stopping as gone if replaced, though a replacement
+  between the check and `shutil.rmtree` is not seen).
   An iframe of another site, whose renderer is not the page's own, no
   longer costs the browser when its script never returns: each move
   of the pointer's curved path gets a round trip to be acknowledged
@@ -3488,8 +3548,27 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   more), holds a page still without those vectors is ranked by page
   embedding alone, and when the selected memories differ in that, all
   of them are searched again by page embedding, whose scores are lower
-  than the ones made with a statement and do not compare with them.  `True`
-  enables, `False` disables,
+  than the ones made with a statement and do not compare with them.
+  A search ranked with statements has a second stage, on by default
+  (`memoryfield.rerank`, `memoryfield.tools.rerank_hits`): a
+  cross-encoder hosted by OpenRouter (`rerank.RERANK_MODEL`,
+  `mongodb/rerank-3`) reads the query beside each of the 30 best
+  merged hits (`RERANK_POOL`), a hit shown by its page's title and
+  the page's four statements nearest to the query, in one request,
+  and those hits are reordered by their first-stage scores and the
+  model's relevances together before the cut to `k`.  The stage needs
+  an `OPENROUTER_API_KEY`: without one a search is the first stage
+  alone.  The `memory_rerank` key of `config.json` (default `true`)
+  switches it off, and a non-empty `KISS_MEMORY_RERANK` environment
+  variable overrides the key for one process (`0`, `false`, `no` and
+  `off` switch the stage off, anything else on;
+  `rerank.default_reranker`).  A request that fails, takes more than
+  4 s (`RERANK_TIMEOUT_SECONDS`) or does not return one finite
+  relevance per hit leaves the hits in their first-stage order, with
+  a warning in the log.  The request is not charged to the task's
+  budget; on the development questions of four public benchmarks the
+  stage cost $0.000336 and took 0.29 s per search (medians).  As for
+  `use_memory` itself: `True` enables, `False` disables,
   `None` falls back to the "Use persistent memory" setting of the
   project the run's chat is in, when that project sets one, else to
   the daemon's configured default (the settings
@@ -3886,8 +3965,11 @@ Per `KISSAgent.run()`'s contract:
   long-lived cache writes — 1-hour on Claude and 12-hour on direct
   OpenAI GPT-5.6+, `cost`, `stop_reason`, and since 12-20 `provider`,
   the upstream provider OpenRouter served the call from, when the
-  response names one), the `step`, and the run's
-  `budget_used` / `total_tokens_used` so far.  Returns `ALLOW` to act
+  response names one), the `step`, the run's
+  `budget_used` / `total_tokens_used` so far, and since 12-27 `model`,
+  the name of the model that produced the reply (the agent's
+  `model_name` at the call: the reply's tool calls are that model's,
+  also when one of them is a `set_model`).  Returns `ALLOW` to act
   on the reply or `end_run(result)` to end the run (none of the
   reply's tool calls run); a `refuse(...)` here is a broken SEA.  The
   `BaseSea` method allows every reply and reads its `step` into
@@ -5242,23 +5324,35 @@ SEA's own `tool_call_hook` need not restate:
   after the cancel (`useful_tools._run_in_context`), each reported
   with that line.  The
   host `Bash` runs its command with bash itself wherever one is found
-  (`useful_tools._BASH`, `_popen_kwargs`: `shell=True` would run
+  (`useful_tools._BASH`, from `processes.find_bash`: on Windows, the
+  first `bash` that `shutil.which` finds if it is outside `System32`,
+  otherwise a Git for Windows install path if one exists, so usually
+  Git Bash; `_popen_kwargs`: `shell=True` would run
   `/bin/sh`, dash on Debian, which expands no braces and has no
-  arrays); a host without bash gets the platform shell, Windows
-  without Git Bash PowerShell.  On Windows the command reaches Git
-  Bash in the environment variable `KISS_BASH_COMMAND` since 12-20
-  and no longer as the argument of `bash -c`, which Git Bash's MSYS
-  runtime cut at 8,186 characters, so bash ran the start of a longer
-  command and dropped the rest: the script `bash -c` gets instead
-  `eval`s an `unset` of the variable followed by its text
-  (`_RUN_BASH_COMMAND_ENV`; no shell variable takes a copy, which a
-  bash that inherits `allexport` would export), so the command and the
-  programs it starts do not find the text in their environment.  A foreground
-  command, a background job and the probe that reads what a `sleep`
-  word means in the command's shell all start this way
-  (`useful_tools._for_whoever`, the one place `UsefulTools._spawn`,
-  `_spawn_job` and `_host_sleep_probe` take their arguments and
-  environment from).
+  arrays); a host without bash gets the platform shell, or PowerShell
+  on Windows.  On Windows the command reaches that bash in the
+  environment variable `KISS_BASH_COMMAND` since 12-21 and no longer
+  as the argument of `bash -c`, which Git Bash's MSYS runtime cut at
+  8,186 characters (so bash ran the start of a longer command and
+  dropped the rest) and stripped of one backslash out of every two:
+  the script `bash -c` gets instead `eval`s an `unset` of the
+  variable followed by its text (`_RUN_BASH_COMMAND_ENV`; no shell
+  variable takes a copy, which a bash that inherits `allexport` would
+  export), so the command and the programs it starts do not find the
+  text in their environment.  A foreground command, a background job
+  and the probe that reads what a `sleep` word means in the command's
+  shell all start this way (`useful_tools._for_whoever`, the one
+  place `UsefulTools._spawn`, `_spawn_job` and `_host_sleep_probe`
+  take their arguments and environment from); the move into
+  `KISS_BASH_COMMAND` happens in `useful_tools._with_env` (on Windows
+  whenever the selected bash is used, `args[:2] == [_BASH, "-c"]`;
+  otherwise, including Windows falling back to PowerShell when no
+  bash is found, it only attaches the environment), which
+  `_for_whoever` calls for the owner's command and, since 12-26,
+  `cron_agent._run_command_job` also uses so scheduled command jobs
+  on Windows reach the selected bash in `KISS_BASH_COMMAND` too when
+  bash is found, keeping their backslashes and everything past 8,186
+  characters.
 - **Polling in one call.**  `Bash(command, until="<regex>",
   poll_seconds=5, timeout_seconds=N)` re-runs a cheap read-only
   command (`grep DONE build.log; tail -3 build.log`) every
@@ -5482,9 +5576,19 @@ SEA's own `tool_call_hook` need not restate:
   them, `git_worktree._REPO_SCOPED_GIT_ENV`, so a daemon started with
   them set still snapshots and restores that tree and no other) as a
   git tree object, written through a
-  private copy of the index (`copy2`, so the copy keeps the real
-  index's mtime and git's "racy git" re-read still catches a
-  same-size rewrite made in the second the index was written) so
+  private copy of the index (`_copy_with_mtime`, so the copy keeps the
+  real index's mtime from the same open and git's "racy git" re-read
+  still catches a same-size rewrite made in the second the index was
+  written; git's stdin, stdout and stderr pass through temporary files
+  so the wait can check Stops every 0.2 s without a pipe filling up,
+  and since 12-26 a git command run with a private index creates those
+  files beside that index in `_private_index`'s `kiss-index-…`
+  directory — in the git directory, or in the temp dir when the git
+  directory takes no new directory and the temp dir is outside the
+  working tree (raising `CheckpointError` otherwise),
+  `checkpoints._git` — because on Windows a temporary file has a name
+  and with the temp dir inside the working tree a snapshot's `git add`
+  recorded them so no rollback to it was confirmed) so
   `HEAD`, the branch, the real index and
   the stash are untouched: untracked files are included (`git add
   --all` on the private index), untracked ignored files are not,
@@ -5534,7 +5638,15 @@ SEA's own `tool_call_hook` need not restate:
   file deleted the same way and is written by git where nothing is,
   `checkpoints._replace`),
   deletes the non-ignored files added since along with the directories
-  that leaves empty, and lists both with counts, the first 10 paths
+  that leaves empty — never removing the work dir or, since 12-26, the
+  temp dir (`tempfile.gettempdir()`, `checkpoints.apply_restore`,
+  `_delete`), which can sit inside the working tree and is still where
+  a git command without a private index makes its input/output files,
+  starting with `rev-parse --absolute-git-dir` right after the
+  deletions when files are to be rewritten, or the next ref update or
+  checkpoint call otherwise (removing it failed a rewrite restore with
+  its files untouched and broke every later checkpoint) — and
+  lists both with counts, the first 10 paths
   each (`Rolled <root> back to checkpoint 'x': rewrote 2 files (a.py,
   b.py); deleted 1 file (c.py). The replaced state is checkpoint
   'before-rollback'`); it refuses an unknown name (listing the known
@@ -5783,7 +5895,42 @@ so its text and any tool-call arguments may be incomplete.`, as a
 Responses stream without its `response.completed` event does,
 rather than letting the partial text become the turn; the usage
 already seen is kept for the agent's partial-usage drain
-(`take_partial_usage_response`).  The other transports refuse the
+(`take_partial_usage_response`).  Since 2026-12-27 an OpenRouter
+stream cut before usage arrives is billed from OpenRouter's generation
+record: both OpenAI-compatible transports (`OpenAICompatibleModel` on
+Chat Completions and `OpenAICompatibleModel2` on Responses, sharing
+`_helper_ledger` via `delegate._helper_ledger = self._helper_ledger`
+when Chat Completions delegates to Responses) save the generation id
+on `_note_open_generation` as soon as a chunk or `response.created`
+event carries one (when `model_name` starts with `openrouter/` or
+`_base_url_is_openrouter()` is true), storing `(generation, ledger,
+<base_url>/generation, api_key, model_name)`, and clear it on usage in
+Chat Completions, or in Responses on every `response.completed` (even
+without usage) and on a `response.failed`, `error` or
+`response.incomplete` event carrying usage.  When a stream ends with an
+open generation still saved (for instance EOF/`[DONE]`, Stop after an
+id arrived, stall, transport error or a complete Chat Completions
+answer whose trailing usage chunk was lost), `_bill_open_generation` —
+called by `take_partial_usage_response` (including draining a Responses
+delegate on error), at the end of a Chat Completions stream, before
+opening a new Chat Completions stream or blocking request, and at the
+start of consuming an already-open Responses stream before its first
+event so an undrained cut stream is not overwritten — starts daemon
+thread `openrouter-generation-record` (`_credit_generation_record`) so
+neither Stop nor retries wait.  That thread queries `GET
+<base_url>/generation?id=<generation>` (`Authorization: Bearer
+<api_key>`, 10 s timeout) after each wait in `generation_record_waits`
+`(2.0, 4.0, 8.0, 16.0, 32.0)` s, retrying on `httpx2.HTTPError`, HTTP
+404 or status `>= 429` and stopping on any other non-200 status; on
+200 it reads `data`, rejects a mismatched `id` when present, passes
+`total_cost`,
+`is_byok` and `upstream_inference_cost` through
+`model.openrouter_reported_cost`, sums non-negative
+`native_tokens_prompt` and `native_tokens_completion` (missing/null as
+0) and credits the run's model name to the saved `_HelperLedger` under
+key `generation` via `_credit_helper_usage` (logging `No record of
+OpenRouter generation <id>: a stream that ended early is not billed`
+when no usable record arrives).  The other transports refuse the
 same cut: an Anthropic stream whose body ends before its
 `message_stop` event raises a `KISSError`, `Anthropic stream ended
 without a message_stop event, so its text and any tool-call
@@ -5833,8 +5980,12 @@ clock, since a reasoning turn may legitimately send nothing for
 minutes, but it is still stoppable: the SDK call runs on a worker
 thread while the task's stop event is watched, and a Stop shuts the
 pending socket and drops the client so the SDK does not re-send the
-request (`OpenAICompatibleBase._blocking_request`; a reply that
-arrived anyway is billed as a rejected response; the client's one
+request (`OpenAICompatibleBase._blocking_request`; since 2026-12-27 it
+first calls `_bill_open_generation` to schedule the background lookup
+for any earlier undrained cut OpenRouter stream, crediting any
+recovered charge to its own conversation without delaying the new
+request; a reply that arrived anyway is billed as a rejected
+response; the client's one
 silent retry, `_MAX_RETRIES`, kept for a transient 429/5xx or
 connect failure, also re-sends a request whose headers never came,
 so a provider that never answers is reported after two header
@@ -5964,7 +6115,7 @@ fallback when it is of another family, else the strongest configured
 model of another family among `SECOND_OPINION_MODELS` — whose last
 entry, the bare `bedrock/`, stands for the registry's default Bedrock
 model (`registered_bedrock_model`: a Bedrock id of
-`claude-opus-5-5-medium` when one is registered, else the entry of
+`claude-opus-5-6-high` when one is registered, else the entry of
 the highest output price) and for the
 strongest registered Bedrock model of the other family Bedrock
 serves, ranked by list price, so that a caller of the default's
@@ -6052,7 +6203,14 @@ still hear) in one non-agentic call, the description
 replaces the attachment in the tool message (a missing vision model
 or a failed call becomes a line saying why there is no picture), and
 the spend is credited to the run's model as *helper usage*
-(`Model.helper_usage`, a running total credited once per call key,
+(`Model.helper_usage` — which since 2026-12-27 also receives a second
+source, the OpenRouter `/generation` record fetched by
+`OpenAICompatibleBase._credit_generation_record` for a stream cut
+before its usage arrived, keyed by the generation id and credited to
+the conversation's `_HelperLedger` under the run's model name,
+including through `delegate._helper_ledger = self._helper_ledger` when
+Chat Completions delegates to `OpenAICompatibleModel2` — a running
+total credited once per call key,
 of which the agent bills only the part above its mark, so an
 interrupted call is neither billed twice nor lost; the total is kept
 per conversation, `model._HelperLedger`, and a call credits the
@@ -6270,7 +6428,28 @@ forwards its arguments and inherited environment on to the cloned root
 the local clone's `install.sh` is missing (such as a customer install
 whose clone was deleted), Update falls back to the public curl
 bootstrap (`_bootstrap_install_url`), which re-clones and hands over to
-`install.sh`.  A development checkout's own `.venv` (`git clone`, then
+`install.sh`.  Since 2026-12-27, that fallback is refused when
+`_find_install_script` finds no `install.sh` in `$HOME/.kiss/kiss_ai`, the
+app has the private package, and the bootstrap URL is the default one
+(`web_server._public_update_only`; setting `$KISS_UPDATE_BOOTSTRAP_URL`
+to another URL lifts the refusal): Update installs nothing because the
+public release has no private package and its installer deletes the
+installed one.  `_handle_run_update` answers `runUpdate` on the asking
+connection with one `error` event carrying `done: true` and
+`ENTERPRISE_UPDATE_REFUSED` (`This machine has the enterprise version
+of KISS Sorcar. The public update would replace it with the free
+version, without the enterprise apps and the sign-in with Google or
+Okta, so nothing was installed. Updates come from whoever set this
+machine up.`, where `KISS Sorcar` is `kiss.core.brand.PRODUCT_NAME`),
+spawns no installer, writes no `update.log`, and lowers the update
+barrier so new tasks are admitted again.  On such a machine the update
+check does not offer an update either: `_broadcast_update_available`
+sends `available: false` in its `update_available` event whatever
+version PyPI reports, so the web app shows no update notice and no
+badge on the Settings **Update** button; a machine with the private
+package whose `$HOME/.kiss/kiss_ai` holds `install.sh`, or a machine
+without the private package, updates as before.  A development
+checkout's own `.venv` (`git clone`, then
 `./install.sh --dev`) that is on a Python line outside `APP_PYTHON_RANGE`
 is built anew in the same run, once the app's environment is built
 (`rebuild_checkout_venv`; a checkout inside a state directory, a
@@ -6297,11 +6476,21 @@ which file `kiss-web` is registered from (`kiss_web_service_file` /
 `daemon-reload` on Linux); when that file is not this `$HOME`'s plist
 or unit (checked with `=` and `-ef` for symlinked paths), it warns and
 leaves the service alone so an install run under another `$HOME`
-cannot stop the account's running daemon.  For compiled installs,
-`COMPILE_KEEP_SOURCE` retains `src/kiss/agents/sorcar/db_files.py`
-alongside `sync_db.py`, `chat_summary.py`, `history_columns.py` and
-`carry_over_tables.py` so `kiss.scripts.sync_db` can ship all four
-helper modules' source to remote peers.
+cannot stop the account's running daemon.  For developer installs
+(`--dev`), `COMPILE_KEEP_SOURCE` retains
+`src/kiss/agents/sorcar/db_files.py` alongside `sync_db.py`,
+`chat_summary.py`, `history_columns.py` and `carry_over_tables.py` so
+`kiss.scripts.sync_db` can ship all four helper modules' source to
+remote peers, and since 2026-12-27 starts with the entries of
+`CUSTOMER_KEEP_SOURCE`.  A customer install keeps as source only
+`CUSTOMER_KEEP_SOURCE` (`keep_source`), which every install keeps:
+`src/kiss/core/_version.py` (read as text by the web app's version
+check and by hatchling) and, since 2026-12-27 where the app has the
+private package, three files of that package (two programs it starts
+by their `.py` path, and the check that the SDLC app writes into a
+project's repository as text); there, every other `.py` file of the
+private package is byte-compiled and deleted like the rest of the
+library (`compile_app_library`).
 
 ### Refusals and session hand-off
 
@@ -6968,7 +7157,7 @@ without `use_responses_api` with `xhigh` at most, so a model that
 loses the flag loses its `-max` alias.  The
 OpenRouter OpenAI slugs are not probed, since OpenRouter answers 200
 at every level and runs the highest the model takes:
-`_sync_openrouter_openai_thinking` gives a slug that is new this run
+`_sync_openrouter_listed_thinking` gives a slug that is new this run
 or already has a ladder the highest level of its scale that the
 listing names for it (`reasoning.supported_efforts`, kept as
 `efforts` by `fetch_openrouter` when it is a list), so such a slug
@@ -6978,7 +7167,16 @@ Where the listing carries no such list for the slug, a new slug gets
 no ladder and an existing one keeps its level, `xhigh` at most.  An
 existing slug without a ladder is given none whatever is listed, and
 a slug missing from the listing is left as it is, a `-max` alias
-included.  A GPT id on Bedrock keeps the four-level scale (`max`
+included.  Three more OpenRouter-only families get their ladder from
+the listing in the same way, each on its own scale
+(`_OPENROUTER_LISTED_LADDERS`, 2026-12-27): DeepSeek V4.1 Flash
+(`low`, `high`, `max`), Meta's Muse Ember (`low` to `max`) and
+Tencent's Hy4.1 flash (`high` alone), so
+`openrouter/deepseek/deepseek-v4.1-flash-1214-max`,
+`openrouter/meta/muse-ember-1.1-max` and
+`openrouter/tencent/hy4.1-flash-high` are catalog names; without a
+listed ladder such a slug at `max` stops at the level of its scale
+below it.  A GPT id on Bedrock keeps the four-level scale (`max`
 is unverified there): beside a `gpt-*` twin at `max` it stays at
 `xhigh` (`_level_on_scale`), and `bedrock/us.openai.gpt-6-astra-max`
 is not taken for `gpt-6-astra-max`
@@ -7183,6 +7381,13 @@ keyed on the model name after the Bedrock id, provider prefix,
 OpenRouter `anthropic/` prefix and effort alias are stripped and
 matched by prefix, so `claude-haiku-5-5`, `claude-haiku-5.5`, their
 dated ids and the `bedrock/` profiles all carry the Haiku 5.5 rule.
+An effort alias is keyed by the `alias_of` marker of its resolved
+billing entry (`_entry_base_name`) — normally the model a custom
+endpoint is sent, unless billing fell back to a name-based entry; a
+`bedrock/` alias routed to Bedrock itself is, since 12-26, keyed by
+the profile its own name spells (`_sent_to_bedrock`), because Bedrock
+is sent that profile regardless of any `alias_of` marker a renamed
+`MY_MODELS.json` entry kept.
 Claude Sonnet 4.5 has had no long-prompt rule since 2026-12-12:
 OpenRouter's `anthropic/claude-sonnet-4.5` listing no longer
 publishes the tier above 200,000 tokens that the rule copied ($6
@@ -7212,7 +7417,18 @@ entry via `_unlisted_alias_base` — or, when the base profile is
 registered in `MY_MODELS.json` (`_registered_profile`), bill and size
 from that registered profile's `MY_MODELS.json` entry rather than the
 catalog's list rate, provided an endpoint-bearing profile is also the
-route `_strip_thinking_alias` sends the alias to).  When the response says the call
+route `_strip_thinking_alias` sends the alias to; and, since 12-26, an
+effort alias with no usable loaded entry of its own whose usable
+`MY_MODELS.json` entry names an `endpoint` and resolves via
+`_strip_thinking_alias` to another model but cannot be built on its own
+(e.g. lacks prices) is billed and sized via `_priced_alias_target` by
+that marked model's `MY_MODELS.json` entry when it is usable, valid
+(including `context_length` and prices), and on the same endpoint
+(dropping its `thinking` and `openrouter_fallback`) — otherwise, if the
+marked entry is missing, unusable, on another endpoint or invalid, the
+alias falls back to any matching name-based rate, or remains unknown
+and raises `KISSError` on positive token usage or context-length
+lookup).  When the response says the call
 was served at another rate, the agent multiplies the `calculate_cost`
 estimate by the adapter's `cost_multiplier_for_response`; a cost the
 provider reports itself is taken as reported.  For OpenAI the factor
@@ -7331,11 +7547,21 @@ shows and the estimate used when a response reports no cost; the cost
 recorded for a call is the one OpenRouter reports for it
 (`usage.cost`, plus `usage.cost_details.upstream_inference_cost` when
 `usage.is_byok` is true: `model.openrouter_reported_cost`, the one
-reading behind the chat adapter's `extract_cost_from_response` and
-`DecisionsModel.extract_cost_from_response` for `decide` calls; each
-figure, and their sum, counts only as a finite, non-negative number,
-`model._usd_amount`, since a `NaN` would make every later budget
-comparison false and a negative one refund the run).
+reading behind the chat adapter's `extract_cost_from_response`,
+`DecisionsModel.extract_cost_from_response` for `decide` calls and,
+since 2026-12-27, `OpenAICompatibleBase._credit_generation_record` for
+cut OpenRouter streams, which maps `total_cost` to `usage.cost`,
+`is_byok` to `usage.is_byok` and `upstream_inference_cost` to
+`usage.cost_details.upstream_inference_cost`; each figure, and their
+sum, counts only as a finite, non-negative number, `model._usd_amount`,
+since a `NaN` would make every later budget comparison false and a
+negative one refund the run).  In the catalog updater, since 2026-12-27
+`update_models._add_bedrock_candidates` keeps both prices of an
+existing `bedrock/` entry with a positive input price of its own (not a
+`priced as` estimate) when its direct twin still has a nonpositive
+input price, while still using that twin for context and flags;
+`_bedrock_twin_entry` still returns that unpriced direct twin and falls
+back to `_lookup_openrouter_pricing` only when no direct key exists.
 
 `$KISS_HOME/MY_MODELS.json` is the custom-model registry the
 settings panel's Add / Edit / Delete buttons maintain
@@ -7927,7 +8153,7 @@ under the reflection or optimizer model and counted as no step), the pre-run cla
 (its `decide` call on the decisions model, or the LLM fallback on the
 run's model: `ClassifierRun.charges`, filed per model when the fold
 banks the spend, `SorcarAgent._file_classifier_charges`, idempotent
-by key so a fold retried after a Stop records each once) and a vision
+by key so a fold retried after a Stop records each once), a vision
 bridge description made for a model that cannot see (billed into the
 totals by `KISSAgent._bill_helper_usage` and filed under the vision
 model through the run's `helper_charge_hook`,
@@ -7936,10 +8162,15 @@ billed for the last time, `KISSAgent._settle_helper_usage`, its
 handler left behind by a forced Stop, is charged once per key as a
 side call that returns late and filed under the vision model too,
 the run's `late_helper_charge_hook`,
-`SorcarAgent._charge_late_helper_call`) — emits no `llm_call`,
-and the `gate_stage` record with `stage` `charge` that each such
-charge leaves, `persistence._record_model_charge` with its `model`,
-`cost_usd` and `tokens`, is summed under that model the same way (a
+`SorcarAgent._charge_late_helper_call`) — emits no `llm_call`; since
+2026-12-27, the recovered cost of a cut OpenRouter stream
+(`OpenAICompatibleBase._credit_generation_record`, keyed by the
+generation id and filed under the run's model through
+`helper_charge_hook` or `late_helper_charge_hook`) likewise emits no
+new `llm_call`, and the `gate_stage` record with `stage` `charge` that
+each such charge leaves, `persistence._record_model_charge` with its
+`model`, `cost_usd` and `tokens`, is summed under that model the same
+way (a
 record with a cost, and one that cost nothing but used tokens, as a
 free `llm_call` counts; one with neither moves nothing); a
 row already finished when the charge lands has its split refreshed
@@ -8112,9 +8343,15 @@ event of which carries a cost.
   (`_publish`; an unchanged list is not re-broadcast to the clients,
   except after a Stop interrupted a broadcast before every subscriber
   had it, when the next rescan broadcasts whatever it finds,
-  `_forget_broadcast`).  Of the 36 bundled SEA folders (the
-  `base/` folder of the base classes is never a command), 34 register
-  a command and two (`coding`, `sorcar`) are hidden: `/ask` (answers a question about the current task
+  `_forget_broadcast`).  Of the 37 bundled SEA folders (the
+  `base/` folder of the base classes is never a command), 35 register
+  a command and two (`coding`, `sorcar`) are hidden: `/sw2` (a
+  `BaseSea` subclass whose `system_prompt()` returns `""` and whose
+  `settings()` sets `model_config: {"plain_io": True}`, which drops
+  the framework's own trailers, `use_memory: False`, which leaves out
+  the memory tools and the memory protocol, and
+  `auto_classify: False`, which skips a choice between two base
+  prompts that would both be discarded; the other usual tools stay), `/ask` (answers a question about the current task
   in two or three sentences from one `task_context` call over its
   status, spend, progress log and digested persisted events — the log
   is rebuilt from the task's own persisted `Write` / `Edit` calls to
@@ -8732,8 +8969,14 @@ event of which carries a cost.
   `log_decision` tool appends every dispatch and outcome as one row of
   the installation-wide ledger `$KISS_HOME/MODEL_DECISIONS.md`, created
   whole once and appended under an exclusive file lock held for that
-  one line, so the sub-agents of one run cannot overwrite each other's
-  rows, Windows's seek-then-write emulation of `O_APPEND` included),
+  one line (`sync_kiss_notes.lock_note`, polled every 50 ms for up to
+  `LOCK_SECONDS` = 10 s — since 12-26 via `msvcrt.LK_NBLCK` on Windows
+  as on POSIX `flock`, replacing `LK_LOCK`'s ten 1 s tries that had
+  refused concurrent appends; timing out skips the row and returns
+  `Error: cannot append to <path>: still locked by another process
+  after 10 s`), so the sub-agents of one run cannot overwrite each
+  other's rows, Windows's seek-then-write emulation of `O_APPEND`
+  included),
   `/brautorouter` (the `/autorouter` on Amazon Bedrock's global
   cross-region inference profiles, so one set of AWS credentials runs
   every tier: `brautorouter_sea.ROUTER_MODEL` is
@@ -8759,33 +9002,61 @@ event of which carries a cost.
   (`bestrouter_sea.SIMPLE_MODEL`), which answers simple questions and
   queries itself; its routing protocol (`SYSTEM_PROMPT`, shared with
   `/orbestrouter`, `/ccxbestrouter` and `/brbestrouter` below through
-  `routing_prompt(router, simple, primary, review, writer)`) tells the agent to use
+  `routing_prompt(router, simple, primary, review, writer, art, security)`)
+  tells the agent to use
   `gemini-4-neon-high` (`WRITER_MODEL`) for the documents,
   papers, reports and results a human reads, the final summary included,
   `claude-fable-5-2-xhigh` (`PRIMARY_MODEL`, a `set_model` call away) for
   every other task, software development and analysis included, and to have
-  `gpt-6.3-astra-high` (`REVIEW_MODEL`) review the work of both read-only, dispatched
+  `gpt-6.3-astra-xhigh` (`REVIEW_MODEL`) review the work of both read-only, dispatched
   with a non-blocking `run_agent(model=..., tool_profile="review",
   wait="false")` on at most 75% of the budget and collected with
-  `agent_job`), `/orbestrouter`
+  `agent_job`; two more rules (`ART_AND_REFUSAL_RULES`, whose two
+  models `routing_prompt` renames apart from the other four, each part
+  in one pass through `renamed`, so a derived router's model keeps its
+  role where one name contains another or one model has two roles):
+  `gpt-6.3-astra-high`
+  (`ART_MODEL`) makes the art of a task (drawings, illustrations,
+  diagrams, figures, images), and
+  `openrouter/moonshotai/kimi-k3.2-flash-max`
+  (`SECURITY_MODEL`) is used when any model refuses to answer, through
+  `set_model` when the run's own model refuses and a second dispatch
+  with `model=...` for a sub-agent's refused task; that is a rule of
+  the prompt, apart from the `refusal_fallback_model` setting, which
+  the agent loop applies itself when a provider reports a refusal),
+  `/orbestrouter`
   (the bestrouter with every candidate taken from the OpenRouter vendor:
   it starts on
   `openrouter/anthropic/claude-opus-5.6-high`, works on
   `openrouter/anthropic/claude-fable-5.2-max`, writes on
   `openrouter/google/gemini-4-neon-xhigh` and is reviewed by
-  `openrouter/openai/gpt-6.3-astra-max`), `/ccxbestrouter` (the bestrouter on
+  `openrouter/openai/gpt-6.3-astra-max`, which is its `ART_MODEL` too;
+  its `SECURITY_MODEL` is the bestrouter's
+  `openrouter/moonshotai/kimi-k3.2-flash-max`), `/ccxbestrouter` (the
+  bestrouter on
   the Claude Code and Codex CLIs, so a Claude subscription and a ChatGPT
-  subscription run it without API tokens: `ccxbestrouter_sea.SIMPLE_MODEL`
+  subscription run it without API tokens, but for its refusal model:
+  `ccxbestrouter_sea.SIMPLE_MODEL`
   is `cc/claude-opus-5-5-medium`, `PRIMARY_MODEL` `cc/claude-fable-5-2-max`,
-  `WRITER_MODEL` `cc/claude-opus-5-5-max` and `REVIEW_MODEL`
-  `codex/gpt-6-astra-xhigh`; its `SYSTEM_PROMPT` is the bestrouter's
+  `WRITER_MODEL` `cc/claude-opus-5-5-max`, `REVIEW_MODEL`
+  `codex/gpt-6-astra-xhigh` and `ART_MODEL` `codex/gpt-6.3-astra-xhigh`,
+  the highest effort Codex takes; its `SECURITY_MODEL` is still
+  `openrouter/minimax/minimax-m4`, the bestrouter's until 2026-12-27,
+  which neither CLI serves:
+  the one model of this router that needs an OpenRouter key; its
+  `SYSTEM_PROMPT` is the bestrouter's
   `routing_prompt(...)` with those names), `/brbestrouter`
-  (the bestrouter on Amazon Bedrock, so one set of AWS credentials runs it:
+  (the bestrouter on Amazon Bedrock, so one set of AWS credentials runs it,
+  but for its refusal model:
   `brbestrouter_sea.SIMPLE_MODEL` is
   `bedrock/global.anthropic.claude-opus-5-5-medium`, `PRIMARY_MODEL`
   `bedrock/global.anthropic.claude-fable-5-2`, `WRITER_MODEL`
-  `bedrock/global.anthropic.claude-opus-5-5` and `REVIEW_MODEL`
-  `bedrock/global.openai.gpt-6.2-astra`), the hidden
+  `bedrock/global.anthropic.claude-opus-5-5`, `REVIEW_MODEL`
+  `bedrock/global.openai.gpt-6.2-astra` and `ART_MODEL`
+  `bedrock/global.openai.gpt-6.3-astra-xhigh`, the highest effort the
+  catalog lists for it there; Bedrock does not list MiniMax M4, so its
+  `SECURITY_MODEL` is `openrouter/minimax/minimax-m4` as well and needs
+  an OpenRouter key), the hidden
   `coding` SEA (unattended coding in a Docker container, or on a
   remote sandbox through an `exec:<url>` bridge, for benchmark
   trials; its `settings()` is `{"hidden": True}`, so there is no
@@ -9265,9 +9536,13 @@ event of which carries a cost.
   expression is evaluated (`cron_agent.compute_next_run`), is an
   `in_chat` job and submits `/good_morning now` as
   a typed message in a new chat), `/machine`
-  (a `WorkerSea` whose only tools are `finish`, `machine_add`, `machine_remove`
-  and `machine_list`, with a `max_budget` of $1 and the `none` tool profile
-  locked, over the registry in `$KISS_HOME/machines.json`
+  (a `WorkerSea` whose tools are `finish`, `machine_add`,
+  `machine_remove`, `machine_list` and, since 12-27,
+  `ask_user_question`, `machine_bootstrap_ssh`,
+  `machine_bootstrap_daemon` and `machine_setup_tunnel`, with no shell
+  or file tools, a `max_budget` of $3 and the `user` tool profile
+  locked while `MachineSea.tools` leaves `talk` out, over the registry
+  in `$KISS_HOME/machines.json`
   (`kiss.agents.sorcar.machines`, `machine_channel.py`,
   `machine_inbox.py`, capped at `MAX_MACHINES = 1000`; a change of the
   registry is made under its lock file, `machines.lock`, which the
@@ -9331,18 +9606,30 @@ event of which carries a cost.
   registration (`_register`/`_put` writes the pin before saving
   `machines.json`; see below for rollback on a failed write).
   Authenticated peer cards received during enrolment or
-  `machineIntroduce` can also install a card's PEM pin; whenever
-  `<name>.pem` exists, `_tls_context` verifies exclusively against
-  that pin rather than the system trust store.  For SSH enrolment, an
-  advertised tunnel URL is stored directly; when no tunnel is
-  advertised, `_dialled_after_ssh` requires only the reply's port and
-  stores `https://<host>:<port>`, pinning `reply["cert"]` (the
-  remote's local CA or custom server certificate) when non-empty or
-  removing any existing pin to rely on the system trust store when
-  empty (if the stored URL fails the post-registration reachability
-  check while that value-equal entry is still in `machines.json`, the
-  machine stays registered there and `add_and_introduce` raises
-  `AddedUnreachableError`).
+  `machineIntroduce` can also install a card's PEM pin or remove
+  `<name>.pem` when a card replacing an address carries no certificate
+  (since 12-27, more cards can replace a registered address; see
+  `register_cards` below); whenever `<name>.pem` exists, `_tls_context`
+  verifies exclusively against that pin rather than the system trust
+  store.  For SSH enrolment, `_dialled_after_ssh` selects an advertised
+  tunnel URL with no pin when present, else requires only the reply's
+  port and builds `https://<host>:<port>` with `reply["cert"]` (the
+  remote's local CA or custom server certificate, or empty for the
+  system trust store).  Since 12-27, `add_and_introduce` copies `at`
+  from `reply["card"]` (retaining `sig` only when `(machine.url, pem)`
+  equals `(reply["card"]["url"], reply["card"]["cert"])`) and dials
+  that address through `_staged_pin` (`machine_status`) before
+  registering it: if the daemon answers, `_register` stores that URL
+  and pins the selected `pem` (`reply["cert"]` only for a direct dial;
+  empty `pem`, including every tunnel, removes any existing
+  `<name>.pem`); if it does not answer on a plain SSH add,
+  `machine.url`, `machine.sig` and `pem` are cleared before `_register`
+  so the machine is registered with its key and SSH login alone (no
+  URL, no `<name>.pem`, removing any prior pin), peers receive a
+  URL-less card, and `add_and_introduce` raises `AddedUnreachableError`
+  unless that entry was already changed or removed (with `in_place_of`
+  it raises `MachineError` and leaves the existing entry and pin
+  untouched).
   `/machine add [name] <address> [password]` (`machines.add_and_introduce`)
   takes either `user@host[:port]` (or `ssh://[user@]host[:port]`), an
   SSH login used once to write an
@@ -9402,21 +9689,43 @@ event of which carries a cost.
   `<name>.pem`, where a concurrent add of the same name publishes its
   own pin (an add that registers none, as one that dials the machine
   at its answering tunnel, stages no file and verifies with the
-  system's trust store); an add that finds after that check its name
-  registered with
-  another key, or its key under another name, returns `Added` without
-  an error and without introductions, the registration that won
-  introducing its machine; otherwise a failed reachability check
-  leaves the registration and pin in place and raises
-  `AddedUnreachableError`
-  unless that value-equal `Machine` entry is no longer in
-  `machines.json` after the check (because a concurrent add changed
-  its fields or a concurrent remove deleted it; a pin-only
+  system's trust store); since 12-27 `add_and_introduce` copies `at`
+  from the enrolment reply's card (and `sig` only when `(machine.url,
+  pem)` equals `(reply["card"]["url"], reply["card"]["cert"])`), dials
+  an add over SSH or with `in_place_of` through `_staged_pin` before
+  `_register` — clearing `machine.url`, `machine.sig` and `pem` on a
+  plain SSH add that fails so it is registered with its key and login
+  alone, and removing any prior `<name>.pem` — and then runs the
+  post-registration `machine_status` check only when `machine.url` is
+  non-empty (a URL add dials once after registration; an SSH add that
+  answers its pre-registration dial dials again after registration,
+  while one that fails its pre-registration dial keeps that failed
+  `status` without a second dial); `Added` carries `reachable: bool`
+  (`status == "reachable"`), and an add that finds after that check its
+  name registered with another key, or its key under another name,
+  returns `Added` without an error and without introductions or the
+  join, the registration that won introducing its machine; otherwise a
+  failed reachability check leaves the registration in place (without a
+  URL or pin after a failed pre-registration SSH dial, or with its
+  registered URL and any pin after a failed post-registration dial
+  whether over SSH or by URL), still runs `_meet` to present the card
+  to peers (with that registered address when present) while skipping
+  `_deliver_queued`, `_join` and any send to the unreachable machine,
+  and raises `AddedUnreachableError` (`<name> is added, but its daemon
+  answered the enrolment and cannot be dialled at <url> (<status>).
+  <advice> <added_summary(added)>`, where `<url>` is the address that
+  failed to answer even when the entry has no URL, and `<advice>` is
+  `Turn on a tunnel on that machine (in its Settings) and add it
+  again.` for an SSH add with no tunnel, else `Make sure that this
+  machine reaches that address, then add it again.`) unless that
+  value-equal `Machine` entry (`at` and `sig` have `compare=False`) is
+  no longer in `machines.json` after the check (because a concurrent
+  add changed its fields or a concurrent remove deleted it; a pin-only
   replacement keeps an equal `Machine` entry and still raises), in
-  which case `add_and_introduce` skips post-enrolment introductions
-  and returns `Added` without raising, while a machine that answered
-  the check is introduced as usual even when its entry is gone or
-  names a new address by then).
+  which case `add_and_introduce` skips post-enrolment introductions and
+  the join and returns `Added(..., reachable=False)` without raising,
+  while a machine that answered the check is introduced and joined as
+  usual even when its entry is gone or names a new address by then).
   With `in_place_of`, the registry entry that the machine check of
   `/kssync` registers again on its own, the machine is dialled through
   the staged pin at the address it is to be registered with before the
@@ -9451,7 +9760,31 @@ event of which carries a cost.
   (`_dial_anew`): when the add changed neither the address nor the
   key, the links kept from before were refused until then and would
   repeat that refusal for up to `DOWN_BACKOFF` seconds.
-  On enrolment, `enrol_request` sends this machine's card and the
+  On enrolment, `enrol_request` sends this machine's card (`own_card`:
+  since 12-27 a card also carries `at`, its creation time in
+  nanoseconds since 1970 as ASCII digits, up to `AT_MAX_CHARS = 20`,
+  and when a tunnel runs, `sig`, an ML-DSA-87 signature up to
+  `SIG_MAX_CHARS = 16384` chars over UTF-8 JSON `[at, url]` with
+  context `CARD_CONTEXT = b"kiss-machine-card|v1"` via `_signed_part`,
+  covering the normalized tunnel URL and `at` alone — never the name,
+  since each peer names a machine itself, and never a direct URL or a
+  card with `cert`, since a direct interface address may not be
+  reachable from another network; `checked_card` rejects non-dict cards
+  (`a machine's card is not an object`), non-text values in `name`,
+  `url`, `key`, `cert`, `at` or `sig` (`a machine's card holds
+  something that is not text`), `name` or `url` over `URL_MAX_CHARS`,
+  `cert` over `CERT_MAX_BYTES` characters, `at` over `AT_MAX_CHARS` or
+  `sig` over `SIG_MAX_CHARS` (`a field of a machine's card is too
+  long`), and non-empty `at` values that are not ASCII digits (`a
+  machine's card does not say in digits when it was made`), then checks
+  `key` usability (including `len(key) <= KEY_MAX_CHARS`, else `a
+  machine's card has no usable key`), loads any non-empty `cert`, and
+  normalizes any non-empty `url`; for an otherwise valid card, it
+  clears `sig` to `""` and accepts the card as unsigned when `cert` is
+  non-empty, `url` is empty, or `_signed_by` fails to verify `sig` with
+  the card's key; `Machine` persists non-empty `at` and `sig` in
+  `machines.json` with `compare=False`, and `card_of`/`_card` re-emits
+  them only when no `<name>.pem` pin is stored) and the
   cards of all previously registered keyed machines (other than any
   replaced entry of the same name, skipping legacy keyless entries),
   and the remote daemon's `machine_enrolment.admit`
@@ -9472,8 +9805,18 @@ event of which carries a cost.
   own business, naming no `user` or `isOwner`, accepted only over an
   authenticated registered machine's link and never from a browser page,
   with no per-owner refusal or declined-card path) with
-  the new machine's card, which carries the certificate the add
-  registered (`_card`), to the other surviving keyed peers that have
+  the new machine's card (`_card`: the certificate the add registered
+  when there is one; since 12-27, when there is none and the machine is
+  registered at the exact URL its enrolment-reply card names and signs,
+  that card's `at` and `sig` as well so peers accept the tunnel URL as
+  signed by the machine; and for a plain SSH add whose pre-registration
+  dial failed, a card without a URL so peers register its key and admit
+  its links without being told an unreachable address, whereas an SSH
+  or URL add that fails only its post-registration dial keeps its
+  registered URL and any pin and presents that address to peers; any
+  unreachable machine is told nothing by `_meet` since `reachable` is
+  false and it already received the other machines' cards in its
+  enrolment request), to the other surviving keyed peers that have
   a URL (excluding replaced entries of the same name or key, and
   queuing offline or URL-less peers) and, if the new machine is
   reachable, sends it `machineIntroduce` with this machine's own card
@@ -9487,6 +9830,425 @@ event of which carries a cost.
   public key, retried after a successful non-`machineIntroduce`
   request on a freshly opened outbound request socket to that peer,
   and left queued when rejected or failed).
+  When the machine's enrolment reply names machines of its own
+  (`peers`: the keyed machines registered there, read by `admit` after
+  registering the request so of two concurrent adds the second is named
+  the first, apart from the adder and the ones the request added;
+  `_checked_reply` requires `peers` to be a list of at most `MAX_CARDS`
+  = 1000 entries, else the add fails with `<where> did not answer the
+  enrolment as a Sorcar daemon`) and the machine answered at its URL,
+  `_join` runs after `_deliver_queued` and `_meet` in four steps, none
+  of which fails the add: (1) `register_cards(theirs)` validates every
+  card with `checked_card` (also applied to an enrolment reply's card
+  in `_checked_reply`, to each peer card before `_join` extracts its
+  key for `spread`, and to the adder's card in
+  `machine_enrolment.admit`, normalizing each name via `_usable_name`)
+  and checks registry room all-or-none before writing any; a card whose
+  key is already registered names a known machine regardless of its
+  name, where a known machine without an address takes the URL and
+  certificate of any card that names one (it gave none on enrolment or,
+  since 12-27, did not answer at the one it gave), while an address
+  already registered is replaced only when the card is `newer` — either
+  the machine's own card passed as `sender` (the enrolling machine's
+  card in `machine_enrolment.admit` and, since 12-27, the linked
+  machine's own-key card in `_introduced`) or, since 12-27, a card the
+  machine signed (`sig`) whose `at` is later than the registered
+  `Machine.at` (`_made` treats an empty `at` as `0`), whoever passed it
+  on — updating URL, certificate (removing `<name>.pem` when the card
+  carries none), `at` and `sig` in one `_put` and writing nothing when
+  `(url, cert, at, sig)` already matches, whereas any card that is not
+  `newer` leaves a registered address alone so no peer can move another
+  and an older or equal signed card passed on by a third-party machine
+  changes nothing (the authenticated sender's own card with a URL can
+  still renew its entry regardless of `at`); each missing machine of
+  `peers` is registered
+  (keeping `at` only from a `newer` card and `sig` only from a signed
+  one, writing via `_put` per changed card) under a name
+  made safe by `_free_name` (a name starting with this host's short
+  name and a dot gets `-2` after the short name, e.g. `node.lab`
+  becomes `node-2.lab` on `node`, and a taken or local name or host IP
+  address gets the first free `-2`, `-3`, ... suffix, trimmed to fit 63
+  characters; so a machine removed here and still registered there
+  returns on a plain add, never on `in_place_of`); (2) it reads `mine`
+  from `load_machines()` — every keyed entry other than the added
+  machine and the newly registered `mesh` (skipping legacy keyless
+  entries; a machine registered by another add before this read gets
+  `peers`, one added after gets them from its own add, and a machine
+  both sides already had is in `mine` and so belongs to both recipient
+  sets, owed the other `peers` cards here and this machine's plus the
+  other `mine` cards on the remote, joining machines an earlier add or
+  removal left apart, whereas two machines on only one side are not
+  introduced so a removal between them holds) — and calls
+  `register_cards(theirs, tell=...)` to queue `peers` for `mine` (for
+  each destination, `register_cards` skips both that destination's card
+  and the registering daemon's own card, queueing only a non-empty
+  remainder; `_owe` replaces a queued card of the same key, and the
+  queue is saved even when no entry changed); if steps 1-2 raise
+  `MachineError` (such as `the machine registry is full (1000
+  machines): remove a machine that is no longer used`, a bad card, or a
+  busy/unreadable registry) or `OSError`, `_join` stops and returns
+  before sending `machineIntroduce` or calling `tell_owed` (a write
+  error in step 1 can leave earlier cards saved with `mesh` empty;
+  failing step 2 — or step 3, which still runs `tell_owed` — keeps
+  step 1's registrations and `mesh` names); (3) over a
+  `MachineLink` verified with the add's staged pin it sends
+  `machineIntroduce` carrying this machine's own card, `mine`'s cards
+  and `spread` (the keys of `peers`), where the remote `_introduced`
+  requires `spread` to be a list of at most `MAX_CARDS` strings (else
+  its `machineIntroduced` reply carries `error`: `the machines to tell
+  are a list of not too many keys` and nothing is registered or queued;
+  unregistered keys are skipped and `_send_cards` raises `<name> did
+  not take the cards: <first 200 chars>` on reply error; since 12-27
+  `_introduced` in `kiss/server/sorcar.py` takes the first card of the
+  command whose `key` is the key the link was admitted with and passes
+  it as `sender` to `register_cards`, renewing the sending machine's
+  registered address, pin, `at` and `sig` whenever that card names a
+  URL (even with an older `at`; a URL-less sender card leaves an
+  existing entry alone), while the other cards are registered as before
+  — renewing this machine's entry from `own_card` (its signed tunnel
+  URL while a tunnel runs, else its direct URL and certificate if
+  available) both here in join step 3 and whenever `_meet` sends this
+  machine's card to a reachable new machine), replies first to confirm
+  queueing, and then runs `tell_owed` in a thread
+  (`ServerApi._reply_introduction`, only for a linked machine with
+  non-empty `spread`); (4) whether step 3 succeeded or failed, this
+  machine runs `tell_owed()` to dial every registered machine with a
+  URL and queued cards on a fresh link (`machine_status`, up to 8 at a
+  time, since queued cards flush after the first request on a newly
+  opened socket; unanswered peers stay queued, and a refused peer's
+  back-off clears via `dial_anew` once admitted). `_join` populates
+  `Added.mesh` and `Added.mesh_error`; `added_summary` (returned by
+  `machine_add` and shown as `info` in the Machines app on a normal
+  return; on `AddedUnreachableError` it is appended to the error text
+  so the Machines app gets it in `error` with no `info`, while
+  `machine_add` returns that exception text verbatim versus `Not
+  registered: <error>` for other `MachineError`s) opens since 12-27
+  with
+  `Added <name>: dialled at <url>, key <fingerprint>.` when
+  `Added.reachable` is true, and otherwise with
+  `Registered <name> at <url>, key <fingerprint>.` when `machine.url`
+  is set or `Registered <name> without an address, key <fingerprint>.`
+  when `machine.url` is empty (an add over SSH whose pre-registration
+  dial failed), then appends
+  `Also added the machines registered there: <names>.` (comma-separated,
+  only when `Added.mesh` is non-empty) and independently, when
+  `Added.mesh_error` is non-empty, `Its machines and the machines
+  registered here were not all introduced to each other: <reason>. Add
+  <name> again to finish.` (neither appears on `AddedUnreachableError`,
+  which never joined; adding the machine again repeats what is left
+  because `peers` is sent every time). A machine registered again in
+  place of its entry (`in_place_of`) and a daemon older than this
+  exchange at either end add the machine alone.
+  Since 12-27, each time a daemon publishes a tunnel URL it requests a
+  background announcement of that URL to the machines registered on it:
+  `RemoteAccessServer._publish_tunnel_url` (called at start-up bind and
+  at the end of `_restart_tunnel_url`, the watchdog's tunnel restart;
+  via `_show_tunnel_url` it sets `_active_url`, rewrites
+  `$KISS_HOME/remote-url.json` and broadcasts `remote_url` to connected
+  clients, then calls `_post_url_if_changed` to try to post a changed
+  public URL to ntfy — never the localhost fallback, and skipped when
+  tunnelling is disabled, a switch is pending, the URL matches
+  `_last_posted_url` (the URL last recorded as handled) or a recent
+  matching ntfy message suppresses duplicates) calls
+  `_announce_tunnel_url` only when the published URL is a tunnel URL.
+  Publications without a tunnel URL request no announcement: no tunnel,
+  a failed restart, the withdrawal after `remote_password` was cleared
+  while a tunnel was live (`_publish_tunnel_url(None)`),
+  `_switch_tunnel` (which calls `_show_tunnel_url(None)` to withdraw
+  the replaced tunnel's URL before `_restart_tunnel_url` starts and
+  publishes the new one, the path used when a Settings sheet or
+  `machine_setup_tunnel` turns on or switches a tunnel), and a start-up
+  whose tunnel came up after a Settings sheet asked for another one
+  (`_tunnel_switch_wanted`).  The announcement runs in one background
+  asyncio task (`_announce_tunnel_urls`, executing `machines.announce`
+  on a worker thread) so publication does not wait for down machines;
+  one round runs at a time for the URL published when it starts, any
+  further tunnel-URL publication during a round sets `_announce_wanted`
+  so one more round follows with the latest URL (a superseded URL can
+  be skipped, while a withdrawal requests no round), and the task is
+  cancelled when the server stops.  `machines.announce` sends
+  `machineIntroduce` carrying only `own_card` (the tunnel URL with `at`
+  and `sig`, no `spread`) to every registered machine with both a URL
+  and a key, each on its own closed-afterwards `MachineLink`, up to 8
+  at once (`_tell_all`), and returns the sorted names that accepted it;
+  it dials nobody and returns `[]` when no such machine is registered
+  or the card is unsigned (no tunnel runs: a direct URL is never
+  announced because it would overwrite the address the other machine
+  dialled this one at).  Each receiving daemon treats the card as the
+  sender's own (`_introduced`), replacing the registered address with
+  the tunnel URL, removing `<name>.pem`, and storing `at` and `sig`
+  (receiving the announcement alone does not relay it; if that peer
+  later introduces this machine to another, `card_of` includes `at` and
+  `sig` so the other peer can learn the URL then); a daemon from before
+  12-27 accepts the command and keeps its existing address.  An
+  unanswered or refusing machine is skipped and logged at info level
+  (`<name> was not told about a new machine: <reason>`), not queued and
+  not retried by `announce`; the daemon logs `Told the tunnel URL to
+  the machines <names>` when at least one took it and `The registered
+  machines were not told the tunnel URL: <reason>` when `announce`
+  raises `MachineError` or `OSError` (no usable key or invalid tunnel
+  URL).
+  For `add`, `remove` and `list`, `MachineSea` (`SYSTEM_PROMPT`) still
+  makes one tool call and never retries a failed call, with one
+  exception since 12-27: a `machine_add` of an SSH login whose reply
+  names one of three obstacles, each paired with a tool called with
+  that login as `address`: `Permission denied (publickey)` calls
+  `machine_bootstrap_ssh`, `no Sorcar daemon is running on` or
+  `did not answer: it is not running` calls `machine_bootstrap_daemon`,
+  and `is added, but its daemon answered the enrolment and cannot be
+  dialled` calls `machine_setup_tunnel`.  The prompt instructs the
+  agent to: (a) call the tool without `confirm` first to inspect and
+  report what it found and what to do next (the unconfirmed
+  `machine_setup_tunnel` check never sets the tunnel mode, but can
+  start a sign-in and download a missing client); (b) before each
+  `confirm=True` call (which may change the remote machine, or leave it
+  alone if nothing needs repair, such as a daemon already running),
+  tell the user what will change on which machine and ask through
+  `ask_user_question` whether to proceed, continuing only after clear
+  agreement (asking is a prompt rule, not a check inside the tools);
+  (c) pass any sign-in link or command the tool gives for the user into
+  `ask_user_question` as plain text in full and continue once the user
+  says it is done; and (d) call `machine_add` again with the original
+  arguments when the tool says to, handling another obstacle the same
+  way and stopping if the same obstacle repeats after the tool found
+  nothing to do or reported it removed.  The prompt caps one request at
+  two `confirm=True` calls per tool and four `machine_add` calls, and
+  stops when the machine is added, when the user declines or cannot be
+  asked, or at a limit; `finish` receives `success=true` only when the
+  last `machine_add` added and dialled the machine, with a summary
+  holding that last reply, what the tools found and did, and every link
+  or command the user still needs in full plain text.  All three tools
+  take `address` (normalized by `machines.normalize_ssh`) and
+  `confirm: bool = False` (`machine_setup_tunnel` also takes
+  `provider: str = "google"`), normally return one text while catching
+  expected `MachineError` failures (an initial `MachineError` returns
+  `Nothing done: <reason>`, while other failures use tool-specific
+  replies such as `machine_bootstrap_ssh` searching hops after a
+  refused direct login; unhandled errors like an unreadable
+  `~/.ssh/id_*.pub` or malformed `tunnel-answer` JSON can still raise),
+  open no `MachineLink` to a daemon (`machine_setup_tunnel` uses a
+  local daemon client over SSH and probes a published `https://` URL
+  from here), and do not edit `machines.json` (`machine_bootstrap_ssh`
+  reads it to find SSH hops).  They share `machine_remote.run_script`,
+  which starts one `machines.ssh_command` process per invocation
+  (key-based, `BatchMode`, `$KISS_SSH_CONFIG` when set, requesting no
+  port forward of its own, `ControlMaster=no`/`ControlPath=none` so the
+  SSH session leaves no control master behind, though work started
+  remotely such as a daemon or pending sign-in can outlive the login)
+  running one POSIX shell script (`sh -c`) in its own process group;
+  `run_script` defaults to `LOGIN_SECONDS = 30` s (`ssh` gives
+  connecting 10 s),
+  while hop probes pass `HOP_SECONDS = 45` s and both
+  `machine_setup_tunnel` modes pass `TUNNEL_SECONDS = 480` s; a timeout
+  kills the group and reports `ssh <login> did not answer in time (<n>
+  s)` (work started remotely may go on), a launch failure reports `ssh
+  <login> failed: <reason>`, and `machine_remote.reason` returns the
+  last line of stripped stderr, or `exit status <n>` when empty.
+  `FIND_DAEMON` checks `$KISS_HOME`, this installation's brand home and
+  every other `~/.*` (`EACH_HOME`, matching
+  `machine_inbox.REQUEST_COMMAND`) for the first endpoint file naming a
+  live `pid` whose command line names `kiss` (where `ps` omits the
+  command line, a live `pid` alone counts).
+  `machine_bootstrap_ssh(address, confirm=False)` handles
+  `Permission denied (publickey)`.  With or without `confirm`, it first
+  tries a direct `true` login and returns immediately on success (`This
+  machine can log in to <login>: there is nothing to repair. Call
+  machine_add again.`) before reading any keys; otherwise it collects
+  valid keys from `~/.ssh/id_*.pub` (`id_ed25519.pub`, `id_ecdsa.pub`,
+  `id_rsa.pub` first in that order, then the rest by name, skipping
+  files without a valid key line and replacing comment characters
+  outside `[A-Za-z0-9@._+-]` with `_` or using `sorcar` when absent)
+  and, if none qualifies, returns ``Nothing done: this machine has no
+  public key (~/.ssh/id_*.pub). Ask the user to make one with
+  `ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519`, then call this
+  tool again.`` (`NO_KEY`) before trying any hop.  Only then does it
+  log in to the registered SSH machines (other than the target) one by
+  one in registry order on the tool's thread (`HOP_SECONDS = 45` s per
+  hop, so Stop ends the active login) until one can log in to the
+  target using that hop's ssh config and keys (or its
+  `$KISS_SSH_CONFIG`), `BatchMode=yes`, `ConnectTimeout=10`,
+  `StrictHostKeyChecking=accept-new` and `UserKnownHostsFile=/dev/null
+  $k` (prepending `/dev/null` to the hop's user known-hosts paths `$k`
+  from `ssh -G`, checking those files without writing them); logins
+  unsafe as a shell word are refused (`'<login>' is not a login that
+  can be tried from another machine`).  After the hop search, it picks
+  the first valid key (`keys[0]`) for the report and possible
+  installation.  It reports
+  `This machine cannot log in to <login>: <reason>`, `Its public keys:
+  <files>. The one to install (<file>): <key line>`, `A registered
+  machine that can log in to <login>: <name>` (or `none`) and
+  `They cannot: <name> (<why>), ...` for tried failures; when none can,
+  it returns `Nothing was changed: no registered machine can install
+  the key.` with the manual command
+  `umask 077; mkdir -p ~/.ssh && echo '<key>' >> ~/.ssh/authorized_keys`
+  and notes that a Google Compute Engine VM takes the key in instance
+  metadata instead; when one can and `confirm` is false, it says
+  `Nothing was changed.` and tells the agent to ask whether to add the
+  key through `<name>` and re-call with `confirm=True`.  With
+  `confirm=True`, it feeds `INSTALL_KEY` through that hop to `sh` on
+  the target (`umask 077`, `mkdir -p ~/.ssh`, a leading newline when
+  the last line lacks one, `restorecon` if present): a key whose type
+  and value already appear in a non-comment line is left alone
+  (`The key is already in ~/.ssh/authorized_keys of <login>.`), else
+  any existing file is copied to `authorized_keys.bak-<YYYYmmddHHMMSS>`
+  and the key is appended in one write (`Added the key to
+  ~/.ssh/authorized_keys of <login> through <name> ...`), followed by
+  retrying this machine's own login (`This machine can now log in: call
+  machine_add again.` or `This machine still cannot log in: <reason>`;
+  failures return `Nothing was installed through <name>: <reason>`,
+  timeouts `Not finished: <reason>`).  When the target's DMI product
+  name says `Google Compute Engine`, `INSTALL_KEY` queries the metadata
+  server and emits a `google|<name>|<zone>|<project>` marker (with raw,
+  possibly empty fields); after the direct login recheck completes (not
+  on a recheck timeout), `_install` parses that marker and appends
+  `_google_note` (substituting `INSTANCE`, `ZONE`, `PROJECT` for
+  missing or invalid fields, and `USER` when the login has no
+  username), warning that the VM's metadata agent keeps
+  `~/.ssh/authorized_keys` in step with instance and project `ssh-keys`
+  metadata and can overwrite or delete it, so unless OS Login is used
+  the user should also add `<user>:<key line>` with every existing
+  `ssh-keys` line in `KEYS_FILE` via `gcloud compute instances
+  add-metadata <name> --zone=<zone> --project=<project>
+  --metadata-from-file ssh-keys=KEYS_FILE` (the tool runs no `gcloud`).
+  `machine_bootstrap_daemon(address, confirm=False)` handles
+  `no Sorcar daemon is running on <login>` and `did not answer: it is
+  not running`.  Without `confirm`, one 30 s login (marking script
+  lines with `sorcar:` so `_fields` skips login-shell output) separates
+  three states: a running daemon (`FIND_DAEMON` -> `Sorcar's daemon is
+  running on <login> (pid <pid>, home <home>): there is nothing to
+  install or start. Call machine_add again.`), an installed Sorcar with
+  a stopped daemon (on macOS, `launchd`
+  `~/Library/LaunchAgents/com.kiss.web-server.plist` with an executable
+  program, else `systemd`
+  `~/.config/systemd/user/kiss-web.service` with an executable
+  `ExecStart` where `systemctl --user` answers, else `direct`
+  executable `<home>/<app>/.venv/bin/kiss-web`; a LaunchAgent or unit
+  whose launcher is missing does not count -> asks whether to start
+  through `its LaunchAgent com.kiss.web-server`, `its systemd user unit
+  kiss-web.service`, or `its launcher <path>, which no service manager
+  runs there`), or no Sorcar (asks whether to install with the public
+  installer `INSTALL_URL`, `scripts/install.sh` on `main` of
+  `ksenxx/kiss_ai` on `raw.githubusercontent.com` over HTTPS, ~1 GB and
+  several minutes; when neither `curl` nor `wget` is present, with or
+  without `confirm`, reports that and asks the user to install `curl`).
+  With `confirm=True` and a stopped daemon (`START_SECONDS +
+  LOGIN_SECONDS` = 120 s), it starts the daemon as registered without
+  writing any unit or LaunchAgent (`launchctl enable
+  gui/<uid>/com.kiss.web-server` and `launchctl bootstrap gui/<uid>
+  ~/Library/LaunchAgents/com.kiss.web-server.plist` with stderr
+  discarded, then `launchctl kickstart gui/<uid>/com.kiss.web-server`;
+  `systemctl --user start kiss-web.service`; or detached `nohup`
+  appending to `kiss-web-stdout.log` and `kiss-web-stderr.log`; status
+  9 when `launchctl kickstart` or `systemctl --user start` fails,
+  status 8 `There is nothing to start.` if the installation
+  disappeared).  With `confirm=True` and no Sorcar
+  (`INSTALL_TIMEOUT_SECONDS = 3600` s), it downloads `INSTALL_URL`
+  whole (`curl -fsSL --connect-timeout 30 --max-time 300`, else
+  `wget -qO- -t 1 -T 30`) before running `KISS_NONINTERACTIVE=1 bash`,
+  so a cut download runs nothing.  Either path waits up to
+  `START_SECONDS = 90` s (checking once a second, giving up early if a
+  direct launcher exits) until the endpoint file names a live daemon:
+  success returns `Started through <how>.` or `Installed.` plus
+  `Sorcar's daemon is running on <login> (pid <pid>, home <home>). Call
+  machine_add again.`; failure returns `No Sorcar daemon is running on
+  <login> after that (exit status <n>). What the machine said last:`
+  followed by `install_sea.output_tail` (last 15 non-blank
+  ANSI-stripped lines of the login output with everything after
+  `password:` redacted; only when `_WAIT` finds no daemon, exiting with
+  status 7, does the script print up to the last 14 lines of
+  `kiss-web-stderr.log` or `No daemon came up, and it left no log
+  (kiss-web-stderr.log).`); a timeout returns
+  `Not finished: <reason>. What was begun on <login> may still be
+  running: call this tool again without confirm to see whether its
+  daemon came up.`
+  `machine_setup_tunnel(address, confirm=False, provider="google")`
+  handles `<name> is added, but its daemon answered the enrolment and
+  cannot be dialled at <url>` by driving the Settings sheet's tunnel
+  commands (`getTunnelStatus`, `startTunnelLogin`, `setTunnelMode`,
+  mode `kiss-relay`, documented in the Settings sheet below) as a local
+  client of the remote daemon.  One SSH login (`TUNNEL_SECONDS = 480`
+  s) locates the daemon (`FIND_DAEMON`), feeds `CLIENT` on stdin to the
+  daemon's own Python (`-I` with `KISS_HOME` set to its home; exit 7
+  returns `Nothing done: no Sorcar daemon is running on <login>. Use
+  machine_bootstrap_daemon first.`, exit 8 reports that the daemon's
+  command line does not name its Python so the tunnel must be turned on
+  in its Settings page), connects via `local_endpoint.connect` (30 s
+  per status or mode request, 240 s for `startTunnelLogin`), requests
+  no port forward of its own, leaves no helper script behind, and
+  prints a final `tunnel-answer ` JSON line (`status`, `login`,
+  `password`, `back`).
+  Any provider outside `google` and `okta` returns `Nothing done: the
+  sign-in provider is google or okta, not '<provider>'.`; a daemon
+  without `remote_password` only reports status and returns `Nothing
+  was changed: the daemon of <login> has no remote password, and a
+  daemon without one runs no tunnel. Its installer sets one, and so
+  does the Settings page of that machine (Remote password).`  Without
+  `confirm`, it never sends `setTunnelMode`, but while `signInRequired`
+  is true (on a daemon with `remote_password`) it requests a sign-in
+  (`startTunnelLogin`, which can download and install a missing
+  `kiss-relay` client under `$KISS_HOME/bin/` and leave a sign-in
+  waiting for approval; a pending login with a `browserUrl` is
+  cancelled and replaced, whereas an identical pending `(provider,
+  relay_url, name)` request without one — an in-progress download or a
+  legacy device-code prompt — is shared).  On success it returns the
+  link (`browserUrl`, else `completeUrl` or `url` with `(the page asks
+  for the code <code>)`), noting that the sign-in changes nothing until
+  approved, lapses after 15 minutes, and goes into `ask_user_question`
+  so the user's answer confirming sign-in is done also gives consent
+  for the follow-up `confirm=True` call (or returns `Nothing was
+  changed: nobody is signed in to the tunnel server of <login>, and a
+  sign-in could not be started: <error>` on failure).  Separately, when
+  the daemon accepts and saves the approved sign-in, the signed-in
+  account is the machine's owner (`users.owner`) and the daemon can
+  start or restart the current tunneling mode.  With `confirm=True`: a
+  sign-in already waiting (`signInRequired` and `login`) is polled via
+  `wait_while` without starting a new one, checking the
+  `SIGNED_IN_SECONDS = 30` s retry deadline before each 2 s sleep and
+  30 s `getTunnelStatus` request (so the last sleep or request can run
+  past 30 s), and if both `signInRequired` and `login` are still set
+  after polling returns `Nothing was changed: nobody has signed in to
+  the tunnel server of <login> yet, and the sign-in that was started
+  still waits for its user. Ask the user to finish it with the link
+  they were shown, or call this tool without confirm for a new link.`;
+  if `signInRequired` with no waiting sign-in (initially or after
+  polling), it requests one and returns the link (or failure message)
+  without enabling the tunnel; if signed in (`account` set)
+  with no URL or on `cloudflare` mode, it requests `setTunnelMode` to
+  `kiss-relay` (skipping `setTunnelMode` if already `kiss-relay`) and
+  polls via `wait_while` against the `URL_SECONDS = 120` s retry
+  deadline (again checking before each 2 s sleep and 30 s request)
+  until `url` or `error` appears — a refused switch leaves the prior
+  mode in force with `error` set, and any `error` ends polling without
+  rollback, whereas on timeout with neither `url` nor `error` it
+  requests `setTunnelMode` back to the prior mode (`back`, ignoring any
+  refusal) when it had switched from another mode.  After password and
+  sign-in handling, `_report` checks the final `status` URL first: if
+  present, `_silence` declines any non-`https://` address (`it is no
+  https:// address and was not asked`) and otherwise probes it with
+  `GET` (10 s timeout, checking the `ANSWER_SECONDS = 30` s retry
+  deadline after each failure and sleeping 3 s before retrying, so a
+  final sleep or request can run past 30 s) before returning `The
+  daemon of <login> has a tunnel at <url> (<who>), and it answers this
+  machine. Call machine_add again.` or `The daemon of <login> has a
+  tunnel at <url> (<who>), which does not answer this machine:
+  <reason>. Nothing more was changed.`  Only when the final status has
+  no URL does `_report` report `error` or `locked` (`Nothing was
+  changed: the daemon of <login> (<who>) says: <error or lock>`);
+  otherwise without `confirm` it returns `The daemon of <login> runs no
+  tunnel (<who>). Nothing was changed. Ask the user whether to turn its
+  tunnel on (the KISS tunnel server, mode kiss-relay); after a yes call
+  this tool again with confirm=True.`, and with `confirm=True` it
+  returns `The tunnel of <login> (<who>) got no public address in 120
+  s[: <loginError>].` plus (only when `back` is set) `Its mode was set
+  back to <back>, as it was before. Call this tool again without
+  confirm to see how that tunnel stands.`  (A failed daemon query
+  returns `Nothing done: the daemon of <login> could not be asked:
+  <reason>`.)  When the tunnel URL is published, the remote daemon
+  separately requests a background announcement via `machines.announce`
+  to registered peers that have a URL and a key; a follow-up
+  `machine_add` over SSH registers that tunnel URL here if the new
+  enrolment reply advertises it and the pre-registration `MachineLink`
+  dial (`machine_status`) succeeds.
   The name, 1 to 63 letters, digits, `.`, `_` and `-` that start with
   a letter or a digit (`_NAME_RE`), defaults to the host
   (`default_name`: every run of other characters becomes a `-`, the
@@ -9514,7 +10276,26 @@ event of which carries a cost.
   enrols at its first use, this probe included, over its saved SSH
   login or with the remote password that version stored, sending no
   users, and is then rewritten with its key and without that password,
-  `MachineLink._with_key`), and what this machine and each reachable
+  `MachineLink._with_key`; since 12-27 a machine that an add over SSH
+  registered without an address because its daemon answered the
+  enrolment and not the dial is shown by `_where` with its login alone,
+  `ssh user@host`, where a machine with both shows
+  `ssh user@host (https://url)`, and in place of `reachable` shows the
+  reason every dial of it gives in `MachineLink`,
+  `<name> (ssh user@host) gave no address when it was added: it can
+  link to this machine, and cannot be dialled from here`, while
+  `/machine remove` skips dialling it in `_told_to_forget` with `<name>
+  gave no address when it was added and cannot be dialled`; such an
+  entry gets an address in one of three ways: the machine is added
+  again once its address answers (for example after turning a tunnel on
+  with `machine_setup_tunnel`), `/kssync` attempts
+  `reregister._over_ssh` for an unreachable entry that still matches
+  the dialled entry and has a saved SSH login (replacing the entry only
+  when the pre-registration dial answers `reachable`), or a later card
+  of that machine names one in `register_cards`, such as a signed
+  tunnel card the peer can send via `machines.announce` if it holds
+  this machine with a URL and a key), and what this machine
+  and each reachable
   machine is made of, as `80 cores, 314 GiB RAM, 2 TiB disk`
   (`machine_specs.specs_text`: binary units, rounded down): the
   listing's `ping` carries `specs: true` (`machines.ping_machine`,
@@ -9549,8 +10330,22 @@ event of which carries a cost.
   `HISTORY_FANOUT_WAIT` seconds (2) for the machines' pages, fetched on
   a shared pool with one fetch per registration and view at a time, a
   reply that arrives while one is under way joining it rather than
-  starting another; a machine that has not answered by then
-  contributes the page it last answered that view with, as one that
+  starting another; a machine that refuses the user the page is for
+  answers the `getHistory` (sent with `errors=True`) with an ordinary
+  `error` frame, which `machines.fetch_history` takes at once for an
+  empty `HistoryPage` even when earlier requests of the same fetch
+  brought rows, logging `CHATS: <name> (<address>) lists nothing for
+  <user>: <error>` at INFO (`a user signed in nowhere` for an empty
+  user), so the refusal is not waited out, the machine's link is not
+  backed off, and `_fetch_quietly` remembers that empty page as the
+  view's last answer (replacing prior rows) only if that registration
+  is still in the registry and `user` is empty or `_remembered_user`;
+  an `error` frame with `code == "auth_failed"` is not treated this
+  way — `MachineLink._exchange` still drops the link, backs off
+  `DOWN_BACKOFF` (30 s), and fails the fetch with `<name> (<address>)
+  no longer admits this machine: add it again`; a machine that has not
+  answered by
+  then contributes the page it last answered that view with, as one that
   fails does (`machines._last_page`, remembered per registration —
   name, URL, key and ssh login, `machines._registration` — and
   per view, the unfiltered one and the latest filtered one, a query
@@ -9653,7 +10448,16 @@ event of which carries a cost.
   ignored; the first `pong` opens the reply window, the second `pong`
   returns the first ordinary `error` frame received in that window, if
   any, as the refusal, while an `auth_failed` `error` frame instead
-  drops the link and raises `MachineError`); since 12-16 a `deleteTask` that
+  drops the link and raises `MachineError`; since 12-26 the receiving
+  daemon guarantees that order: after handling each command of a
+  connection, `RemoteAccessServer._ws_handler` snapshots the sends
+  still queued for that client (`WebPrinter.queued_sends`, stored in
+  `conn_state["said"]`), and `ServerApi.ping` awaits them via
+  `WebPrinter.sends_done` — a failed or dropped send counting as done,
+  while sends queued later are not waited for — before sending the
+  direct `pong` on the event loop, so any `error` frame queued from a
+  handler thread reaches the wire ahead of the second `pong`); since
+  12-16 a `deleteTask` that
   takes the last task of its chat deletes the chat with it, in the
   same transaction and as `deleteChat` deletes one
   (`persistence._delete_task_rows`, `_delete_chat_rows`: the chat's
@@ -9869,8 +10673,11 @@ event of which carries a cost.
   a Stop) is closed by the helper thread itself (`ws.close()`, since
   the caller never took it), and one a Stop lands on after the caller
   has received it is hung up by the caller (`local_endpoint.hang_up`,
-  a socket shutdown that takes none of the socket's locks), so no
-  socket is left with no owner; after a failure the link reports the machine down without
+  a socket shutdown that takes none of the socket's locks; since
+  12-26 it also closes the socket on Windows, because Winsock's
+  `shutdown` does not end a call another thread is waiting in on the
+  socket and `close` does), so no socket is left with no owner; after a
+  failure the link reports the machine down without
   dialling again for `machines.FIRST_BACKOFF` seconds (5), doubling with
   every failure in a row up to `DOWN_BACKOFF` (30), a refused key or
   password waiting the full 30 s from the first failure so the remote
@@ -10244,9 +11051,9 @@ event of which carries a cost.
   panel gives the five a row of their own, while below 400 px viewport
   height (`@media (height < 400px)`) it stays on one row with
   shrinkable buttons (`min-width: 20px`); the Chats
-  list has no strip under it and, on a phone or tablet in a window
-  under 900 px, neither a close button (`#sidebar-close`) nor an
-  expand button over it); since 12-16 a video or a sound file
+  list has no strip under it and no expand button (and on a phone or
+  tablet in a window under 900 px, no close button `#sidebar-close`
+  either); since 12-16 a video or a sound file
   (a name `mimetypes` reads as `video/*` or `audio/*`,
   `web_server._stream_mime`, and a NUL byte in the first 8192 bytes:
   one without is text, a playlist say, and opens as text) is answered
@@ -10440,15 +11247,49 @@ event of which carries a cost.
   the five of its "Access my machine from the Internet" subpanel:
   `getTunnelStatus`, `setTunnelMode` (`mode`, one of `cloudflare`,
   `cloudflare-named`, `tailscale` and `kiss-relay`; for the named
-  Cloudflare tunnel also its `token` and `url`; a connection's picks
+  Cloudflare tunnel also its `token` and `url`; `passwordOnly: true`,
+  accepted for `cloudflare` alone and refused for any other mode,
+  explicitly allows the free Cloudflare tunnel without a sign-in on
+  the remote password alone, storing `tunnel_password_only: true` in
+  `config.json`, while any other mode still requires a sign-in and
+  clears it, and an optional `remotePassword` string with
+  `passwordOnly: true` names the password shown in the Settings sheet
+  (saved just before if it was edited) so the daemon refuses the
+  choice if another password is stored instead — for instance after a
+  failed save, a timed-out forwarded save to a registered machine, or
+  a change made elsewhere — and the sheet then re-reads the machine's
+  settings (`getConfig`) so the box shows what is actually stored; a connection's picks
   are stored one after another in the order picked, on this daemon
   and on a machine, `ServerApi._spawn_after` on `_pending_modes`, so
   of two picked in quick succession the second is the one kept) and
-  `tunnelLogout`, each answered with `tunnelStatus` (the `modes` on
-  offer, the `mode` in force, `locked`, the tunnel's public `url`,
-  the tunnel `server` and `name`, the sign-in `providers`, the
-  `account` signed in and its `provider`, `login`, `loginError`,
-  `signInRequired`, `tokenSet` (never the token), `tunnelUrl`
+  `tunnelLogout` (which signs out the tunnel account and also backs
+  the sheet's **Stop** button for a password-only free tunnel,
+  clearing `tunnel_password_only`, taking its turn on both
+  `_pending_logins` and `_pending_modes` per connection and machine so
+  a **Stop** right after choosing the free tunnel runs after it and
+  stays stopped), each answered with `tunnelStatus`
+  (the `modes` on offer, the `mode` in force, `locked`, the tunnel's
+  public `url`, the tunnel `server` and `name`, the sign-in
+  `providers`, the `account` signed in and its `provider`, `login`,
+  `loginError`, `signInRequired`, `passwordOnly` (true when nobody is
+  signed in, `tunnel_password_only` is stored, and `cloudflare` is the
+  mode in force — true even before a remote password is set, and
+  false whenever an account is signed in: a sign-in clears the stored
+  choice, and one stored afterwards by a `setTunnelMode` with
+  `passwordOnly: true` is not reported while the account publishes the
+  machine; the key's presence tells the page the daemon supports the
+  choice; on the daemon, `tunnel_backends.may_publish(free)` — via
+  `_tunnel_refusal(free)` in the watchdog and
+  `RemoteAccessServer._may_start_first_tunnel` with `_runs_free_tunnel`
+  at start-up — lets the free Cloudflare tunnel start and stay up
+  without a sign-in while `remote_password` is set and
+  `tunnel_password_only` is `true`, whereas every other mode still
+  requires a signed-in account; in the Settings sheet `useFreeTunnel`
+  refuses an empty password box with `Type a remote password first.`,
+  saves edited fields via `saveSettingsEdits()` before sending
+  `setTunnelMode`, and `tunnelSignedOutMachine` clears once
+  `passwordOnly` is true so the subpanel folds normally), `tokenSet`
+  (never the token), `tunnelUrl`
   and `isOwner` (always `true`), plus an `error` when the change was
   refused; every `tunnelStatus` repeats the `generation` of the
   command it answers, 0 for none: the sheet stamps the polls it sends
@@ -10652,9 +11493,11 @@ event of which carries a cost.
   Recommendations section's `recommendationClicked`, forwarded like
   it on the default link lane and recorded on the shown machine
   (`sidebar_panels.machine_recommendation_clicked`; that machine's
-  `recommendation_clicked` takes a `position` and a `shown` of up to
-  `MAX_RECOMMENDATIONS`, 100, since 2026-12-19; a lost
-  click is logged), nor has `recommendationSeen`, forwarded the same
+  `recommendation_clicked` takes a `position` — the 1-based index
+  among currently listed non-`.recommendation-past` rows, or `shown`
+  for a `.recommendation-past` task no longer listed — and a `shown`
+  of up to `MAX_RECOMMENDATIONS`, 100, since 2026-12-19; a lost click
+  is logged), nor has `recommendationSeen`, forwarded the same
   way (`sidebar_panels.machine_recommendation_seen`; calls
   `recommendations_sea.drop_recommendation` when automatic rotation's
   next active tick drops the outgoing suggestion from the previous
@@ -10826,36 +11669,163 @@ event of which carries a cost.
   chat as a folded line (`#task-info`), and since 2026-12-25 the right
   sidebar — named **Side panel** in the page (`PANE_LABELS`,
   `#meta-drawer-btn`, `#meta-close`; **Task info** until 12-18) — holds
-  two collapsible sections whose expanded bodies share the panel's
+  two sections whose bodies share the panel's
   remaining free height by `data-share` weights (`applyMetaSectionLayout`
-  in `media/main.js`, 3:1 by default until resized or collapsed;
+  in `media/main.js`, 3:1 by default until resized or until
+  Recommendations is collapsed, and while an unexpanded
+  Recommendations body shows a card it has `min-height: auto`
+  (`main.css`) so it is never shorter than `#meta-recommendations-list`
+  — capped at `min(var(--meta-body-share, 33vh), 33vh)` — taking any
+  shortfall from Apps above it, which scrolls;
   `resetMetaSectionsForVersion` compares the daemon's running version
   from `window.__TIPS__.version` / `tipsData` against
   `localStorage[META_SECTIONS_VERSION_KEY]` — `'kiss-meta-sections-version'`
-  — and on a new version reopens both sections and clears saved
-  heights): **Apps** (`#meta-launcher-section`, `data-share="3"`) and
+  — and on a new version reopens the sections and clears saved
+  heights): **Apps** (`#meta-launcher-section`, `data-share="3"`;
+  since 12-26 it has no header and no chevron, so it never folds, and
+  `setupMetaSections` ignores a collapsed flag an older page stored
+  for it: its first row, `.meta-section-top`, holds the search box
+  (`#meta-launcher-search`) or, while an app is open in the section,
+  the back button (`#meta-app-back`, `← Apps`), followed at the right
+  end by `#meta-collapse-btn` (since 12-27, a `_` button shown on the
+  desktop layout, `>= 900px`: `setMetaCollapsed(true)` adds
+  `meta-collapsed` to `<body>`,
+  stores `'1'` in `localStorage` under `kiss-meta-collapsed`, drops
+  `'meta'` from `shownPanes()`, so `#meta-panel`, its grip and
+  `#meta-resizer` leave the grid, shows `#meta-apps-btn` at the right
+  end of `#top-strip` (as large as the `_` and the strip's one
+  button on a filled ground: on `--grad-brand`, in the ink
+  `--on-brand` and with `--shadow-sm`, as `#new-chat-row` is, with
+  `--glow-accent` under the pointer) and moves the focus to it; the
+  press moves the
+  panel's column and its handle's 5px and nothing else
+  (`layoutPanes(true)`: every pane asks for the width it has on
+  screen): the content pane has them (`metaLoan`), or the chat when
+  no content tab is open, every other pane keeps its width in every
+  pane order (the chat but for the shortfall below), and
+  `#meta-apps-btn`, pressed next, ends at the widths before (the
+  panel asks for the width it lends; panes widened meanwhile are
+  fitted again, `fitPaneWidths`); a
+  window resize, a content tab that opens or closes, a preference
+  reset and a reload fit the panes from the stored widths as with the
+  panel open, the panel at its place in `paneOrder`, and then lend
+  its column; a width given to the content pane meanwhile is stored
+  without that loan (`takePaneWidth`), so it may be under the pane's
+  least width: the pane then stands at its least width beside the
+  open panel and, collapsed, has only the part of the loan beyond
+  that shortfall, the chat having the rest; while the panel is
+  collapsed `pollScmBadge` asks for nothing and task news or another
+  chat starts no reload of the Explorer or Source Control view
+  (`appOnScreen` is false; task news marks them `explorerDirty` /
+  `scmDirty` in `refreshSidebarDataViews`), the reply to a request
+  already sent is handled without looking at the panel and sends
+  what it owes (the folder listing queued as `refreshAfterLoad`, the
+  tree `adoptAwaitedListing` builds or, for a chat that moved on,
+  asks for afresh, the log that `handleGitStatus` asks again) and the
+  30-second poll of the other panels (`requestSidebarPanels`) goes
+  on;
+  clicking `#meta-apps-btn` (`onMetaAppsClick`) ends a panel's fill of
+  the window (not the content pane's: the panel stands beside that
+  pane, see `#content-pane.kiss-expanded` below), brings `#meta-panel`
+  back with the app it had open and brings an Explorer or Source
+  Control view on show up to date (`refreshSidebarDataViews`); the
+  stored choice has
+  no effect below `900px`), the last thing in the row: since 12-27
+  the section has no button that makes it fill the window) and
   **Recommendations** (`#meta-recommendations`, `data-share="1"`;
+  since 12-27 it has no header strip either: its fold button
+  (`.meta-section-toggle`, **Collapse the recommendation** / **Show
+  the whole recommendation**) and, right of it, the fill-the-window
+  button (**Expand Recommendations**) stand in the top right corner
+  of the recommendation card (`.recommendation-tools`, both hidden
+  when no card is on show; `onRecommendationsScroll` toggles
+  `.over-text` on `.recommendation-tools` while
+  `#meta-recommendations-list` is scrolled so the corner buttons keep
+  a backing over scrolled card text); folded, the card is one line (its icon
+  and the sentence cut with an ellipsis), **Apps** gets the room,
+  and rotation rests;
   visible in `chat.html` rather than pinned at the bottom or
   initially hidden, `#meta-recommendations-list:empty { display: none; }`:
   with no task to show, `renderRecommendations` and
   `paintRecommendations` in `media/main.js` disable both step buttons
-  and show either the machine reply's `error` in
+  (while both card buttons stay hidden) and show either the machine
+  reply's `error` in
   `#meta-recommendations-status` (`meta-info-status is-error`,
   `aria-live="polite"`) or `#meta-recommendations-empty` with the
   6-hourly note and a `.meta-example-cmd` (`role="button"`) whose click,
   Enter or Space inserts `/recommendations now` into the message box;
-  automatic rotation ticks (only while more than one card exists and
-  not expanded, hidden, collapsed, hovered, or focused) remember the
-  outgoing suggestion and on the next active tick remove it and send
-  `recommendationSeen` to drop it via `drop_recommendation` only if
-  that same-machine row is still listed and not back on show, while a
-  lone remaining card stays indefinitely and manual `<` / `>` stepping
-  only resets the timer; expanding `#meta-recommendations`
+  the 30 s timer (`RECOMMENDATIONS_CYCLE_MS`) is started by
+  `restartRecommendationsCycle` only when `nextRecommendation()` is
+  non-empty and the section is not expanded, while each
+  `onRecommendationsCycle` tick is skipped while the page is hidden,
+  the section is collapsed, the pointer hovers the body or focus is
+  inside the body outside `.recommendation-tools` (focus on the card's
+  fold or expand button does not pause rotation); on an active tick, it looks up the previous tick's
+  outgoing task (`recommendationLeft`) among listed rows when it
+  belongs to the current `recommendationsFrom` machine and more than
+  one listed row remains, then records the current row's task and
+  machine in `recommendationLeft`; if found and not the one on show,
+  it removes that row and sends `recommendationSeen` (`{task}` plus
+  `machine` when set, to drop it via `drop_recommendation`, keeping the
+  last remaining listed task even when the reader stepped back from
+  it); it then steps forward if `nextRecommendation()` is non-empty
+  (returning without rechecking, so the interval can stay running until
+  a later active tick if no next task remains) and otherwise repaints
+  the step buttons and calls `restartRecommendationsCycle` to stop the
+  interval; since 12-26 a card (`recommendationRow`) shows the icon,
+  uppercase kind name and launch arrow (`.recommendation-go`,
+  `RECOMMENDATION_GO_SVG`) — the kind is the first matching entry in
+  `RECOMMENDATION_KINDS`, matched mostly by case-insensitive opening
+  verb except `plan` also matches `calendar` anywhere and `idea` is
+  the `/^/` fallback, with `data-kind` selecting one of 7
+  `--recommendation-hue` CSS hues (default `--brand-a`) and a corner
+  glow in `main.css`: `fix` / Bug fix (`--red`): fix, repair,
+  resolve, debug, patch; `check` / Review (`--green`): check, verify,
+  audit, review, confirm, validate, test, ensure; `research` /
+  Research (`--accent`): find, look, search, locate, investigate,
+  research, trace, diagnose, explain, identify, figure; `analysis` /
+  Analysis (`--purple`): compare, measure, group, count,
+  analyze/analyse, benchmark, profile, rank, track, estimate,
+  calculate; `write` / Writing (`--yellow`): write, draft, document,
+  prepare, outline, summarize/summarise, describe, record; `message` /
+  Message (`--cyan`): post, send, reply, email, message, tell, share,
+  notify, announce, ask; `plan` / Planning (`--purple`): block,
+  schedule, plan, book, remind or `calendar` anywhere; `housekeeping`
+  / Housekeeping (`--yellow`): put, move, collect, gather,
+  organize/organise, sort, archive, remove, delete, clean, trim,
+  prune, drop, simplify, refactor, tidy, merge, consolidate, rename;
+  `ops` / Operations (`--green`): run, rerun, retry, deploy, release,
+  ship, install, upgrade, update, restart, start, stop, migrate, sync,
+  configure, rotate, renew; `build` / Build (`--accent`): make, add,
+  build, create, implement, turn, show, support, let, give, extend,
+  wire, teach, automate, allow, expose, hide, convert, generate,
+  design, improve, speed, reduce, cache, store, keep, mask, use,
+  replace, change, set; `idea` / Idea (`--brand-a`): fallback — over
+  the sentence; `>` (`nextRecommendation`) steps through any forward
+  `recommendationTrail` entries first, else to the next listed
+  (non-`.recommendation-past`) row wrapping around, and `<` steps
+  back through `recommendationTrail` (the last 50 shown tasks,
+  `RECOMMENDATIONS_TRAIL_MAX`, dropping the oldest beyond 50, not the
+  list's order and without wrapping; an unlisted trail task gets a
+  temporary `.recommendation-past` row at the list's end, kept during
+  stepping until the step after it leaves, whereas a changed reply
+  rebuilds the listed rows, dropping any still-unlisted past row at
+  once or stripping `.recommendation-past` if listed again, and when
+  non-empty and not expanded starts on the first task), each button
+  being disabled, which hides it and hands focus to the current row if
+  the disabled button had focus, while there is no such task; a manual
+  step restarts the timer, a reply whose shown task differs from
+  `recommendationTrail[recommendationAt]` truncates the forward trail
+  after `recommendationAt` before appending it, and
+  `forgetRecommendationTrail` clears the trail on a machine switch or
+  an empty task list; expanding `#meta-recommendations`
   (`onRecommendationsExpand`)
-  lists all stored suggestions under a search box
-  (`#meta-recommendations-query` / `#meta-recommendations-query-clear`,
-  matching every whitespace-separated word, hiding the step buttons and
-  pausing rotation while expanded)).
+  unhides `.meta-section-top` (holding `#meta-recommendations-query` /
+  `#meta-recommendations-query-clear` with **Expand Recommendations**
+  at the end of the row), lists every stored suggestion whole
+  (matching every whitespace-separated word), hides
+  `.recommendation-tools` and the step buttons, and pauses rotation
+  while expanded)).
   The nine views formerly in the right sidebar
   (**Explorer**, **Source Control**, **Machines**, **Skills**,
   **Extensions**, **Plugins**, **Connectors**, **Schedule**, and
@@ -10866,20 +11836,72 @@ event of which carries a cost.
   `{{APPS_SCRIPT_TAGS}}` by `web_server._page_subs` and served by bare
   filename through `helpers.media_dirs`); each app registers with
   `KissApps.define` in `src/kiss/apps/kit/appKit.js` (`kit/appKit.css`),
-  which parks its pane inside `#app-dock` while closed and appends its
-  tile `#<id>-app-btn` to the Apps grid (`#meta-launcher`,
-  `.launcher-grid`; the Source Control change count shows as a badge on
-  its tile, and the **Connectors** tile opens a tab and header titled
-  **Connectors (legacy)**).  Clicking an app
-  tile opens or focuses a single content tab for that app (`openApp`,
-  `dockApp`, `appOnScreen` in `media/main.js`, never auto-expanded;
-  closing the tab parks its pane back in `#app-dock`), and
+  which mounts its window hidden (`[hidden]`) inside `#meta-app-host`
+  in `#meta-launcher-section` and appends its tile `#<id>-app-btn` to
+  the Apps grid (`#meta-launcher`, `.launcher-grid`; since 12-26
+  `arrange()` (`compareTiles`) sorts the grid's tiles: the free apps
+  (`data-free`: the nine apps, `#terminal-btn` and `#browser-btn`)
+  first, then the enterprise tiles, each group ordered by
+  `.launcher-tile-name` (falling back to the tile's text) with
+  `localeCompare(..., 'en', {sensitivity: 'base'})` (case- and
+  accent-insensitive English), putting Browser, Connectors, Explorer,
+  Extensions, Machines, Plugins, Schedule, Skills, Source Control,
+  Spend and Terminal before the ten enterprise placeholder tiles
+  sorted by their label; the Source Control
+  change count shows as a badge on its tile, and the **Connectors** app
+  header is titled **Connectors (legacy)**).  Since 12-27, clicking one
+  of these nine tiles opens the app in `#meta-launcher-section` itself
+  instead of in a content tab: `openApp(id)` in `media/main.js` calls
+  `showInAppsPanel(id)`, which unhides that app's window,
+  `#meta-app-host` and `#meta-app-back` and hides the search box
+  (`#meta-launcher-search`), the line under it
+  (`#meta-launcher-status`) and the grid (`#meta-launcher`), then
+  loads the app's view (`refreshSidebarDataViews`) and moves the focus
+  to `#meta-app-back`.  One app is open at a time, every window stays
+  mounted in `#meta-app-host` and keeps what it shows while hidden, a
+  reloaded page starts on the grid, and clicking `#meta-app-back`
+  calls `closeApp()`, which brings the search box and the grid back
+  and focuses the closed app's tile.  In a docked panel too narrow
+  for the row (`.meta-section-top` wraps, `main.css`) what does not
+  fit goes to a further line at the row's end: the back button is
+  never narrower than a button (`appKit.css`), `_` stays whole
+  inside a panel of `55px` and wider, `56px` under a finger (the
+  narrowest widths the Apps-row test loads, as stored widths: it
+  drags nothing; a drag can take a panel down to `--sidebar-min-w`,
+  a `10px` sliver, which holds no button), and the search box has what
+  is left of its line, down to nothing.  The grid that comes back is
+  scrolled exactly as it was (`launcherScrollTop`) and the tile takes
+  the keyboard where it stands (`focus({preventScroll: true})`); only
+  a tile no part of which shows in the grid is scrolled into view.
+  The rest of a
+  double click that opened an app or brought the grid back is
+  swallowed (`onAppsSectionPress`), so it is no press on what landed
+  under the pointer.  In a window under `600px` tall, while an app is
+  open, `#meta-recommendations` and the boundary over it are hidden
+  and `#meta-app-host` takes the panel (`appKit.css`).  Since 12-27
+  the section has no expand button (`panelExpand.js` leaves
+  `#meta-launcher-section` out), so neither the grid nor an open app
+  fills the window.  On the desktop layout `#meta-panel` (or `#meta-apps-btn`
+  in `#top-strip` while it is collapsed) stands beside every content
+  tab, also while the content pane fills the window, so a file picked
+  in Explorer opens beside the app; below
+  `900px` the panel is a drawer, which picking a file closes
+  (`closeMetaDrawerForContent`), and the app is still the open one
+  when the drawer opens again.  `appOnScreen(id)` is true while that
+  app's window is not hidden and `metaPanelIsOpen()` holds (the panel
+  is not collapsed on the desktop layout; the drawer is open below
+  `900px`); `pollScmBadge` asks git for nothing unless the page is
+  visible, the daemon connected, the panel on screen
+  (`metaPanelIsOpen()`) and either no app open (the grid shows) or
+  Source Control the open one: it looks at the open app, not at the
+  tile with the badge, which a search of the grid can hide; and
   `workspaceViewShown(pane)` checks
   `appOnScreen(window.KissApps.appOf(pane).id)` so Explorer or Source
   Control views that are not on screen are marked dirty by task news
-  and reload when their app tab is shown (`refreshSidebarDataViews`;
-  the old five-section tab strips, `selectMetaTab`, pinned section, and
-  accordion are gone).  Above the grid, `#meta-launcher-section` carries an Apps search box
+  and reload when next shown (`refreshSidebarDataViews`; `#app-dock`,
+  `dockApp`, the old five-section tab strips, `selectMetaTab`, pinned
+  section, and accordion are gone).  At the top of `#meta-launcher-section`, where
+  its header was until 12-26, is an Apps search box
   (`#meta-launcher-query` with `#meta-launcher-query-clear`;
   `filterLauncherTiles` / `launcherTileMatches` in `media/main.js`
   matches the trimmed text case-insensitively against each tile's
@@ -10919,10 +11941,11 @@ event of which carries a cost.
   `role="region"` at the top of the chat pane; since 12-15 it is opened,
   and closed by a second click, by `#settings-row`, the last of the
   three rows (`.sidebar-nav-row`: `#new-chat-row`, `#projects-row`,
-  `#settings-row`) between the row of the panel's expand button
-  (`.sidebar-expand-row`; until 12-20 `.sidebar-refresh-row`, which
-  held the refresh button too) and the search box of the
-  CHATS panel, `#settings-btn` of the strip under the side panel
+  `#settings-row`) that begin the CHATS panel, over its search box
+  (since 12-27 the panel has no expand button and no row for one;
+  in the drawer of a narrow computer window its `#sidebar-close` is
+  a right-aligned row of its own over the three, while a phone or
+  tablet hides the button and has no such row), `#settings-btn` of the strip under the side panel
   being gone; `#new-chat-row` opens a new chat as `#new-chat-btn`
   does; on a phone or in a narrow window a click on `#new-chat-row`
   or on `#settings-row` first closes the CHATS panel
@@ -10956,7 +11979,9 @@ event of which carries a cost.
   `body.remote-mobile.phone-editing`; `#meta-panel` sets
   `--meta-top-gap: 0px` and `--space-4` top padding) (since 12-21 a
   phone or tablet, `body.remote-mobile`, hides `#meta-close` as it
-  hides `#sidebar-close`, keeps no room for it in the first header, and
+  hides `#sidebar-close`, keeps no room for it in the first section's
+  top row (`.meta-section-top` in `remote-codex.css`, which reserves
+  `padding-right` only on a narrow computer window), and
   puts the focus on the card itself when the card opens via
   `setMetaDrawerOpen`, while a narrow window on a computer keeps the
   button and focuses it; and on a phone or tablet (`body.remote-mobile`),
@@ -11134,17 +12159,22 @@ event of which carries a cost.
   (`kissRemoteTheme` and `kissRemoteContrast`) and listen for `storage`
   events, whereas framed windows take first paint from their URL
   parameters and later updates via accepted `postMessage` messages from
-  `window.parent` (`appWindow.html` also applies `kissRemoteFontSize`); each sidebar section (Apps,
-  Recommendations), the
-  CHATS panel, the chat
+  `window.parent` (`appWindow.html` also applies `kissRemoteFontSize`); the Recommendations
+  section of the sidebar, the chat
   view, the content pane, and those in-flow panels carry a button that
   makes the panel fill the window (`media/panelExpand.js`,
   `window.PanelExpand`, the app's panels listed in its `watch` call;
+  since 12-27 the CHATS panel and the Apps section have none (`watch`
+  gives neither a button, so neither fills the window: `expand` of an
+  element with no button of its own goes to the nearest panel that
+  holds it), and the button is as large while it closes its panel
+  (`aria-expanded="true"`, its two arrows pointing inwards) as before
+  the press: `--expand-btn-size`, with a 14 px drawing;
   since 12-20 a phone or tablet in a window under 900px,
   `body.remote-mobile`, whose cards fill the screen already, shows
-  none on the CHATS panel, the chat view and the content pane:
+  none on the chat view and the content pane:
   `media/remote-codex.css` hides the `.kiss-expand-btn` of
-  `.sidebar-expand-row`, `#app` and `#content-tab-bar` while its
+  `#app` and `#content-tab-bar` while its
   `aria-expanded` is `false`, so a panel that fills the window keeps
   the button that closes it, and the transcript keeps no room for a
   button over its corner, `--corner-room: 0px` in `media/main.css`):
@@ -11161,8 +12191,8 @@ event of which carries a cost.
   `--expand-btn-size` (24 px on desktop and 28 px as the general
   `body.remote-mobile` touch default, but overridden to `--touch-min`,
   44 px, on `.content-pane-close` below 900 px when
-  `body.content-tab-open` is active, while an expanded panel's close
-  button stays `--expand-close-size`, 40 px / 44 px), with `#tab-bar`
+  `body.content-tab-open` is active; the expand button of a panel
+  that fills the window keeps `--expand-btn-size`), with `#tab-bar`
   padded to clear both where a content tab is shown in the chat's place
   (`body.content-tab-open`), and padded for that 44 px "×" alone on a
   narrow touch device (`body.remote-mobile` below 900 px) since 12-20; a click calls `onContentPaneClose()` ->
@@ -11176,7 +12206,25 @@ event of which carries a cost.
   tabs after it and the pane open) as its row
   of tabs, which lists every content tab on every layout meanwhile,
   over the view on show, until its last tab closes or a swipe turns
-  the phone's screen (`turnCard`); the same button,
+  the phone's screen (`turnCard`); since 12-27, on the desktop layout
+  (`>= 900px`), `#content-pane.kiss-expanded` is an item of `#app`'s
+  grid and not a box fixed over the window (`media/remote-codex.css`:
+  every row under `#top-strip`, every column but the side panel's and
+  its handle's), so it lies over the CHATS panel and the chat while
+  `#meta-panel` stays beside it: `shownPanes()` puts `'meta'` at the
+  window's end on its side of the content pane meanwhile (last, or
+  first when `paneOrder` has it before `'content'`) and back at its
+  place afterwards, `#meta-resizer` sizes the panel against the pane
+  (`paneAcrossHandle('meta')` is `'content'`), every grip and every
+  handle but `#meta-resizer` is hidden (the pane covers them, and
+  the keyboard would still move or size a pane unseen), the pane
+  keeps no `--safe-bottom` border (`#app` pads by it already),
+  `#meta-collapse-btn` gives the pane the whole width,
+  `#meta-apps-btn` brings the panel back while the pane keeps the
+  window, `onPanelExpandChange` (the pane layout's listener for
+  `kiss-panel-expand`) ends a handle or grip drag that is held and
+  writes the grid again, and `inReach` counts the panel in reach, so
+  what it asks is asked there; the same button,
   Escape or `PanelExpand.close()` gives the window back);
   the Skills, Extensions, and Plugins apps share eight commands; the
   four of the Skills app are `getSkills` (optional
@@ -11290,7 +12338,9 @@ event of which carries a cost.
   link is never a local client of the machine, whatever token it
   presents, so the machine answers these as it would a browser), the
   centered top strip's (`#top-strip`: `#top-strip-icon`,
-  `#chat-machine`, `#chat-workdir`, `#chat-project`, pinned along the
+  `#chat-machine`, `#chat-workdir`, `#chat-project`, plus
+  `#meta-apps-btn` at the right end on the desktop layout while the
+  side panel is collapsed (`meta-collapsed` on `<body>`), pinned along the
   top edge, staying visible while a panel fills the window — expanded
   panels start below it at `var(--top-room)` and an expanded chat
   retains its own strip — and hidden on the auth view) machine drop-down
@@ -11568,7 +12618,8 @@ event of which carries a cost.
   is stopped no git command starts and the one running is ended with
   what it started, on POSIX `SIGTERM` first, so that git removes its
   `index.lock` (Windows has no such signal: its Job Object is
-  terminated));
+  terminated), and `_git` also raises `GitSyncError` on `ValueError`
+  such as a NUL byte in an argument);
   a merge that stops on
   conflicts is left in progress for the agent to resolve with the
   `shell+edit` tools and finish with a second `git_sync` call; its
@@ -11606,7 +12657,9 @@ event of which carries a cost.
   private repository `https://github.com/ksenxx/kiss.git` in the
   login's home (`~/kiss` first, then any `~/<dir>` holding an
   `install.sh`, then the `kiss` subfolder in each such as `~/work/kiss`,
-  matched by `origin` through `git_sync.repo_key`) and
+  matched by `origin` through `git_sync.repo_key`; `FIND_CHECKOUTS`
+  runs the search loop under `sh -c` so zsh login shells and homes
+  containing only hidden folders do not fail on unmatched globs) and
   runs `./install.sh --non-interactive --dev` there, reporting per machine
   ok or FAILED with the reason (no answer to the checkout search
   within `SEARCH_TIMEOUT_SECONDS`, 60 s; ssh that cannot connect; no
@@ -11719,13 +12772,30 @@ event of which carries a cost.
   one self-contained file only when the local database is missing or a
   push falls back to replacing the remote database, while leaving
   `history.old.db` and `events.old.db` untouched on each machine and
-  renaming replaced live files aside as `*.replaced-<time>`,
+  renaming replaced live files aside as `*.replaced-<time>` (since
+  12-26 it treats a remote database as `unreadable` — and replaceable
+  by a whole copy — only when SQLite raises `sqlite3.DatabaseError`
+  itself, meaning not a database or malformed; a remote database that
+  cannot be opened, is locked or sits behind a dangling link ends the
+  run with nothing synced and the database left untouched, reporting
+  `Could not read the task database on <target> (...)`, and a local
+  `history.db` symlink that does not resolve to a regular file also
+  aborts with `<path> is a link that leads to no file this machine can
+  read. Nothing was synced.`; and when a read-only open or attach
+  raises `sqlite3.OperationalError` on a WAL database with neither a
+  `-wal` nor a `-journal` file (as on macOS's system `python3`
+  SQLite), the script together with `db_fingerprint`, `running_tasks`,
+  `legacy_task_db` and `carry_over_tables` retries it beside a
+  temporary `?mode=rw` connection that only reads once),
   `kiss.scripts.legacy_task_db` detects or renames a legacy
   single-file `sorcar.db` alongside an integer-id leftover
   `history.db`, `kiss.scripts.db_fingerprint` prints a one-line
   digest across live `history.db` and `events.db`,
   `kiss.scripts.carry_over_tables` lists non-history tables carried
-  across wholesale replacements, `running_tasks` attaches `events.db`
+  across wholesale replacements (since 12-26 an old database that
+  cannot be looked at or opened raises `cannot read <old>: ...`
+  instead of returning nothing to carry over), `running_tasks` attaches
+  `events.db`
   read-only as `evdb` standalone, and `cost_report`,
   `backfill_subtask_costs` and `backfill_task_metadata` open both the
   live pair (`db_files.connect`) and the archive
@@ -11796,27 +12866,128 @@ event of which carries a cost.
   (`<A> cannot reach its machine <B> (<address>): <error>`), which
   `/kssync` summarizes under its
   Machines heading alongside any `STILL UNREACHABLE` machines;
-  its `system_prompt()` replaces `SYSTEM.md`. The first blocking
-  `run_agent` call is `/sync` with the user's message or `origin/main`
-  when it is empty. The message applies to `/sync` alone. When
-  `kiss.core.config.dev_install()` is true here, a second call runs
-  `/sync_history_and_memory` with "every registered machine"; the
+  its `system_prompt()` replaces `SYSTEM.md`. The `/sync` step is the
+  tool `checkout_sync.CheckoutSync.sync_checkouts(repo, ref, url,
+  this_machine_only)`, called with the work dir and the user's message
+  (`origin/main` when it is empty; the message applies to `/sync`
+  alone). `_sync(machines, task)` starts `/sync <ref> of <url> this
+  machine only` on every registered machine with the run's own
+  `run_agent(..., machine=<name>, max_budget="2", wait="false")` (each
+  call returns once its sub-task has started), waits for the jobs with
+  `agent_job(id, "wait")` until `ROUND_TIMEOUT_SECONDS` (an hour) have
+  passed and collects each with `agent_job(id, "kill")`, all at once
+  (`reinstall.at_once`), in a `finally`: a finished job answers with
+  its result, one still running is told to stop (the kill waits half
+  a minute for it and answers that it is still running when it has
+  not ended), whether the round ends, times out or is stopped. A
+  `run_agent` answer that names no job (`agent_dispatch.notice_job_id`)
+  is not waited for and is returned as that machine's result without
+  affecting the other machines of the round. This
+  checkout is synced the same way after the first round
+  (`_here`: `_sync([None], ...)`, a local job). From the second round
+  on, `git_sync.remote_tips(repo, ref, url)` is read before and after
+  the round: `git ls-remote`, in the checkout the sync uses, of the
+  two branches a `/sync` of this checkout reads and writes, the one
+  that is merged and the one the checkout is on (`git_sync` pushes
+  the current branch to the remote branch of the same name). A round
+  that moved one of them (a machine whose `/sync` could not run in
+  the first round, or that has a new commit, pushed after this
+  checkout and the other machines were synced) is followed by this
+  checkout and by one more round, until a round moves neither or
+  `MAX_ROUNDS` (4) have run, so the checkout a customer's machine is
+  sent has what was pushed to those branches; a push to any other
+  branch is not looked for. The report gets a `PUSHED` line per extra
+  round, naming where the branches are, `LAST_PUSHED` (this checkout
+  is synced once more; run `/kssync` again) when the last round moved
+  one too, and `UNCHECKED` with git's error, after which nothing is
+  synced again, when the remote did not answer or the checkout is on
+  no branch. Two machines that push the same
+  branch at once are settled by `git_sync`, which merges and pushes
+  again (`PUSH_ATTEMPTS`). The URL is the one the message names, else
+  `git_sync.remote_url(repo, ref)`; when that fails no `/sync` runs on
+  the machines and the reason is reported. This checkout is synced all
+  the same (`<ref> this machine only`, or `<ref> of <url> this machine
+  only` when the message names a URL), and with `this_machine_only`
+  `sync_checkouts` skips loading and probing remote targets and starts
+  only the local `/sync`. A customer install usually
+  keeps no source code: when the synced repository is the kiss repository
+  (`repo_key`), `reinstall.find_install` probes the machines and one
+  that is a customer install without a checkout is left out of every
+  round and listed under `NOT_SYNCED`. The probe runs on all machines
+  at once (`at_once`), and a machine it cannot read (no ssh login, an
+  ssh or search error, an unexpected KISS home, or no answer within
+  `SEARCH_TIMEOUT_SECONDS`, 60 s) stays in every round, as do
+  development installs and customer installs that keep a checkout. The
+  tool's result joins its non-empty sections in order: any `remote_url`
+  failure notice, round 1 (`ROUND`: each machine's name with its
+  indented result), this checkout (`HERE`), round 2 (`ROUND`), what
+  an extra round adds (`PUSHED` or `LAST_PUSHED` and this checkout
+  again, then the next `ROUND`; or `UNCHECKED`) and `NOT_SYNCED`; a machine whose `/sync` fails, is not started or is
+  stopped at the deadline affects only its own entry, and every later
+  round runs on the same list regardless of that. The prompt instructs the
+  final summary to report, under `/sync`, what each round did on each
+  machine and on this checkout plus the left-out customer machines, and
+  under `/install` each machine's mode and outcome plus the commit sent
+  to each customer machine without source code. When
+  `kiss.core.config.dev_install()` is true here, a blocking `run_agent`
+  call runs `/sync_history_and_memory` with "every registered
+  machine"; the
   history tool checks each peer and skips customer installs. Otherwise
   the prompt gives the skip report instead of asking for the call.
-  `tool_call_hook()` enforces the same rule and refuses direct remote
-  or parallel sub-tasks and the development-only standalone `/install`.
+  `tool_call_hook()` enforces the same rule and refuses every other
+  sub-task: `/sync` (the tool runs it), remote or parallel ones and
+  the development-only standalone `/install`.
   The `/install` step calls `reinstall.reinstall_machines()` instead.
   It searches for the private kiss checkout as `/install` does and
   runs `./install.sh --non-interactive` here and on registered ssh
   machines concurrently, adding `--dev` only for a development install.
+  A registered customer install without a checkout has nothing to
+  install from and no credentials for the private repository:
+  `reinstall._install_payload` runs the synced checkout's own
+  `scripts/customer-payload.sh` (`STAGE_PAYLOAD`, which sources
+  `scripts/installer-payload.sh` with `PRIVATE_PACKAGE=1` and prints
+  the commit it stamped into `_commit.txt`, so the commit being sent
+  decides what goes into the payload rather than rules loaded in the
+  running daemon before `/sync` pulled) and pipes
+  the archive into one ssh session (`install_sea._ssh` with the
+  archive as the command's stdin) that runs `INSTALL_PAYLOAD`: it
+  takes the update lock, replaces `PAYLOAD_DIR`
+  (`"$HOME"/.kiss/kiss_pkg`, where the Linux installer unpacks its
+  own) and runs its `install.sh --non-interactive` with
+  `KISS_UPDATE_LOCK_HELD=1`, as `scripts/linux-run/header.sh` does,
+  so the installer that runs is the one just sent and never what an
+  earlier install left there. The lock (`$HOME/.kiss/.update.lock`) is
+  taken without waiting (`LOCK_EX | LOCK_NB`): while another install or
+  update holds it the session prints `an install or update is running
+  on the machine` and exits 1 with nothing unpacked, reported as
+  `FAILED: unpack and install exited 1`. `install.sh` receives the
+  peer's `KISS_HOME` and an empty `KISS_DEV_INSTALL`, as in the
+  checkout case. The report line reads `<name> (<login>): ok (customer)
+  in <folder>, sent commit <hash> of <checkout>` (where `<folder>` is
+  that `kiss_pkg` folder written with `~` for the home, and `ok`
+  is replaced by `FAILED: unpack and install exited <code>` on a
+  non-zero ssh exit), followed by the last 15 non-blank lines
+  of output; with no kiss clone on this machine it reports `FAILED: a
+  customer install keeps no source code, and this machine has no clone
+  of <url> to send it.`, a non-zero staging exit reports `FAILED: no
+  payload could be made of <checkout>`, and an `OSError` or timeout
+  (`STAGE_TIMEOUT_SECONDS`, 600 s, or the install timeout) reports
+  `FAILED: <error>`. The installer deletes the payload when
+  the app is installed. A development install is never sent one, and
+  neither is this machine.
   It checks `dev_install()` here and uses the history sync's `home_probe`
   on each peer to identify that daemon's KISS home and `.dev-install`
   marker. A failure is reported without retrying or stopping the next
   step; a skipped history sync is not a failure. The task names the
   `run_agent` sub-tasks so the same-model fan-out guard lets them run.
-  `settings()` locks `tool_profile` to `agents`, adds the eligible
-  sub-tasks' budgets to `OWN_BUDGET_USD` ($1), and allows ten minutes
-  plus the checkout search and install timeouts and each sub-task's
+  `settings()` locks `tool_profile` to `agents`, adds to
+  `OWN_BUDGET_USD` ($1) the budget of every `/sync` the step can start
+  (`MAX_BUDGET_USD` for this checkout alone when no machine is
+  registered, else for this checkout and every machine once per round
+  of `MAX_ROUNDS`) and the history sync's, and allows ten minutes
+  plus two checkout searches, `MAX_ROUNDS` rounds with `/sync` here
+  after each, the making of a payload (`STAGE_TIMEOUT_SECONDS`), the
+  install timeout and the history sync's
   timeout (3,600 s when it sets none)),
   `/task_update` (reports what a running task has done so far; its
   `task_transcript` tool wraps `access.caller_reads` and
@@ -12129,8 +13300,8 @@ event of which carries a cost.
   one takes the other out of the list), and a copy that is given
   keys by hand later is still dialled with the copied key and
   reported as `the daemon that answered is not the machine that was
-  registered`.  Since 12-15 a `./rsorcar` deploy looks for this
-  before it syncs anything (its step 1d,
+  registered`.  Since 12-15 a `./rsorcar` deploy without `--customer`
+  looks for this before it syncs anything (its step 1d,
   `src/kiss/scripts/machine_key_twin.py user@host`, run on the
   deploying machine with the standard library alone): `keys.host`
   in a KISS home names the host its keys belong to (the script reads
@@ -12196,6 +13367,55 @@ event of which carries a cost.
   registered no longer reaches it until `/kssync` there registers
   it again (where its entry has an ssh login; `/machine add` and
   `/machine remove` otherwise).
+  Since 12-27 `./rsorcar --customer user@host` installs this checkout
+  on the host as on a customer's machine on a separate path that skips
+  the developer-only steps.  One ssh command first refuses a host with
+  a developer's install (`$HOME/.kiss/.dev-install`): `<host> has a
+  developer's install, which --customer does not replace ('./rsorcar
+  <host>' updates it).` (a developer's install made from the public
+  repository before that mark existed is not recognised and is
+  replaced).  The same command also refuses a host without that mark
+  whose installed app (`$HOME/.kiss/kiss`) holds the private package
+  together with SEAs that are Python scripts
+  (`src/kiss/agents/seas/__init__.py`), as a developer's install from
+  before the mark has them; a customer's install has its SEAs compiled,
+  so a customer's install that an earlier `./rsorcar --customer` or
+  `/kssync` made with the private package is not refused, and the deploy
+  updates it.  The deploy then checks disk room for
+  `SORCAR_DISK_HEADROOM_GB` alone (whole number of GiB, 3 by default;
+  `SORCAR_SKIP_DISK_CHECK=1` skips the check), builds the Linux
+  installer from the working tree with
+  `scripts/build-linux-run.sh --enterprise` (`--enterprise` sets
+  `PRIVATE_PACKAGE=1` for `scripts/installer-payload.sh` so the
+  installer carries the private package of a checkout that has one,
+  which no download carries and which brings the enterprise apps and
+  the sign-in with Google or Okta; without `--enterprise` the script
+  builds the public installer with no private package regardless of
+  `PRIVATE_PACKAGE` in the environment, and an installer built with
+  `--enterprise` must never be published),
+  pipes it into one ssh session that runs it from the host's home
+  directory with `--non-interactive` out of a temporary directory it
+  removes afterwards, and reads the host's `$HOME/.kiss/remote-url.json`:
+  a `tunnel` URL is checked from the deploying machine (up to 30
+  tries, 2 s apart; a warning if none answers 200) and the deploy tries
+  to open it locally unless `SORCAR_NO_BROWSER=1` (`open` on macOS or
+  `xdg-open` when available on Linux); with a `loopback` URL only, the
+  deploy prints `ssh -N -L <local port>:127.0.0.1:<remote port>
+  <host>`, taking the first port from the remote's port up to 65535
+  that nothing on 127.0.0.1 listens on (or `PORT` when none is free);
+  with neither it fails.  Every ssh call in this mode passes `-a` so
+  no agent is forwarded; no checkout, git identity, ssh key, API key,
+  task history, memory, notes or GitHub credentials reach the host, no
+  machine keys are looked for or renewed, and of the `SORCAR_*`
+  settings only `SORCAR_NO_BROWSER`, `SORCAR_DISK_HEADROOM_GB` and
+  `SORCAR_SKIP_DISK_CHECK` are read.  A host installed this way from
+  a checkout with the private package gets its later versions from the
+  machine that set it up, with `./rsorcar --customer` again or with
+  `/kssync` on a machine that has it registered with an ssh login;
+  while its running app has the private package, with no `install.sh`
+  in `$HOME/.kiss/kiss_ai` and the default bootstrap URL, its own **Update**
+  button is refused (the public release has no private package) and its
+  web app offers no update (see `web_server._public_update_only` above).
   First-party HTTPS/WSS links enforce TLS 1.3
   (`tls_certs.apply_tls_policy`): on Python 3.15+, `apply_tls_policy`
   requires `TLS_AES_256_GCM_SHA384` and prefers

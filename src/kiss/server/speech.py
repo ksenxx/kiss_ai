@@ -30,7 +30,11 @@ ways in: :func:`~kiss.server.dictation.transcribe_said` and
   speech reported as non-English, where the model may write the wake
   word in the script of the words that follow and the browser's two
   recognizers decide, but only when both heard the word
-  (``wakeAgreed``).
+  (``wakeAgreed``).  The model also writes the wake word where nobody
+  said it, because it is told to expect it: a wake its transcript
+  confirms is rejected when a second transcript of the recording,
+  asked for at the same time without that expectation, is English and
+  does not begin with the word.
 - :class:`SpeakerIdentifier` numbers distinct voices with the Vosk
   x-vector speaker model so dictated text arrives as ``Speaker #n:``.
 - :func:`_download_url_to_file`, :func:`default_models_dir` and
@@ -362,9 +366,24 @@ def clean_transcript(text: str) -> str:
     return cleaned
 
 
+_ASKS_FOR_AUDIO = r"(?:provide|upload|share|attach|send)\b.{0,60}\baudio\b"
+_TRANSCRIBING = r"\b(?:transcri|translat)\w+"
+#: What gpt-audio writes when it answers the prompt instead of the
+#: recording: it asks for the audio and speaks of transcribing it, in
+#: either order and in any form of the word.  On 2026-12-28 it answered
+#: 61 of 247 requests so, and 15 of those answers were typed as the
+#: user's words while only "transcribe" after the request was read
+#: here: "Please provide the audio that you would like transcribed."
+#: and "I can't identify the language or transcribe the audio without
+#: hearing it. Please provide the audio, and I'll be able to assist
+#: you." among them.  The words alone do not tell such an answer from
+#: a dictation ("Upload the audio transcript to the shared folder."
+#: has them too): the language tag does, which each of the 186
+#: transcriptions of that day carried and none of the 61 answers
+#: (:func:`looks_like_stt_refusal`).
 _STT_REFUSAL_RE = re.compile(
-    r"(?:provide|upload|share|attach|send)\b.{0,60}\baudio\b"
-    r".{0,80}\b(?:transcribe|translate)\b"
+    rf"{_ASKS_FOR_AUDIO}.{{0,80}}{_TRANSCRIBING}"
+    rf"|{_TRANSCRIBING}.{{0,80}}{_ASKS_FOR_AUDIO}"
     r"|\bdidn'?t\s+(?:hear|receive|get)\b.{0,40}\baudio\b"
     r"|\bno audio\b.{0,40}\b(?:provided|attached|received|heard)\b"
     r"|\bi(?:\s+will|\s+can|'ll)\s+(?:transcribe|translate)\b",
@@ -849,6 +868,114 @@ def _said(text: str) -> str:
     return f"<{len(text)} characters a guest said>"
 
 
+#: How many second transcripts of recordings that begin with the wake
+#: word's audio are under way at once; more wait their turn, and one
+#: whose turn has not come when its recording is decided is not made.
+MAX_SECOND_TRANSCRIPTS = 4
+#: How long a wake that its transcript confirmed waits for the second
+#: transcript, from the moment the first is in.  A second transcript
+#: that is not in by then decides nothing.
+SECOND_TRANSCRIPT_WAIT_SECONDS = 3.0
+#: The threads of the second transcripts.  A wake that its transcript
+#: confirms is held against a second transcript of the same recording,
+#: asked for at the same time as of a recording that follows no wake
+#: word (:func:`_wake_word_was_added`).  gpt-audio, told by
+#: :data:`WAKE_WORD_PROMPT` that the recording may begin with the wake
+#: word, writes "Hey Sorcar" at the start of speech in which nobody
+#: said it, and the words ran as a command: in 34 of 120 synthesized
+#: English recordings without the word (2026-12-28), a sound-alike
+#: ("Hey, so the car broke down again") in 20 of 39.  Asked as of any
+#: other recording it began none of 60 of them with the word, and
+#: wrote it before all 18 English commands that did follow it.  That
+#: request cannot decide alone: its transcripts of Hindi and Bengali
+#: commands after a wake began with the word in Latin letters in 4 of
+#: 36, and a wording that asked for those letters without saying where
+#: the word may be damaged 6 of 20 Hindi commands.  So the first
+#: transcript decides as before and the second only takes a wake back,
+#: when it is English, has a word in it and does not begin with the
+#: word.  It is optional: one that cannot be asked for, fails or is
+#: late decides nothing, and it asks the model nothing once its
+#: recording is decided (:func:`_ask_for_second_transcript`).  Through this
+#: check none of 30 further recordings without the word ran (12
+#: before), and none of 24 commands after a wake (English, Hindi,
+#: Bengali) was taken back; they waited 0.08 s longer on average and
+#: 0.6 s at most.
+_SECOND_TRANSCRIPTS = concurrent.futures.ThreadPoolExecutor(
+    MAX_SECOND_TRANSCRIPTS, thread_name_prefix="kiss-wake-check",
+)
+
+
+def _wake_word_was_added(second: concurrent.futures.Future[dict[str, Any]] | None) -> bool:
+    """Return whether the wake word of a transcript was written though nobody said it.
+
+    Args:
+        second: The request for the recording's second transcript,
+            asked as a recording that follows no wake word is
+            (:data:`PRODUCT_NAME_PROMPT`), if one was made.
+
+    Returns:
+        True when the second transcript is English, has a word in it
+        and does not begin with the wake word
+        (:func:`split_wake_prefix`).  False when it does; when it is
+        in another language, whose wake word the agent writes in that
+        language's letters or leaves out unless it is told where the
+        word may be; when it has no word (no letter and no digit),
+        which tells nothing of what was said; and when there is none:
+        not asked for, failed, refused, or not in within
+        :data:`SECOND_TRANSCRIPT_WAIT_SECONDS`.
+    """
+    if second is None:
+        return False
+    try:
+        written = second.result(timeout=SECOND_TRANSCRIPT_WAIT_SECONDS)
+    except TimeoutError:
+        return False
+    except Exception as err:  # noqa: BLE001 — optional: one that failed decides nothing
+        print(
+            f"second transcript failed: {user_context.log_error(err)}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    language, text = written["language"], written["text"]
+    return (
+        language is not None
+        and language.split("-")[0] == "en"
+        and any(char.isalnum() for char in text)
+        and not split_wake_prefix(text)[0]
+    )
+
+
+def _ask_for_second_transcript(
+    pcm: bytes, decided: threading.Event,
+) -> concurrent.futures.Future[dict[str, Any]] | None:
+    """Ask for the second transcript of a recording on a thread of their pool.
+
+    Args:
+        pcm: The recording, as the transcript that decides gets it.
+        decided: Set by the caller once the recording is decided; the
+            second transcript starts no request after that.
+
+    Returns:
+        The request, or ``None`` when the pool takes no job (no thread
+        can be started, the interpreter is exiting): the transcript
+        then decides alone, as it does when the second one is late.
+        A pool queues the job before it fails to start a thread, and
+        a later submission's thread runs it; *decided* is set here,
+        so it asks the model nothing then.
+    """
+    try:
+        return _SECOND_TRANSCRIPTS.submit(
+            transcribe_pcm, pcm, keep_wake_word=True, trimmed=True, unwanted=decided,
+        )
+    except RuntimeError as err:
+        decided.set()
+        print(
+            f"no second transcript: {user_context.log_error(err)}", file=sys.stderr, flush=True
+        )
+        return None
+
+
 def transcribe_pcm(
     pcm: bytes,
     expect_wake_prefix: bool = False,
@@ -857,6 +984,7 @@ def transcribe_pcm(
     raise_failure: bool = False,
     wake_samples: int | None = None,
     trimmed: bool = False,
+    unwanted: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Transcribe spoken audio with a KISS (Sorcar) transcription agent.
 
@@ -882,7 +1010,16 @@ def transcribe_pcm(
     When it does, the confirmed prefix is cut and the rest is
     returned; when it does not, the local wake detection was a false
     positive and the whole utterance is rejected (empty ``text``,
-    details on stderr) instead of being submitted as a command.  The
+    details on stderr) instead of being submitted as a command.  A
+    wake the transcript confirms, with words after it, is rejected
+    too when a second transcript of the recording, asked for at the
+    same time as of a recording that follows no wake word, is
+    English words that do not begin with the word: the agent then wrote a
+    wake word nobody said (:func:`_wake_word_was_added`; asked for
+    only when the user listed no languages).  The second transcript
+    is optional: one that cannot be asked for, fails or is late
+    leaves the decision as it is, and once the recording is decided
+    no further request is made for it.  The
     one exception is speech the agent reports as non-English AND
     whose wake both browser recognizers heard (*wake_agreed*): the
     model may write the wake word in the script of the words that
@@ -924,6 +1061,13 @@ def transcribe_pcm(
             silence of *pcm* (:func:`trim_trailing_silence`), in the
             one pass whose result its own recognizer hears too;
             otherwise it is trimmed here.
+        unwanted: Set once nobody waits for the transcript any more:
+            no attempt is started after that (the event is read last
+            before each attempt goes to its model), and the text then
+            comes back empty.  An attempt that is already with its
+            model is not cut: its words come back as usual.  A
+            recording's second transcript is asked for with it
+            (:func:`_ask_for_second_transcript`).
 
     Returns:
         ``{"text": <str>, "language": <tag str or None>}``.  ``text``
@@ -931,7 +1075,8 @@ def transcribe_pcm(
         ``""`` when *pcm* is empty (silence, trimmed), no words
         were recognized, the agent call fails (errors are reported
         on stderr, unless *raise_failure*), or *expect_wake_prefix* is set and the transcript
-        does not confirm the wake word; ``language`` is ``None``
+        does not confirm the wake word or the second transcript takes
+        it back; ``language`` is ``None``
         whenever it is unknown, and one of the user's languages when
         they listed them.
     """
@@ -941,6 +1086,9 @@ def transcribe_pcm(
     if not trimmed:
         pcm = trim_trailing_silence(pcm)
     if not pcm:
+        return {"text": "", "language": None}
+    if unwanted is not None and unwanted.is_set():
+        # Nobody waits for this transcript: no model is asked, for words or language.
         return {"text": "", "language": None}
     languages = voice_languages()
     first_model, retry_model = _audio_models(languages)
@@ -954,6 +1102,11 @@ def transcribe_pcm(
     )
     if languages:
         prompt += f" The speech is in {language_names(languages)}."
+    # Set once this recording is decided: its second transcript asks nothing after that.
+    decided = threading.Event()
+    second: concurrent.futures.Future[dict[str, Any]] | None = None
+    if expect_wake_prefix and not languages:
+        second = _ask_for_second_transcript(pcm, decided)
     try:
         # The retry must not resend identical bytes: OpenAI routes
         # identical requests to the same replica, which at temperature
@@ -971,17 +1124,25 @@ def transcribe_pcm(
         attempts = ((first_model, pcm), (retry_model, pcm + retry_tail))
         for attempt, (model_name, audio) in enumerate(attempts):
             agent = KISSAgent("voice-transcriber")
+            asked = False
             try:
+                # What the attempt needs is made first: nothing but the request
+                # itself lies between the look at ``unwanted`` and it.
+                config = _transcription_config(model_name)
+                attachments = [Attachment(pcm_to_wav_bytes(audio), "audio/wav")]
+                if unwanted is not None and unwanted.is_set():
+                    # Nobody waits for this transcript any more: an attempt now, the
+                    # first or the one after a refusal, would be paid for and unread.
+                    break
+                asked = True
                 reply = agent.run(
                     model_name=model_name,
                     prompt_template=prompt,
                     system_prompt=DICTATION_SYSTEM_PROMPT,
                     is_agentic=False,
                     verbose=False,
-                    model_config=_transcription_config(model_name),
-                    attachments=[
-                        Attachment(pcm_to_wav_bytes(audio), "audio/wav")
-                    ],
+                    model_config=config,
+                    attachments=attachments,
                 )
             except Exception as err:
                 if attempt or model_name == retry_model:
@@ -994,8 +1155,9 @@ def transcribe_pcm(
                 )
                 continue
             finally:
-                # A guest's attempt is the guest's spend, whatever came of it.
-                office_ai.account_guest_agent(VOICE, agent, model_name)
+                if asked:
+                    # A guest's attempt is the guest's spend, whatever came of it.
+                    office_ai.account_guest_agent(VOICE, agent, model_name)
             raw_text, guessed = parse_transcription_reply(reply)
             cleaned = clean_transcript(raw_text)
             text = cleaned if keep_wake_word else strip_leading_wake_word(cleaned)
@@ -1012,6 +1174,14 @@ def transcribe_pcm(
             if not expect_wake_prefix:
                 return {"text": text, "language": found}
             confirmed, rest = split_wake_prefix(cleaned)
+            if confirmed and rest and _wake_word_was_added(second):
+                print(
+                    "wake word not confirmed by the second transcript; "
+                    f"rejecting the utterance: {_said(cleaned)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return {"text": "", "language": None}
             if confirmed:
                 return {"text": rest, "language": found}
             if (
@@ -1045,6 +1215,10 @@ def transcribe_pcm(
             f"transcription failed: {user_context.log_error(err)}", file=sys.stderr, flush=True
         )
         return {"text": "", "language": None}
+    finally:
+        decided.set()
+        if second is not None:
+            second.cancel()  # not made at all when its turn has not come
 
 
 def _spoken_language(

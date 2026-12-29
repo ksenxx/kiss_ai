@@ -35,10 +35,11 @@
 //   back (its + was pressed as the socket was closing) is awaited
 //   again: on the real transport (media/transport.js).
 //
-// The content tabs, Extensions and Plugins, and the delete buttons:
+// The three apps, Extensions and Plugins, and the delete buttons:
 //
-// * a click or the keyboard picks a content tab; the other apps keep
-//   their text, search and scroll offset;
+// * an icon of the Apps grid opens its app in the place of the grid,
+//   with no content tab; the apps that are closed keep their text,
+//   search and scroll offset;
 // * a `packages` reply lists the added extensions or plugins of its
 //   `kind`; `searchPackages` and `installPackage` name the kind and
 //   run the search and the check as for a skill, and an added package
@@ -129,31 +130,15 @@ function refreshing(win) {
   });
 }
 
-/** The content tabs after all three apps have been opened, in order. */
-function appTabs(win) {
-  const list = el(win, 'content-tab-list');
-  assert.strictEqual(list.getAttribute('role'), 'tablist');
-  const tabs = Array.from(list.querySelectorAll('[role=tab]'));
-  eq(
-    tabs.map(tab => tab.querySelector('.chat-tab-label').textContent),
-    ['Skills', 'Extensions', 'Plugins'],
-  );
-  return tabs;
-}
-
-/** The selected tab alone shows its app and is a Tab stop. */
+/**
+ * The app `selected` alone is on show, in the Apps section of the
+ * side panel; no content tab stands for an app.
+ */
 function assertSelectedApp(win, selected) {
-  const tabs = appTabs(win);
-  for (const [index, id] of APPS.entries()) {
-    const picked = id === selected;
-    const view = el(win, id + '-app').closest('.kapp-tab-view');
-    assert.strictEqual(view.style.display !== 'none', picked, id);
-    assert.strictEqual(
-      tabs[index].getAttribute('aria-selected'),
-      String(picked),
-    );
-    assert.strictEqual(tabs[index].tabIndex, picked ? 0 : -1);
-  }
+  assert.ok(!el(win, 'meta-app-host').hidden);
+  for (const id of APPS)
+    assert.strictEqual(el(win, id + '-app').hidden, id !== selected, id);
+  eq(Array.from(el(win, 'content-tab-list').querySelectorAll('[role=tab]')), []);
 }
 
 /** The Skills commands the page posted from index *from* on. */
@@ -522,10 +507,18 @@ async function main() {
       el(win, 'meta-launcher').querySelectorAll('.kapp-tile'),
       tile => tile.dataset.app,
     );
-    const start = tiles.indexOf('skills');
-    eq(tiles.slice(start - 1, start + 4), ['machines', ...APPS, 'connectors']);
+    // The grid shows its tiles by name, so the three do not stand
+    // together.
+    const start = tiles.indexOf('extensions');
+    eq(tiles.slice(start, start + 5), [
+      'extensions',
+      'machines',
+      'plugins',
+      'schedule',
+      'skills',
+    ]);
     assert.strictEqual(win.document.getElementById('meta-section-info'), null);
-    const dock = el(win, 'app-dock');
+    const dock = el(win, 'meta-app-host');
     assert.ok(dock.hidden);
     for (const name of ['Skills', 'Extensions', 'Plugins']) {
       const id = name.toLowerCase();
@@ -1730,17 +1723,27 @@ async function main() {
       type: 'tabs_state',
       tabs: [{tabId: home, chatId: 'c-home', title: 'home', workDir: '/ws'}],
     });
-    // Skills belongs to the gpu-box chat. While the app is on show,
-    // another surface moves the global pick home and closes the chat.
-    // The workspace falls back to the app's original machine, but the
-    // list follows only at the next poll. Opening a new tab here would
-    // resync the list and miss the interval between those two events.
+    // A file of the gpu-box chat opens as a content tab owned by it,
+    // and Skills in the drawer over it.  While the file is shown,
+    // another surface moves the global pick home (the chat, still
+    // new, follows it and Skills with it) and then closes the chat.
+    // The side views fall back to the file's own machine, and Skills
+    // follows at its next poll only.
+    send(win, {
+      type: 'fileContent',
+      tabId: home,
+      machine: 'gpu-box',
+      path: '/gpu/ws/notes.txt',
+      name: 'notes.txt',
+      content: 'hi\n',
+      version: 'v1',
+    });
+    const file = win._testApi.openTabs().find(t => t.isContentTab);
+    assert.strictEqual(win._testApi.getActiveTabId(), file.id);
     showApp(win, 'skills');
-    const view = el(win, 'skills-app').closest('.kapp-tab-view');
-    assert.strictEqual(win._testApi.getActiveTabId(), view.dataset.tabId);
     send(win, {type: 'machineChanged', machine: ''});
     send(win, {type: 'tabs_state', tabs: []});
-    assert.strictEqual(win._testApi.getActiveTabId(), view.dataset.tabId);
+    assert.strictEqual(win._testApi.getActiveTabId(), file.id);
     // Until then Skills shows this daemon's list: its commands go to
     // this daemon, without gpu-box's folder.
     let from = posted.length;
@@ -1918,7 +1921,7 @@ async function main() {
     });
   }
 
-  await test('only the selected app is on show; a background tab keeps its search, results and scroll position', () => {
+  await test('only the open app is on show; one that is closed keeps its search, results and scroll position', () => {
     const {win, posted} = pageWithResults();
     const skills = el(win, 'meta-skills-pane');
     skills.scrollTop = 40;
@@ -1928,21 +1931,20 @@ async function main() {
       0,
       'a pane not looked at yet is at its top',
     );
-    // A search of extensions is answered while the Plugins tab is on show.
+    // A search of extensions is answered while Plugins is on show.
     search(win, 'context', 'extensions');
     showApp(win, 'plugins');
     assertSelectedApp(win, 'plugins');
     answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
     eq(foundShapes(win, 'plugins'), []);
-    const tabs = appTabs(win);
-    click(win, tabs[1]);
+    showApp(win, 'extensions');
     assertSelectedApp(win, 'extensions');
     assert.strictEqual(el(win, 'meta-extensions-query').value, 'context');
     eq(
       foundShapes(win, 'extensions').map(r => r.name),
       ['conductor', 'context7', 'hookify'],
     );
-    click(win, tabs[0]);
+    showApp(win, 'skills');
     assertSelectedApp(win, 'skills');
     assert.strictEqual(skills.scrollTop, 40, 'scrolled as it was left');
     assert.strictEqual(el(win, 'meta-skills-query').value, 'pdf');
@@ -1950,7 +1952,7 @@ async function main() {
       foundShapes(win).map(r => r.name),
       ['pdf', 'pdf-forms', 'pdf-ocr'],
     );
-    // Reopening each app from its tile returns to that same tab and list.
+    // Reopening each app from its tile returns to that same list.
     const left = {skills: 1000, extensions: 300, plugins: 600};
     for (const id of APPS) {
       showApp(win, id);
@@ -1961,39 +1963,6 @@ async function main() {
       assertSelectedApp(win, id);
       assert.strictEqual(el(win, 'meta-' + id + '-pane').scrollTop, left[id]);
     }
-  });
-
-  await test('arrows, Home and End move focus in the content tabs; Enter and Space select the app', () => {
-    const {win} = makePage();
-    showApp(win, 'extensions');
-    showApp(win, 'plugins');
-    const tabs = appTabs(win);
-    tabs[0].focus();
-    for (const [name, to] of [
-      ['ArrowRight', 1],
-      ['ArrowRight', 2],
-      ['ArrowRight', 0],
-      ['ArrowLeft', 2],
-      ['Home', 0],
-      ['End', 2],
-      ['ArrowLeft', 1],
-    ]) {
-      assert.ok(!key(win, win.document.activeElement, name));
-      assert.strictEqual(win.document.activeElement, tabs[to], name);
-      assert.strictEqual(tabs[to].tabIndex, 0);
-      assert.strictEqual(tabs[2].getAttribute('aria-selected'), 'true');
-    }
-    eq(
-      tabs.map(tab => tab.tabIndex),
-      [-1, 0, -1],
-    );
-    assert.ok(key(win, tabs[1], 'a'), 'an unrelated key is left alone');
-    assert.ok(!key(win, tabs[1], 'Enter'));
-    assertSelectedApp(win, 'extensions');
-    assert.ok(!key(win, tabs[1], 'Home'));
-    assert.strictEqual(win.document.activeElement, tabs[0]);
-    assert.ok(!key(win, tabs[0], ' '));
-    assertSelectedApp(win, 'skills');
   });
 
   await test('a `packages` reply lists what is added in the pane of its kind: the name, the version, the description, what the agent uses of it and its notes', () => {

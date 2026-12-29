@@ -944,9 +944,59 @@ def account() -> str:
     relay's pinned key does not vouch for it (:func:`_unproven`), or it is
     for another relay or another name than the settings ask for, as the
     relay's client decides whether to log in again.  The daemon runs a
-    tunnel, of whatever mode, only while this is not empty.
+    tunnel only while this is not empty, but for the free tunnel that its
+    owner turned on with the remote password alone (:func:`password_only`).
     """
     return _account(_saved_login(), *_relay_address(load_config()))
+
+
+PASSWORD_ONLY = "tunnel_password_only"
+"""The setting that says the free tunnel may run for nobody: on the remote password alone.
+
+True once the machine's owner chose so in the Settings sheet
+(:func:`set_mode`), and nothing but ``true`` counts: a value that somebody
+typed into ``config.json`` as text is no choice.  A sign-in, a sign-out
+(:func:`logout`, which is also the sheet's "Stop") and the choice of
+another mode take it back.
+"""
+
+_ONLY_FREE = "Only the free Cloudflare tunnel runs without a sign-in."
+"""Why another mode than the free tunnel is not stored as the choice of :data:`PASSWORD_ONLY`."""
+
+_NOT_SAVED = (
+    "The free Cloudflare tunnel was not turned on: the remote password could not "
+    "be saved, or was changed meanwhile. Check the password and try again."
+)
+"""Why the choice of :data:`PASSWORD_ONLY` is not stored for another remote password than the
+one in the settings (:func:`set_mode`)."""
+
+
+def password_only() -> bool:
+    """Whether the free Cloudflare tunnel may publish this machine without a sign-in.
+
+    Its owner chose so (:data:`PASSWORD_ONLY`) and the mode in force is the
+    free tunnel (:func:`resolve_provider`): whoever has the tunnel's
+    address and the remote password gets in, as on the LAN.  Every other
+    mode needs somebody signed in (:func:`account`).
+    """
+    return load_config().get(PASSWORD_ONLY) is True and resolve_provider() == CLOUDFLARE
+
+
+def may_publish(free: bool = True) -> bool:
+    """Whether the daemon may run a tunnel: somebody is signed in, or the free one needs nobody.
+
+    The remote password, which every tunnel needs as well, is the daemon's
+    to ask for.
+
+    Args:
+        free: Whether the tunnel in question is the free Cloudflare one, as
+            it is when it is the one the settings name
+            (:func:`password_only`).  A daemon asks of the tunnel it
+            would run, which is the one the settings named when it last
+            read them: false for another, and only a sign-in lets that
+            one run, whatever the settings say by now.
+    """
+    return bool(account()) or (free and password_only())
 
 
 def _account(saved: dict[str, str], url: str, name: str) -> str:
@@ -1019,7 +1069,10 @@ def settings_status() -> dict[str, Any]:
     token itself is never told) and that tunnel's address (``tunnelUrl``);
     and the state of the login the sheet started: ``login`` (``pending``
     while it waits for its user) and ``loginError``, which also says why a
-    saved login is not believed (:func:`_unproven`).
+    saved login is not believed (:func:`_unproven`).  ``passwordOnly`` says
+    that nobody is signed in and the free tunnel runs on the remote
+    password alone (:func:`password_only`); a daemon older than that
+    choice sends no such field, which is how a sheet knows not to offer it.
     """
     # Read as one: a sign-out or a sign-in meanwhile must not mix two logins.
     cfg, stored = _settings_and_login()
@@ -1029,9 +1082,11 @@ def settings_status() -> dict[str, Any]:
     signed_in = _account(saved, url, name)
     token, tunnel_url = named_tunnel()
     login = _login
+    mode = resolve_provider()
     return {
         "modes": modes(),
-        "mode": resolve_provider(),
+        "mode": mode,
+        "passwordOnly": not signed_in and cfg.get(PASSWORD_ONLY) is True and mode == CLOUDFLARE,
         "locked": _fixed_mode(),
         "server": url,
         "name": saved["name"] if signed_in else name,
@@ -1045,7 +1100,10 @@ def settings_status() -> dict[str, Any]:
     }
 
 
-def set_mode(mode: str, token: str = "", url: str = "") -> str:
+def set_mode(
+    mode: str, token: str = "", url: str = "", password_only: bool = False,
+    remote_password: str | None = None,
+) -> str:
     """Store *mode* as the tunneling mode, for the Settings sheet.
 
     Args:
@@ -1055,29 +1113,60 @@ def set_mode(mode: str, token: str = "", url: str = "") -> str:
         url: For ``cloudflare-named``, the tunnel's public address, an
             ``https://`` origin or its host name alone; empty keeps the
             configured one.
+        password_only: The owner's choice to run *mode*, which must be the
+            free Cloudflare tunnel, without a sign-in: on the remote
+            password alone (:data:`PASSWORD_ONLY`).  It is stored with the
+            mode, also for nobody, and where the environment names that
+            very mode.
+        remote_password: With *password_only*, the remote password the
+            choice is made for: the one in the box of the Settings sheet,
+            which the sheet saves just before it asks when it was typed
+            there.  The choice is stored only when that is the remote
+            password in the settings.  A save that failed (the settings
+            could not be written, a registered machine did not take it)
+            left another one there, or none, as did a change made
+            elsewhere since the sheet read the settings, and the tunnel
+            is not to be reached with a password other than the one its
+            owner turned it on with.  ``None`` names no password: the
+            choice is for the one in the settings.
 
     Returns:
         Why nothing was stored, empty when *mode* was: the environment fixes
-        the mode, *mode* is unknown, nobody is signed in (:func:`account`),
-        *mode* is unavailable on this machine, or it is ``cloudflare-named``
-        with no token given or configured, an address that is no
-        ``https://`` origin, or a token or address that its environment
-        variable overrides.
+        the mode, *mode* is unknown, *password_only* is asked of another
+        mode than the free tunnel or for another remote password than the
+        one in the settings, nobody is signed in (:func:`account`)
+        and *mode* is not the free tunnel that needs nobody (chosen so
+        now or before), *mode* is unavailable on this machine, or it is
+        ``cloudflare-named`` with no token given or configured, an address
+        that is no ``https://`` origin, or a token or address that its
+        environment variable overrides.
 
     Raises:
         OSError: The settings could not be written.
     """
     refusal = _fixed_mode()
-    if refusal:
+    if refusal and not (password_only and mode == CLOUDFLARE == resolve_provider()):
         return refusal
     offered = {entry["id"]: entry for entry in modes()}
     if mode not in offered:
         return f"Unknown tunneling mode: {mode}"
-    if not account():
+    if password_only and mode != CLOUDFLARE:
+        return _ONLY_FREE
+    if password_only and remote_password is not None:
+        stored = str(load_config().get("remote_password") or "")
+        if not pqc.tokens_equal(remote_password, stored):
+            return _NOT_SAVED
+    chosen = load_config().get(PASSWORD_ONLY) is True
+    if not account() and not (mode == CLOUDFLARE and (password_only or chosen)):
         return "Sign in first."
     if offered[mode].get("unavailable"):
         return f"{offered[mode]['label']}: {offered[mode]['unavailable']}"
-    settings = {"tunnel_provider": mode}
+    settings: dict[str, Any] = {"tunnel_provider": mode}
+    if password_only:
+        settings[PASSWORD_ONLY] = True
+    elif chosen and mode != CLOUDFLARE:
+        # The choice was of the free tunnel: it does not wait for that mode to come back.
+        settings[PASSWORD_ONLY] = False
     if mode == CLOUDFLARE_NAMED:
         token, origin = token.strip(), _https_origin(url)
         if origin is None:
@@ -1374,18 +1463,24 @@ class RelayLogin:
 
         Its URL, the name it granted and the provider that logged the user
         in.  The tunneling mode stays the one in force: the sign-in is what
-        every mode needs, not a choice of the relay's tunnel.  A machine
-        without a remote password gets a random one: nobody reaches it
-        from outside without one.
+        the modes need, not a choice of the relay's tunnel.  The account
+        publishes the machine from here on, so a free tunnel that ran on
+        the remote password alone (:data:`PASSWORD_ONLY`) does so no more:
+        a sign-out then leaves the machine unpublished, as it says.  A
+        machine without a remote password gets a random one: nobody
+        reaches it from outside without one.
         """
         provider, relay_url, _ = self.request
         try:
             ensure_password()
-            save_config({
+            settings: dict[str, Any] = {
                 "kiss_relay_url": relay_url,
                 "kiss_relay_name": _saved_login()["name"],
                 "kiss_relay_login_provider": provider,
-            })
+            }
+            if load_config().get(PASSWORD_ONLY):
+                settings[PASSWORD_ONLY] = False
+            save_config(settings)
         except OSError as exc:  # a TimeoutError on the settings' lock too
             return f"Signed in, but the settings could not be saved: {exc}"
         return ""
@@ -1540,9 +1635,16 @@ def logout() -> None:
     (:mod:`kiss.server.relay_key`), so the next sign-in is held to it.  From
     here on :func:`account` is empty, so the daemon stops its tunnel.
 
+    The choice of the free tunnel on the remote password alone
+    (:data:`PASSWORD_ONLY`) is taken back first, signed in or not: the
+    sheet's "Stop" is this sign-out, and after either the machine is
+    published to nobody.
+
     Raises:
-        OSError: A file could not be deleted.
+        OSError: The setting could not be written, or a file not deleted.
     """
     cancel_login()
+    if load_config().get(PASSWORD_ONLY):
+        save_config({PASSWORD_ONLY: False})
     for name in ("credentials.json", "frpc.toml"):
         (machine_home() / "relay" / name).unlink(missing_ok=True)

@@ -108,6 +108,24 @@ arrive).  A task that is still running is the one row that will change
 task ends -- and the caller holds such rows back with ``--edit-delta``
 (``scripts/sync-task-db.sh`` does, both ways) until they are final.
 
+What a finished task cost is the exception: its machine goes on
+charging its row for what ends after it (a side call that outlives
+its task, each further call of a day's row of the office's spend),
+and a copy made before would say the earlier sum for good.  So the
+manifest also says what each copy TARGET holds in its live files
+cost, the delta names the rows of SOURCE that say more
+(``task_totals``), and the merge raises those copies: ``tokens``,
+``cost`` and ``steps`` each to the larger value, the split by model
+(``model_costs``) with them.  Only a copy is raised, by the row of the
+same machine: the row of a task that ran on TARGET's own machine is
+that machine's record and no other database changes it, and nothing
+is ever lowered.  A copy TARGET's own daemon charges on (a task it
+holds the record of a remote sub-agent of, ``remote_subtasks``, and
+the tasks above it) is left to that daemon, which would add the same
+charge again.  What a machine recorded of its sub-agents on other
+machines (``remote_subtasks``, ``remote_charges``) does not travel:
+each is one daemon's account of what it has charged.
+
 A copied task row also says where it ran: the extract stamps the
 source's own rows (an empty ``machine``) with the source's short host
 name, a row that came to the source from a third machine keeps that
@@ -309,6 +327,11 @@ EVENT_TASKS_TABLE = "event_tasks"
 # placeholder).
 UNFINISHED_RESULT = "Agent Failed Abruptly"
 RUNNING_WINDOW = 300.0
+# In the delta only: what the tasks of SOURCE cost where a copy TARGET holds
+# says less (``_extract_totals``): ``id``, the machine the task ran on, the
+# moment it began and the row's spend columns
+# (``carry_over_tables.SPEND_COLUMNS``).
+TOTALS_TABLE = "task_totals"
 # The task column naming the machine a task ran on: '' on that machine's
 # own database, its short host name on every database a sync copied the
 # row into (see ``_stamp_origin``), so the CHATS panel there can say
@@ -1178,6 +1201,11 @@ def phase_manifest(path: str, args: list[str], inp: BinaryIO, out: BinaryIO) -> 
     in the ``(task_id, seq)`` index, so the events table is never
     scanned however many rows it holds.
 
+    What a task cost does change after it has finished, on the machine
+    it ran on, so the manifest says under ``totals`` what each copy in
+    the target's live files says of that (:func:`_copy_totals`), for
+    the source to name the rows that say more (:func:`_extract_totals`).
+
     Args:
         path: Target database path.
         args: Unused; present for a uniform phase signature.
@@ -1214,11 +1242,79 @@ def phase_manifest(path: str, args: list[str], inp: BinaryIO, out: BinaryIO) -> 
                     ' AND t."id" NOT IN (SELECT id FROM temp."_sync_others" WHERE ran_here)'
                 )
             )
+        totals = _copy_totals(conn, task_cols)
         deleted = _deletions(conn, "main", DELETED_TABLE)
         deleted_chats = _deletions(conn, "main", DELETED_CHATS_TABLE)
     finally:
         conn.close()
-    write_json_gz({"tasks": tasks, "deleted": deleted, "deleted_chats": deleted_chats}, out)
+    write_json_gz(
+        {"tasks": tasks, "totals": totals, "deleted": deleted, "deleted_chats": deleted_chats},
+        out,
+    )
+
+
+def _not_self_charged(conn: sqlite3.Connection) -> str:
+    """List the task rows the target's own daemon charges on in ``temp._self_charged``.
+
+    A daemon charges the growth of its records of remote sub-agents to
+    the row of each record's parent and to the rows above it
+    (``carry_over_tables.note_self_charged``) -- whichever machine the
+    parent ran on: a database that was copied whole holds the sender's
+    records.  A copy raised to what its machine says would be charged
+    that growth a second time when the daemon here asks, so those rows
+    are left to it.  So is a row that names the target's own machine:
+    it ran here, and a database that was copied whole keeps the name
+    the sender knew it by (a merge clears it, :func:`_merge_tasks`).
+
+    Args:
+        conn: Connection to the target, in a transaction; its task
+            table has the :data:`ORIGIN_COLUMN`.
+
+    Returns:
+        The SQL, led by ``AND``, that the task row ``t`` is none of them.
+    """
+    carried = _shipped_module("carry_over_tables")
+    carried.note_self_charged(conn)
+    conn.execute(
+        f'INSERT OR IGNORE INTO temp."_self_charged" SELECT "id" FROM main.{quote_name(TASK_TABLE)}'
+        f' WHERE "id" IS NOT NULL AND {ORIGIN_COLUMN} = ? COLLATE NOCASE',
+        (host_name(),),
+    )
+    return f' AND t."id" NOT IN ({carried.SELF_CHARGED})'
+
+
+def _copy_totals(conn: sqlite3.Connection, columns: list[str]) -> dict[str, list[float]]:
+    """Return what each copy among the target's live task rows says its task cost.
+
+    A copy is a row whose task ran on another machine (its
+    :data:`ORIGIN_COLUMN` names it).  The rows of the target's own
+    machine are left out: no sync changes them.  So are the copies in
+    its archive, which a merge does not write, the rows that are not
+    its owner's and the rows its own daemon charges on
+    (:func:`_not_self_charged`).
+
+    Args:
+        conn: Connection to the target, in the manifest's transaction,
+            its other rows noted by :func:`_note_others`.
+        columns: The columns of its live task table.
+
+    Returns:
+        ``{task_id: [tokens, cost, steps]}``; empty for a target from
+        before one of the columns.
+    """
+    carried = _shipped_module("carry_over_tables")
+    if not {ORIGIN_COLUMN, *carried.SPEND_COLUMNS} <= set(columns):
+        return {}
+    return {
+        str(task_id): spent
+        for task_id, *spent in conn.execute(
+            f'SELECT t."id", {", ".join(carried.spend("t."))}'
+            f" FROM main.{quote_name(TASK_TABLE)} t"
+            f" WHERE t.\"id\" IS NOT NULL AND t.{ORIGIN_COLUMN} != ''"
+            + _owners('t."id"')
+            + _not_self_charged(conn)
+        )
+    }
 
 
 def _deletions(conn: sqlite3.Connection, schema: str, table: str) -> dict[str, float]:
@@ -1305,6 +1401,7 @@ def phase_extract(path: str, args: list[str], inp: BinaryIO, out: BinaryIO) -> N
             _load_target_deletions(conn, manifest.get("deleted") or {})
             _extract_tasks(conn, places)
             _stamp_origin(conn)
+            _extract_totals(conn, places, manifest.get("totals"))
             _extract_events(conn, places)
             _extract_taken_back(conn, own, params)
             _extract_deletions(conn, DELETED_TABLE, manifest.get("deleted") or {})
@@ -1341,6 +1438,11 @@ def _create_delta_tables(conn: sqlite3.Connection, live: Place) -> None:
     for ddl in DELETED_DDL.values():
         conn.execute(ddl.format(schema="main"))
     conn.execute(f'CREATE TABLE main.{quote_name(EVENT_TASKS_TABLE)} ("id" TEXT, "timestamp" REAL)')
+    conn.execute(
+        f'CREATE TABLE main.{quote_name(TOTALS_TABLE)} ("id" TEXT PRIMARY KEY,'
+        f' {ORIGIN_COLUMN} TEXT, "timestamp" REAL, "tokens" INTEGER, "cost" REAL,'
+        ' "steps" INTEGER, "model_costs" TEXT)'
+    )
 
 
 def _load_target_deletions(conn: sqlite3.Connection, deleted: dict[str, Any]) -> None:
@@ -1509,6 +1611,70 @@ def _stamp_origin(conn: sqlite3.Connection) -> None:
         f"UPDATE main.{table} SET {ORIGIN_COLUMN} = ? WHERE COALESCE({ORIGIN_COLUMN}, '') = ''",
         (host_name(),),
     )
+
+
+def _extract_totals(
+    conn: sqlite3.Connection, places: list[Place], totals: dict[str, Any] | None
+) -> None:
+    """Copy what the source's tasks cost into the delta where a copy the target holds says less.
+
+    A finished task's row is charged on after it has travelled: a side
+    call that ends after its task, and each further call of a day's row
+    of the office's spend, raise its ``tokens``, ``cost`` and ``steps``
+    and change its split by model (``model_costs``) on the machine it
+    ran on (``persistence._add_late_usage``).  Each row of the source's
+    owner that is ahead of the target's copy in one of the three goes
+    into :data:`TOTALS_TABLE`, with the machine it ran on as
+    :func:`_stamp_origin` names it and the moment it began, for the
+    merge to raise the copy (:func:`_raise_copies`).  A row is read
+    where it is found first, the live files before the archive.  Whether
+    its task has ended is not asked: a row that is still charged raises
+    its copy to what it says now, and the next sync raises it again.
+
+    Args:
+        conn: Connection to the delta database with the source attached
+            and the source's other rows noted by :func:`_note_others`.
+        places: Where the source's rows are (:func:`database_places`).
+        totals: The manifest's ``{task_id: [tokens, cost, steps]}`` of
+            the target's copies; None for a ``--full`` sync, which
+            carries what every row of the source says.
+    """
+    if totals == {}:
+        return
+    table = quote_name(TASK_TABLE)
+    carried = _shipped_module("carry_over_tables")
+    spent = carried.spend("s.")
+    behind = ""
+    if totals:
+        conn.execute(
+            'CREATE TEMP TABLE "_sync_totals"'
+            " (task_id TEXT PRIMARY KEY, tokens INTEGER, cost REAL, steps INTEGER)"
+        )
+        conn.executemany(
+            'INSERT OR REPLACE INTO temp."_sync_totals" VALUES (?, ?, ?, ?)',
+            [(task_id, *held) for task_id, held in totals.items()],
+        )
+        ahead = " OR ".join(
+            f"{sql} > w.{name}" for sql, name in zip(spent, carried.SPEND_COLUMNS)
+        )
+        behind = f' JOIN temp."_sync_totals" w ON w.task_id = s."id" AND ({ahead})'
+    read: list[str] = []
+    for place in places:
+        columns = set(table_columns(conn, place.history, TASK_TABLE))
+        if {"id", "timestamp", *carried.SPEND_COLUMNS} <= columns:
+            ran_on = f"NULLIF(s.{ORIGIN_COLUMN}, '')" if ORIGIN_COLUMN in columns else "NULL"
+            split = 's."model_costs"' if "model_costs" in columns else "''"
+            conn.execute(
+                f"INSERT INTO main.{quote_name(TOTALS_TABLE)}"
+                f' SELECT s."id", COALESCE({ran_on}, ?), s."timestamp", {", ".join(spent)},'
+                f" {split} FROM {place.history}.{table} s" + behind
+                + ' WHERE s."id" IS NOT NULL'
+                + _owners('s."id"')
+                + _found_first(read, TASK_TABLE, ("id",), "s"),
+                (host_name(),),
+            )
+        read.append(place.history)
+    conn.execute('DROP TABLE IF EXISTS temp."_sync_totals"')
 
 
 def _extract_events(conn: sqlite3.Connection, places: list[Place]) -> None:
@@ -1697,7 +1863,9 @@ def _apply_delta(target_path: str, delta_path: str, commit: bool) -> dict[str, A
             reports exactly what a real run would do.
 
     Returns:
-        Counts of the task rows and event rows inserted and of the chat
+        Counts of the task rows and event rows inserted, of the copies
+        whose spend was raised (``copies_raised``, :func:`_raise_copies`)
+        and of the chat
         summary rows recomputed, the columns added to each table
         (``columns_added``, ``{table: [name, ...]}``), the task
         columns whose older rows were completed (``columns_completed``)
@@ -1727,6 +1895,7 @@ def _apply_delta(target_path: str, delta_path: str, commit: bool) -> dict[str, A
             _spread_deletions(conn)
             _spare_others(conn)
             tasks_inserted = _merge_tasks(conn)
+            copies_raised = _raise_copies(conn)
             events_inserted = _merge_events(conn, live.events)
             columns_completed = _complete_tasks(
                 conn, columns_added[TASK_TABLE], tasks_inserted
@@ -1755,6 +1924,7 @@ def _apply_delta(target_path: str, delta_path: str, commit: bool) -> dict[str, A
         conn.close()
     return {
         "tasks_inserted": tasks_inserted,
+        "copies_raised": copies_raised,
         "events_inserted": events_inserted,
         "deletions_recorded": deletions_recorded,
         "tasks_deleted": tasks_deleted,
@@ -1897,7 +2067,8 @@ def _refuse(conn: sqlite3.Connection, own: str, params: list[Any]) -> None:
         )
     if conn.execute('SELECT 1 FROM temp."_sync_refused" LIMIT 1').fetchone():
         for table, key in (
-            (TASK_TABLE, "id"), (EVENT_TABLE, "task_id"), (EVENT_TASKS_TABLE, "id")
+            (TASK_TABLE, "id"), (EVENT_TABLE, "task_id"), (EVENT_TASKS_TABLE, "id"),
+            (TOTALS_TABLE, "id"),
         ):
             conn.execute(
                 f"DELETE FROM delta.{quote_name(table)} WHERE {quote_name(key)} IN"
@@ -2256,7 +2427,8 @@ def _merge_tasks(conn: sqlite3.Connection) -> int:
 
     Task ids are unique and a task row is immutable once created, so an
     id that is already in the target denotes the very same row and the
-    incoming copy is simply skipped; the target's rows are never updated.
+    incoming copy is simply skipped; the target's rows are never updated
+    (what a copy says its task cost is raised by :func:`_raise_copies`).
     Only the columns the delta carries are written: a column the target
     gained in a later release than the source runs keeps its declared
     default for the incoming rows (see :func:`_complete_tasks`).  A row
@@ -2293,6 +2465,43 @@ def _merge_tasks(conn: sqlite3.Connection) -> int:
             (host_name(),),
         )
     return inserted
+
+
+def _raise_copies(conn: sqlite3.Connection) -> int:
+    """Raise what the target's copies say their tasks cost to what the delta says of them.
+
+    The delta's :data:`TOTALS_TABLE` holds the rows of the source that
+    are ahead of a copy the target listed (:func:`_extract_totals`).  A
+    copy is a live row whose task ran on another machine, and it is
+    raised by the row of that same machine only: the row of a task that
+    ran on the target's own machine is that machine's record of it, and
+    what another database says of it changes nothing here.  Nor is a
+    row raised that the target's own daemon charges on
+    (:func:`_not_self_charged`).  The rule of the raise itself is
+    ``carry_over_tables.raise_spend``, which a database replaced whole
+    follows too: the two rows are of one task where they began at the
+    same moment, each of ``tokens``, ``cost`` and ``steps`` is raised to
+    the larger value and none is lowered, and the split by model comes
+    with them where the delta's row is behind in none of the three.  A
+    target from before one of the columns has no copy to raise.
+
+    Args:
+        conn: Target connection with the delta attached as ``delta``,
+            inside the merge transaction.
+
+    Returns:
+        The number of task rows raised.
+    """
+    if ORIGIN_COLUMN not in table_columns(conn, "main", TASK_TABLE):
+        return 0
+    raised: int = _shipped_module("carry_over_tables").raise_spend(
+        conn,
+        "delta",
+        TOTALS_TABLE,
+        f" AND t.{ORIGIN_COLUMN} != '' AND t.{ORIGIN_COLUMN} = d.{ORIGIN_COLUMN} COLLATE NOCASE"
+        + _not_self_charged(conn),
+    )
+    return raised
 
 
 def _merge_events(conn: sqlite3.Connection, events: str) -> int:
@@ -3179,10 +3388,12 @@ def format_stats(source: Location, target: Location, stats: dict[str, Any]) -> s
     chats = stats.get("chats_refreshed", 0)
     deleted = stats.get("tasks_deleted", 0)
     taken_back = stats.get("tasks_taken_back", 0)
+    raised = stats.get("copies_raised", 0)
     if stats["dry_run"]:
         applied = (
             f"would add {stats['tasks_inserted']} task row(s)"
             f" and {stats['events_inserted']} event row(s)"
+            + (f", raise {raised} task row(s) to what the task cost since" if raised else "")
             + (f", delete {deleted} task row(s)" if deleted else "")
             + (f", take back {taken_back} task row(s) of other users" if taken_back else "")
             + f" and refresh {chats} chat summary row(s)"
@@ -3191,6 +3402,7 @@ def format_stats(source: Location, target: Location, stats: dict[str, Any]) -> s
         applied = (
             f"{stats['tasks_inserted']} task row(s) added,"
             f" {stats['events_inserted']} event row(s) added,"
+            + (f" {raised} task row(s) raised to what the task cost since," if raised else "")
             + (f" {deleted} task row(s) deleted," if deleted else "")
             + (f" {taken_back} task row(s) of other users taken back," if taken_back else "")
             + f" {chats} chat summary row(s) refreshed"

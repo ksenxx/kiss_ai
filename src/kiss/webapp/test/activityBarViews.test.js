@@ -471,24 +471,36 @@ async function main() {
     win.close();
   });
 
-  test('Explorer and Source Control load when their app tab is shown', () => {
+  test('Explorer and Source Control load when their app is shown', () => {
+    // A page from before the Apps lost their header may have stored
+    // them as folded; with no button left to unfold them, the page
+    // does not obey that.
     const {win, posted} = makePage({collapsed: 'meta-launcher-section'});
     const section = byId(win, 'meta-launcher-section');
-    const toggle = section.querySelector('.meta-section-toggle');
     const grid = byId(win, 'meta-launcher');
-    const dock = byId(win, 'app-dock');
+    const host = byId(win, 'meta-app-host');
     const explorer = byId(win, 'explorer-app');
     const scm = byId(win, 'source-control-app');
     assert.ok(!section.hidden && section.closest('#meta-panel'));
-    assert.strictEqual(toggle.textContent, 'Apps');
+    assert.strictEqual(section.getAttribute('aria-label'), 'Apps');
+    assert.strictEqual(
+      section.querySelector('.sidebar-hdr, .meta-section-toggle'),
+      null,
+    );
+    // The search box is the section's first row.
+    assert.ok(
+      section.firstElementChild.contains(byId(win, 'meta-launcher-query')),
+    );
     assert.ok(grid.contains(byId(win, 'explorer-app-btn')));
     assert.ok(grid.contains(byId(win, 'source-control-app-btn')));
-    assert.ok(dock.contains(explorer) && dock.contains(scm));
+    // Both windows wait in the section, out of sight.
+    assert.ok(host.hidden && section.contains(host));
+    assert.ok(host.contains(explorer) && host.contains(scm));
+    assert.ok(explorer.hidden && scm.hidden);
     // The history panel holds the Chats view only.
     assert.ok(!byId(win, 'sidebar-tab-history-panel').hidden);
-    // The section came back collapsed from the last visit.
-    assert.ok(section.classList.contains('collapsed'));
-    assert.strictEqual(toggle.getAttribute('aria-expanded'), 'false');
+    // The section is open, whatever the last visit stored.
+    assert.ok(!section.classList.contains('collapsed'));
     // No workspace yet: nothing was asked, the tree says so.
     assert.strictEqual(ofType(posted, 'listDir').length, 0);
     assert.strictEqual(
@@ -499,17 +511,15 @@ async function main() {
     pinWorkspace(win);
     assert.strictEqual(ofType(posted, 'listDir').length, 0);
     assert.strictEqual(ofType(posted, 'gitStatus').length, 0);
-    // Unfolding the launcher alone does not load either view.
+    // Bringing the launcher on show alone does not load either view.
     showSection(win, 'meta-launcher-section');
     assert.ok(!section.classList.contains('collapsed'));
-    assert.strictEqual(toggle.getAttribute('aria-expanded'), 'true');
     assert.strictEqual(ofType(posted, 'listDir').length, 0);
     assert.strictEqual(ofType(posted, 'gitStatus').length, 0);
     showApp(win, 'explorer');
-    const explorerView = explorer.closest('.kapp-tab-view');
     assert.ok(explorer.contains(byId(win, 'meta-explorer-pane')));
     assert.ok(explorer.contains(byId(win, 'explorer-refresh')));
-    assert.ok(dock.contains(scm));
+    assert.ok(!explorer.hidden && scm.hidden && grid.hidden);
     assert.strictEqual(win.PanelExpand.expanded(), null);
     assert.strictEqual(ofType(posted, 'listDir').length, 1);
     assert.strictEqual(ofType(posted, 'listDir')[0].path, WD);
@@ -522,45 +532,26 @@ async function main() {
       entries: [{name: 'a.txt', type: 'file'}],
     });
     showApp(win, 'source-control');
-    const scmView = scm.closest('.kapp-tab-view');
     assert.ok(scm.contains(byId(win, 'meta-scm-pane')));
     assert.ok(scm.contains(byId(win, 'scm-refresh')));
-    assert.strictEqual(explorerView.style.display, 'none');
+    assert.ok(explorer.hidden && !scm.hidden);
     assert.strictEqual(win.PanelExpand.expanded(), null);
     assert.strictEqual(ofType(posted, 'gitStatus').length, 1);
     assert.strictEqual(ofType(posted, 'gitLog').length, 1);
     assert.strictEqual(ofType(posted, 'listDir').length, 1);
-    // Task news leaves the Explorer, behind the other tab, as it is; it
-    // catches up when its tab is picked -- here from the keyboard.
+    // Neither app opened a tab of the content window.
+    assert.strictEqual(rowsIn(win, '.chat-tab.content-tab').length, 0);
+    // Task news leaves the Explorer, which is not the open app, as it
+    // is, and the grid that the back button brings back asks for
+    // nothing; the Explorer catches up when it is opened again.
     send(win, {type: 'tasks_updated'});
     assert.strictEqual(ofType(posted, 'listDir').length, 1);
-    const tabs = rowsIn(win, '.chat-tab.content-tab');
-    assert.deepStrictEqual(
-      tabs.map(tab => tab.querySelector('.chat-tab-label').textContent),
-      ['Explorer', 'Source Control'],
-    );
-    tabs[1].focus();
-    key(win, tabs[1], 'ArrowLeft');
-    assert.strictEqual(win.document.activeElement, tabs[0]);
-    key(win, tabs[0], 'Enter');
-    assert.notStrictEqual(explorerView.style.display, 'none');
-    assert.strictEqual(scmView.style.display, 'none');
-    assert.strictEqual(ofType(posted, 'listDir').length, 2);
-    // Clicking the tile again reuses the tab. Folding Apps leaves it open.
+    click(win, byId(win, 'meta-app-back'));
+    assert.ok(host.hidden && scm.hidden && !grid.hidden);
+    assert.strictEqual(ofType(posted, 'listDir').length, 1);
     showApp(win, 'explorer');
-    assert.strictEqual(rowsIn(win, '.chat-tab.content-tab').length, 2);
-    click(win, toggle);
-    assert.strictEqual(
-      win.localStorage.getItem('kiss-meta-section-collapsed:' + section.id),
-      '1',
-    );
-    assert.notStrictEqual(explorerView.style.display, 'none');
-    const selected = win.document.querySelector(
-      '.chat-tab.content-tab[aria-selected="true"]',
-    );
-    assert.strictEqual(selected.dataset.tabId, explorerView.dataset.tabId);
-    click(win, selected.querySelector('.chat-tab-close'));
-    assert.ok(dock.contains(explorer), 'closing the tab docks the app');
+    assert.ok(!explorer.hidden && scm.hidden);
+    assert.strictEqual(ofType(posted, 'listDir').length, 2);
     win.close();
   });
 

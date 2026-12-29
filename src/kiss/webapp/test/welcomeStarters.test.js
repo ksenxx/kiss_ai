@@ -238,6 +238,47 @@ async function testTheWelcomeScreenIsSeenToGo() {
   console.log('  ok - the welcome screen is seen to go, for the time the stylesheet gives it');
 }
 
+function testAScreenThatGoesKeepsTheRowsItIsLaidOutIn() {
+  const page = makePage({leave: '30s'});
+  const {win, tabId, welcome} = page;
+  // jsdom lays no grid out: what a browser tells of the screen's rows
+  // is told here.  Chromium tells six digits of a height, and a very
+  // large one with an exponent.
+  const told = '170.078px 48px 0px 9999.99px 10000px 12345.6px 1e+06px';
+  const computed = win.getComputedStyle;
+  win.getComputedStyle = (el, pseudo) => {
+    const style = computed.call(win, el, pseudo);
+    if (el !== welcome) return style;
+    return new Proxy(style, {
+      get: (target, key) =>
+        key === 'gridTemplateRows' ? told : Reflect.get(target, key, target),
+    });
+  };
+  send(win, {type: 'setTaskText', text: TASK, tabId});
+  assert.deepStrictEqual(standing(page), LEAVING);
+  const held = welcome.style.gridTemplateRows.split(' ');
+  // A row is held one higher in its sixth digit: the browser cuts a
+  // height down to a 64th of a pixel, and the row is no lower then
+  // than it was (170.078125px is told as 170.078px) ...
+  assert.deepStrictEqual(
+    held.slice(0, 4).map(height => [
+      Math.round(parseFloat(height) * 1e4),
+      height.endsWith('px'),
+    ]),
+    [
+      [1700790, true],
+      [480001, true],
+      [0, true],
+      [100000000, true],
+    ],
+  );
+  // ... and one whose sixth digit is more than such a step, or that
+  // is told in another way, is held as it is told.
+  assert.deepStrictEqual(held.slice(4), ['10000px', '12345.6px', '1e+06px']);
+  win.close();
+  console.log('  ok - a screen that goes keeps the rows it is laid out in');
+}
+
 function testWhereNothingMovesTheWelcomeScreenIsGoneAtOnce() {
   // No time for the leave: none named (a stylesheet without the
   // rule), or none wanted (0s, as where motion is reduced).
@@ -563,6 +604,7 @@ function testAnAnswerWithNoTranscriptShowsTheWelcomeScreen() {
 async function main() {
   await testAStarterTypesItsPromptAndSendsNothing();
   await testTheWelcomeScreenIsSeenToGo();
+  testAScreenThatGoesKeepsTheRowsItIsLaidOutIn();
   testWhereNothingMovesTheWelcomeScreenIsGoneAtOnce();
   await testALeaveEndsWhenTheScreenComesBackOrTheChatLeaves();
   testAReloadOnAChatWithATaskShowsNoWelcomeScreen();

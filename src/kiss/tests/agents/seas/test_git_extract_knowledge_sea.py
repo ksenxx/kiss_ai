@@ -16,6 +16,7 @@ index report and the page write really flow through tool results.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import errno
 import io
 import os
@@ -25,11 +26,12 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Container, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import partial
@@ -41,6 +43,7 @@ import yaml
 
 from kiss.agents.seas.git_extract_knowledge import git_extract_knowledge_sea as sea
 from kiss.agents.seas.git_extract_knowledge import git_knowledge_index as index
+from kiss.agents.seas.git_extract_knowledge import git_knowledge_pages as pages
 from kiss.agents.seas.git_extract_knowledge.git_extract_knowledge_sea import (
     GitExtractKnowledgeSea,
 )
@@ -52,16 +55,29 @@ from kiss.agents.seas.git_extract_knowledge.git_knowledge_store import (
     query_tokens,
 )
 from kiss.agents.sorcar import cron_agent, sea_commands
+from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.cron_agent import compute_next_run, cron_job, load_jobs, save_jobs
 from kiss.agents.sorcar.sea_apply import apply_sea
+from kiss.core import config as config_module
+from kiss.core import stop_signal
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
+from kiss.core.memoryfield import index as vector_index
 from kiss.core.memoryfield.pages import MemoryDir
+from kiss.core.models import model_info
+from kiss.core.models.model_info import calculate_cost
 from kiss.core.processes import pid_alive
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.core.tool_verdict import ALLOW
 from kiss.core.utils import rmtree_force
-from kiss.tests.agents.seas.conftest import git, run_sea
+from kiss.tests.agents.seas.conftest import (
+    JUDGE,
+    git,
+    judge_model,
+    prompts,
+    registered,
+    run_sea,
+)
 from kiss.tests.agents.seas.sea_contract import (
     assert_worker_contract,
     system_message,
@@ -70,10 +86,13 @@ from kiss.tests.agents.seas.sea_contract import (
 )
 from kiss.tests.agents.seas.test_recommendations_sea import _wait_until_asking_for
 from kiss.tests.agents.sorcar.local_model_server import (
+    MODEL,
     finish_body,
+    text_body,
     tool_call_body,
 )
 from kiss.tests.conftest import IS_WINDOWS, posix_only, wait_for
+from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOpenAIServer
 
 _SEA_PATH = Path(sea.__file__).resolve()
 
@@ -185,6 +204,12 @@ def _store(repo: Path) -> KnowledgeStore:
     return KnowledgeStore(index.store_path(repo))
 
 
+def _store_sql(repo: Path, statement: str) -> None:
+    """Run *statement* on the database of the store of *repo*, as any SQLite client can."""
+    with contextlib.closing(sqlite3.connect(index.store_path(repo))) as conn, conn:
+        conn.execute(statement)
+
+
 def _index(repo: Path, store: KnowledgeStore) -> index.IndexReport:
     """Index *repo* into *store* under the store's index lock, as the tool does."""
     with index.index_lock(store):
@@ -202,12 +227,29 @@ def test_sea_methods_follow_the_contract(tmp_path: Path) -> None:
     # indexing sub-agents; ``system_prompt`` is a hook the daemon applies
     # (checked below through ``apply_sea``).
     assert_worker_contract(sea, agent, {"tool_profile": "full"})
+    description = agent.description()
+    assert "a git repository or a plain folder" in description and "at 03:00" in description
+    # Which files get a page of their own is said as the pages module decides it.
+    own_page = f"per file of {pages.MIN_PAGE_LINES} lines or more and per document or data file"
+    assert own_page in description and "shorter files are described there" in description
     names = [tool.__name__ for tool in agent.tools([])]
     assert names == [
         "index_repo",
         "knowledge_status",
+        "generate_pages",
+        "stale_pages",
+        "check_memory",
         "knowledge_search",
         "knowledge_read",
+        "knowledge_read_file",
+        "knowledge_grep",
+        "knowledge_tree",
+        "knowledge_outline",
+        "knowledge_symbol",
+        "knowledge_history",
+        "knowledge_sql",
+        "knowledge_export",
+        "knowledge_coverage",
         "list_knowledge_pages",
         "read_knowledge_page",
         "search_knowledge_pages",
@@ -219,9 +261,17 @@ def test_sea_methods_follow_the_contract(tmp_path: Path) -> None:
     # ``system_prompt`` REPLACES the assembled prompt with the filled template.
     prompt = agent.system_prompt("ASSEMBLED")
     assert "ASSEMBLED" not in prompt
-    assert "{python}" not in prompt and "{module}" not in prompt
-    assert f"{shlex.quote(sys.executable)} -m {sea.MODULE} write-page" in prompt
+    assert not re.search(r"\{\w+\}", prompt)
+    assert f"one per file of {pages.MIN_PAGE_LINES} lines or more" in prompt
+    assert f"Bash`, each as `{shlex.quote(sys.executable)} -m {sea.MODULE} <command>" in prompt
+    assert f"(default ${sea.PAGES_BUDGET_USD:g})" in prompt
     assert "ABSOLUTE path" in prompt
+    # Every tool is named in the prompt, and every CLI command the prompt gives a
+    # sub-agent is one the parser takes.
+    assert not [name for name in names if f"`{name}" not in prompt]
+    commands = re.findall(r"^  ([a-z-]+) <repo>", prompt, re.MULTILINE)
+    assert len(commands) == 14 and all(_cli_takes(command) for command in commands)
+    assert not _cli_takes("read-files")
     # A page file is in the scratch dir, named as Task Settings names it, not in ``tmp/``.
     assert "`<scratch dir>/conventions.md`, in the Scratch dir of Task Settings" in " ".join(
         prompt.split())
@@ -312,13 +362,26 @@ def test_full_index_builds_every_block_kind_and_the_lookup_page(repo: Path) -> N
     memory_dir = _memory_dir(repo)
     assert memory_dir == kiss_home() / "memories" / "ledger"
     lookup = MemoryDir(memory_dir).read(sea.LOOKUP_PAGE)
-    command = f"{shlex.quote(sys.executable)} -m {sea.MODULE} search {shlex.quote(str(repo))}"
+    # The page has its index row already: a search of a large memory finds it at once.
+    slug, tools = sea._memory_tools(memory_dir)
+    assert sea.LOOKUP_PAGE in tools.indexes[slug].frontmatters()
+    # Addressed by the memory's name: the page is right where the checkout is not.
+    command = f"    {shlex.quote(sys.executable)} -m {sea.MODULE} tree ledger --depth 2\n"
     assert command in lookup.body
+    assert "Example: `symbol ledger open_account`" in lookup.body  # a definition it has
     assert str(store.path) in lookup.body and head[:12] in lookup.body
-    assert "at 04:00, local time of the machine" in lookup.body
+    said = " ".join(lookup.body.split())
+    assert f"per file of {pages.MIN_PAGE_LINES} lines or more" in said
+    assert 'the cron job "git-knowledge daily update: ledger" refreshes the memory' in said
+    # The hour is the one a new job gets: the job keeps another that was set by hand.
+    assert "every night while the kiss-web daemon runs: by default at 03:00, local time" in said
+    # No count that writing the page itself changes: ``status`` has the live numbers.
+    assert "full-text blocks (`status ledger` counts them by kind)" in said
+    assert "note 0" not in said and "every commit with its per-file patches" in said
+    assert "`tag:v1.0`, `branch:main`, `author:<email>`" in said
     # The lookup page itself is mirrored as a note block.
     assert store.get(f"note:{sea.LOOKUP_PAGE}") is not None
-    assert "curated pages mirrored as note blocks: 1" in report
+    assert "pages mirrored as note blocks: 1" in report
 
 
 def test_incremental_index_tracks_changes_and_dropped_commits(repo: Path) -> None:
@@ -603,6 +666,9 @@ def test_lookups_beyond_the_budget_are_drained_by_the_next_runs(
     report = _index(repo, store)
     assert report.commits_indexed == 1 and report.changed_paths == ["f0.txt", "f1.txt"]
     assert index.pending_touches(store) == ["f2.txt"]
+    store.set_meta(pending_touch="{")  # what is no list of paths names no path to look up
+    assert index.pending_touches(store) == []
+    store.set_meta(pending_touch='["f2.txt"]')
     stale = store.get("file:f2.txt")
     assert stale is not None and f"last commit: {executable[:12]}" not in stale.text
     # A run that dies after its lookups, before the file is written again, leaves the file
@@ -685,25 +751,85 @@ def test_a_run_that_fails_in_the_commit_stream_loses_no_last_commit(tmp_path: Pa
 
 
 def test_index_errors_for_bad_specs_and_empty_repositories(tmp_path: Path) -> None:
-    """Non-repositories, relative paths and commit-less repositories are reported, not raised."""
-    assert sea.index_repo(str(tmp_path / "missing")).startswith("Error: ")
+    """Missing and relative paths, the root of the file system and commit-less repositories
+    are reported, not raised.  (A directory outside any repository is a source now: a
+    plain folder, see ``test_a_folder_memory_answers_after_the_folder_is_deleted``.)"""
+    missing = str(tmp_path / "missing")
+    assert sea.index_repo(missing) == f"Error: {missing!r} is not a directory or a repository URL"
     assert "relative path" in sea.index_repo("relative/dir")
     assert "relative path" in sea.index_repo(".")
-    plain = tmp_path / "plain"
-    plain.mkdir()
-    assert "not inside a git work tree" in sea.index_repo(str(plain))
+    assert "is the root of the file system" in sea.index_repo(os.path.abspath(os.sep))
     empty = tmp_path / "empty"
     git(tmp_path, "init", "-q", str(empty))
     assert "has no commits yet" in sea.index_repo(str(empty))
-    assert sea.knowledge_status(str(plain)).startswith("Error: ")
-    assert sea.knowledge_search(str(plain), "x").startswith("Error: ")
-    assert sea.knowledge_read(str(plain), "repo").startswith("Error: ")
-    assert sea.list_knowledge_pages(str(plain)).startswith("Error: ")
-    assert sea.read_knowledge_page(str(plain), "overview").startswith("Error: ")
-    assert sea.search_knowledge_pages(str(plain), "q").startswith("Error: ")
-    assert sea.write_knowledge_page(str(plain), "overview", "x").startswith("Error: ")
-    assert sea.delete_knowledge_page(str(plain), "overview").startswith("Error: ")
-    assert sea.schedule_daily_update(str(plain)).startswith("Error: ")
+    assert sea.knowledge_status(missing).startswith("No memory yet")
+    for lookup in (
+        partial(sea.knowledge_search, missing, "x"),
+        partial(sea.knowledge_read, missing, "repo"),
+        partial(sea.knowledge_read_file, missing, "a.py"),
+        partial(sea.knowledge_grep, missing, "x"),
+        partial(sea.knowledge_tree, missing),
+        partial(sea.knowledge_outline, missing, "a.py"),
+        partial(sea.knowledge_symbol, missing, "x"),
+        partial(sea.knowledge_history, missing),
+        partial(sea.knowledge_sql, missing, "SELECT 1"),
+        partial(sea.knowledge_export, missing, str(tmp_path / "out")),
+        partial(sea.knowledge_coverage, missing),
+        partial(sea.generate_pages, missing, model="none"),
+        partial(sea.stale_pages, missing),
+        partial(sea.check_memory, missing),
+    ):
+        assert lookup().startswith(f"Error: no knowledge store for {missing!r}"), lookup
+    for page_tool in (
+        partial(sea.list_knowledge_pages, missing),
+        partial(sea.read_knowledge_page, missing, "overview"),
+        partial(sea.search_knowledge_pages, missing, "q"),
+        partial(sea.write_knowledge_page, missing, "overview", "x"),
+        partial(sea.delete_knowledge_page, missing, "overview"),
+        partial(sea.schedule_daily_update, missing),
+    ):
+        assert page_tool() == f"Error: {missing!r} is not a directory or a repository URL"
+    # A name that cannot be a memory's, and a model nobody serves, are errors too.
+    assert sea.list_knowledge_pages("no/such").startswith("Error: no knowledge store for")
+    assert sea.generate_pages(missing, model="no-such-model-x") == (
+        "Error: unknown model 'no-such-model-x'."
+    )
+    assert not (tmp_path / "out").exists()
+    (kiss_home() / "memories" / "Not A Memory").mkdir(parents=True)
+    assert sea.list_knowledge_pages("Not A Memory").startswith("Error: Invalid memory name")
+    # Text that can name nothing is refused as such by every kind of tool.  Each was an
+    # exception out of the tool: a NUL, which the file system and git take for no name
+    # (``ValueError``), and half of a surrogate pair, which is how the name of a file that
+    # is not UTF-8 is read and which SQLite cannot hold (``UnicodeEncodeError``, for a
+    # folder at such a path after the run had indexed it).
+    for unnameable, why in (
+        (f"{missing}\0x", "has a NUL character"),
+        ("https://host.invalid/a\0b.git", "has a NUL character"),
+        (f"{missing}\udcff", "is not valid UTF-8 text (surrogates not allowed)"),
+    ):
+        for tool in (
+            sea.index_repo, sea.knowledge_status, sea.knowledge_tree, sea.list_knowledge_pages,
+            sea.schedule_daily_update,
+        ):
+            assert tool(unnameable) == f"Error: {unnameable!r} {why}: it names nothing", tool
+    if not IS_WINDOWS:  # which guesses a profile directory for any user name
+        # The home of a user who has none is no directory (``RuntimeError``): the text stays
+        # as it is, a relative path and the name of no memory.
+        nobody = "~no-such-user-of-this-test/shop"
+        assert "is a relative path" in sea.index_repo(nobody)
+        assert sea.knowledge_status(nobody).startswith("No memory yet")
+        for tool in (sea.knowledge_tree, sea.list_knowledge_pages):
+            assert tool(nobody).startswith(f"Error: no knowledge store for {nobody!r}"), tool
+    # A folder without a file is a source like another: its lookup page says so and lists
+    # the commands without examples, which named a ``README.md`` it does not have.
+    _forget("bare")
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert sea.index_repo(str(bare)).startswith(f"folder: {bare}\n")
+    page = MemoryDir(kiss_home() / "memories" / "bare").read(sea.LOOKUP_PAGE).body
+    assert "\nThe last index run found no file in the folder: " in page
+    assert "Example:" not in page and "README.md" not in page
+    assert f"\n    {shlex.quote(sys.executable)} -m {sea.MODULE} status bare\n" in page
 
 
 def test_url_specs_are_cloned_under_kiss_home_and_kept_in_sync(tmp_path: Path) -> None:
@@ -715,7 +841,7 @@ def test_url_specs_are_cloned_under_kiss_home_and_kept_in_sync(tmp_path: Path) -
     url = bare.as_uri()
     assert index.is_url(url) and index.is_url("git@github.com:o/r.git")
     assert not index.is_url("/x/y")
-    checkout = index.resolve_repo(url)
+    checkout = index.sync_checkout(url)
     assert checkout == (kiss_home() / "knowledge" / "checkouts" / "ledger-remote").resolve()
     assert git(checkout, "rev-parse", "HEAD") == git(origin, "rev-parse", "HEAD")
     assert sea.knowledge_status(url).startswith("No memory yet")
@@ -728,10 +854,51 @@ def test_url_specs_are_cloned_under_kiss_home_and_kept_in_sync(tmp_path: Path) -
     git(origin, "add", "-A")
     git(origin, "commit", "-q", "-m", "more docs")
     git(origin, "push", "-q", str(bare), "main")
-    assert index.resolve_repo(url) == checkout
+    assert index.sync_checkout(url) == checkout
     assert git(checkout, "rev-parse", "HEAD") == git(origin, "rev-parse", "HEAD")
     report = _index(checkout, _store(checkout))
     assert report.mode == "incremental" and report.changed_paths == ["docs/more.md"]
+
+    # ``index_repo`` fetches on every call: it took the checkout this process had resolved
+    # first, so the nightly refresh of a daemon never saw a commit made after its start.
+    # No other tool fetches, in this process or in one that has resolved nothing yet.
+    (origin / "docs" / "later.md").write_text("# Later\n")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-q", "-m", "later docs")
+    git(origin, "push", "-q", str(bare), "main")
+    indexed, head = git(checkout, "rev-parse", "HEAD"), git(origin, "rev-parse", "HEAD")
+    try:
+        assert sea.schedule_daily_update(url).startswith("created:")
+        out = _spawn_cli(tmp_path, "schedule", url)
+        assert out.returncode == 0 and out.stdout.startswith("Already scheduled: "), out.stderr
+        [job] = [job for job in load_jobs() if job["name"].endswith(": ledger-remote")]
+        assert f"task       = {f'update {url}'!r}" in job["prompt"]
+    finally:
+        _remove_cron_jobs_named(sea.JOB_NAME_PREFIX + "ledger-remote")
+    assert f"last indexed HEAD: {indexed} " in sea.knowledge_status(url)
+    assert sea.list_knowledge_pages(url).startswith("ledger-remote/")
+    assert git(checkout, "rev-parse", "HEAD") == indexed != head
+    if not IS_WINDOWS:  # a directory is closed with chmod
+        # Nor when the checkouts cannot be listed: the checkout of a URL is looked for in
+        # the two directories it can be cloned into, not in a listing (in which the URL
+        # passed for one without a checkout, and the tool fetched into the one it has).
+        checkouts = kiss_home() / "knowledge" / "checkouts"
+        try:
+            with _mode(checkouts, 0o300):
+                assert sea.schedule_daily_update(url).startswith("created:")
+            with _mode(checkouts, 0):  # nor is a checkout that cannot be looked at none
+                refused = sea.schedule_daily_update(url)
+        finally:
+            _remove_cron_jobs_named(sea.JOB_NAME_PREFIX + "ledger-remote")
+        assert refused == (
+            f"Error: the nightly job of {url!r} could not be scheduled: [Errno 13] Permission "
+            f"denied: {str(checkout / '.git')!r}"
+        )
+        assert git(checkout, "rev-parse", "HEAD") == indexed
+    again = sea.index_repo(url)
+    assert "mode: incremental" in again and "docs/later.md" in again
+    assert git(checkout, "rev-parse", "HEAD") == _store(checkout).get_meta("head") == head
+    assert "# Later" in sea.knowledge_read_file(url, "docs/later.md")
 
     # Another remote with the same repository name gets its own checkout.
     other_dir = tmp_path / "other"
@@ -742,10 +909,50 @@ def test_url_specs_are_cloned_under_kiss_home_and_kept_in_sync(tmp_path: Path) -
     git(other, "commit", "-q", "-m", "other")
     other_bare = other_dir / "ledger-remote.git"
     git(other_dir, "clone", "-q", "--bare", str(other), str(other_bare))
-    second = index.resolve_repo(other_bare.as_uri())
+    second = index.sync_checkout(other_bare.as_uri())
     assert second != checkout and second.name.startswith("ledger-remote-")
     assert (second / "ONLY_IN_OTHER").exists() and not (checkout / "ONLY_IN_OTHER").exists()
-    assert index.resolve_repo(other_bare.as_uri()) == second  # stable on the next call
+    assert index.sync_checkout(other_bare.as_uri()) == second  # stable on the next call
+    # A checkout that was never indexed, and that this process's tools never resolved, is
+    # found by its origin: a tool that is not ``index_repo`` does not fetch into it either.
+    (other / "LATER").write_text("x\n")
+    git(other, "add", "-A")
+    git(other, "commit", "-q", "-m", "later")
+    git(other, "push", "-q", str(other_bare), "main")
+    cloned = git(second, "rev-parse", "HEAD")
+    assert not sea.list_knowledge_pages(other_bare.as_uri()).startswith("Error")
+    assert git(second, "rev-parse", "HEAD") == cloned != git(other, "rev-parse", "HEAD")
+    # What a killed clone left is no checkout, and only ``index_repo`` makes one: a tool that
+    # lists or reads pages cloned the URL to learn the name of its memory.
+    _forget("third")
+    third = tmp_path / "third.git"
+    git(tmp_path, "clone", "-q", "--bare", str(origin), str(third))
+    left = checkout.with_name("third~cloning")
+    git(tmp_path, "clone", "-q", third.as_uri(), str(left))
+    never = f"Error: {third.as_uri()!r} has no checkout yet: only index_repo clones a URL"
+    for answer in (
+        sea.list_knowledge_pages(third.as_uri()),
+        sea.read_knowledge_page(third.as_uri(), "overview"),
+        sea.write_knowledge_page(third.as_uri(), "early", "x"),
+        sea.schedule_daily_update(third.as_uri()),
+    ):
+        assert answer.startswith(never), answer
+    assert left.exists() and not checkout.with_name("third").exists()
+    assert "mode: full" in sea.index_repo(third.as_uri())
+    assert (checkout.with_name("third") / ".git").exists() and not left.exists()
+    assert sea.list_knowledge_pages(third.as_uri()).startswith("third/")
+    # A run says which URL its checkout was cloned from with its first write, as it says
+    # the directory: one that died in the directory another URL had held left that URL's
+    # name on the store, which then answered for it, and not for the URL of its files.
+    rmtree_force(checkout.with_name("third"))
+    fourth = other_dir / "third.git"
+    git(other_dir, "clone", "-q", "--bare", str(other), str(fourth))
+    memory = kiss_home() / "memories" / "third"
+    _store_at(memory, "ALTER TABLE files RENAME COLUMN language TO tongue")
+    assert sea.index_repo(fourth.as_uri()).startswith("Error: the knowledge store of ")
+    assert index.find_store(fourth.as_uri()) == memory / index.STORE_NAME
+    with pytest.raises(index.NoStoreError):
+        index.find_store(third.as_uri())
 
 
 def test_search_tokenizes_queries_filters_kinds_and_paths(repo: Path) -> None:
@@ -871,16 +1078,28 @@ def test_pages_are_written_to_the_domain_memory_and_mirrored(repo: Path) -> None
     assert store.keys("note") == ["note:guide", f"note:{sea.LOOKUP_PAGE}"]
     assert sea.delete_knowledge_page(str(repo), "guide.md").startswith("Deleted")
     assert store.keys("note") == [f"note:{sea.LOOKUP_PAGE}"]
+    # A title that arrives with the rest of the tool call in it is cut at the title; the
+    # summary it carries is taken when the call has none of its own.
+    mangled = 'Real title</title>\n\n<parameter name="summary">Carried\n summary.'
+    for title, summary, expected in (
+        (mangled, "", ("Real title", "Carried summary.")),
+        (mangled, "Given summary.", ("Real title", "Given summary.")),
+        ("Cut title</title>", "", ("Cut title", "")),
+    ):
+        sea.write_knowledge_page(str(repo), "mangled", "# M\n\nbody", title, summary)
+        page = MemoryDir(_memory_dir(repo)).read("mangled")
+        assert (page.title, page.summary) == expected
+        sea.delete_knowledge_page(str(repo), "mangled")
 
 
-def test_daily_schedule_is_four_in_the_morning_local_time() -> None:
-    """The cron scheduler, fed the expression, fires at 04:00 local time, summer or winter.
+def test_daily_schedule_is_three_in_the_morning_local_time() -> None:
+    """The cron scheduler, fed the expression, fires at 03:00 local time, summer or winter.
 
     The scheduler evaluates cron expressions in the local time of the
     machine it runs on (``cron_agent.compute_next_run``), so the
     expression names the hour directly and follows daylight saving.
     """
-    assert sea.daily_update_schedule() == f"0 {sea.DAILY_UPDATE_HOUR} * * *"
+    assert sea.daily_update_schedule() == f"0 {sea.DAILY_UPDATE_HOUR} * * *" == "0 3 * * *"
     for stamp in ("2026-07-15T12:00:00+00:00", "2026-01-15T12:00:00+00:00"):
         now = datetime.fromisoformat(stamp).timestamp()
         next_run = compute_next_run(sea.daily_update_schedule(), now)
@@ -897,6 +1116,17 @@ def _remove_cron_jobs_named(*names: str) -> None:
             cron_job("remove", job_id=job["id"])
 
 
+def _edit_job(job_id: str, **fields: Any) -> list[dict[str, Any]]:
+    """Set *fields* in the stored cron job *job_id*, as an edit by hand (the Schedule panel,
+    ``cron_job``) or an older version of the SEA left them; return the jobs as stored then."""
+    jobs = load_jobs()
+    for job in jobs:
+        if job["id"] == job_id:
+            job.update(fields)
+    save_jobs(jobs)
+    return load_jobs()
+
+
 def test_schedule_daily_update_registers_one_cron_job(repo: Path) -> None:
     """The daily job is a run_agent directive to this SEA; a second call does not duplicate it."""
     name = sea.JOB_NAME_PREFIX + "ledger"
@@ -909,7 +1139,7 @@ def test_schedule_daily_update_registers_one_cron_job(repo: Path) -> None:
         jobs = [job for job in load_jobs() if job["name"] == name]
         assert len(jobs) == 1
         job = jobs[0]
-        assert job["schedule"] == sea.daily_update_schedule() == "0 4 * * *"
+        assert job["schedule"] == sea.daily_update_schedule() == "0 3 * * *"
         assert job["model_name"] == sea.DAILY_UPDATE_MODEL == "claude-fable-5-1"
         # The cron job has no budget or time limit of its own: the
         # nested run's travel in the prompt.
@@ -925,18 +1155,35 @@ def test_schedule_daily_update_registers_one_cron_job(repo: Path) -> None:
         assert again.startswith(f"Already scheduled: job {job_id} ({name})")
         assert "local time" in again
         assert len([job for job in load_jobs() if job["name"] == name]) == 1
-        # An outdated job for the same repository (another budget here; an
-        # older schedule or prompt likewise) is brought up to date in place,
-        # not duplicated: it keeps its id.
+        # The job the previous version of this SEA left (04:00, a budget of $25; here it has
+        # no model either) is brought up to date in place, not duplicated: it keeps its id,
+        # runs at 03:00 from now on and has this SEA's model, so nothing in it is by hand.
+        previous = sea.daily_update_job(str(repo), 25.0)["prompt"]
+        _edit_job(job_id, schedule="0 4 * * *", prompt=previous, model_name="")
         updated = sea.schedule_daily_update(str(repo))
+        model = f"the model (to {sea.DAILY_UPDATE_MODEL!r}: it had none)"
         assert updated.startswith(
-            f"Updated outdated job {job_id}.\nAlready scheduled: job {job_id} ({name})"
-        )
+            f"Updated job {job_id}: the prompt, the schedule (from '0 4 * * *' to '0 3 * * *'), "
+            f"{model}.\nAlready scheduled: job {job_id} ({name})"
+        ) and "Kept" not in updated
+        as_wanted = [(job_id, "0 3 * * *", sea.DAILY_UPDATE_MODEL)]
         jobs = [job for job in load_jobs() if job["name"] == name]
-        assert [job["id"] for job in jobs] == [job_id]
+        assert [(job["id"], job["schedule"], job["model_name"]) for job in jobs] == as_wanted
+        # A job that is as wanted but for its model, of which it has none (the key is not in
+        # an older store), gets the model too: no model is not a model set by hand.
+        stored = load_jobs()
+        del next(job for job in stored if job["id"] == job_id)["model_name"]
+        save_jobs(stored)
+        updated = sea.schedule_daily_update(str(repo))
+        assert updated.startswith(f"Updated job {job_id}: {model}.\nAlready scheduled: ")
+        assert "Kept" not in updated
+        jobs = [job for job in load_jobs() if job["name"] == name]
+        assert [(job["id"], job["schedule"], job["model_name"]) for job in jobs] == as_wanted
         # A job in the format of an older version of this SEA (host-local
-        # schedule, no model or budget in the directive) is recognised and
-        # removed too, while the up-to-date job stays.
+        # schedule, no model or budget in the directive, the SEA's file where
+        # it was then: one directory up) is recognised and removed too, while
+        # the up-to-date job stays.
+        older_file = _SEA_PATH.parent.parent / _SEA_PATH.name
         old = yaml.safe_load(
             cron_job(
                 "create",
@@ -944,7 +1191,7 @@ def test_schedule_daily_update_registers_one_cron_job(repo: Path) -> None:
                 schedule="0 11 * * *",
                 prompt=(
                     "Call the run_agent tool IMMEDIATELY, as your very first action, with "
-                    f"these arguments and no others:\n  agent   = {str(_SEA_PATH)!r}\n"
+                    f"these arguments and no others:\n  agent   = {str(older_file)!r}\n"
                     f"  task    = {f'update {repo}'!r}\n  timeout = '14400'\nDo not explore."
                 ),
             )
@@ -952,7 +1199,8 @@ def test_schedule_daily_update_registers_one_cron_job(repo: Path) -> None:
         assert [job for job in load_jobs() if job["id"] == old["created"]["id"]]
         again = sea.schedule_daily_update(str(repo))
         assert again.startswith(
-            f"Removed outdated job(s) {old['created']['id']}.\nAlready scheduled: job {job_id}"
+            f"Removed the other job(s) of the source: {old['created']['id']} ({name}).\n"
+            f"Already scheduled: job {job_id}"
         )
         assert [job["id"] for job in load_jobs() if job["name"] == name] == [job_id]
         assert f"max_budget = {str(sea.DAILY_UPDATE_BUDGET_USD)!r}" in jobs[0]["prompt"]
@@ -960,34 +1208,58 @@ def test_schedule_daily_update_registers_one_cron_job(repo: Path) -> None:
         assert [job for job in load_jobs() if job["name"] == "unrelated"]
         # A job an older version stored with a budget and a timeout of its
         # own (no run reads them any more) is up to date when its prompt,
-        # schedule and model are: it is kept, not replaced.
-        stored_jobs = load_jobs()
-        for stored in stored_jobs:
-            if stored["id"] == job_id:
-                stored.update(max_budget=27.0, timeout=300.0)
-        save_jobs(stored_jobs)
+        # schedule and model are: it is kept, not replaced.  Without a next run it is told so.
+        _edit_job(job_id, max_budget=27.0, timeout=300.0, next_run_at=None)
         kept = sea.schedule_daily_update(str(repo))
         assert kept.startswith(f"Already scheduled: job {job_id} ({name})")
+        assert kept.endswith(" local time, next run not set.")
         assert [job["id"] for job in load_jobs() if job["name"] == name] == [job_id]
         # A paused job is reported as paused, not as scheduled to run.
         cron_job("pause", job_id=job_id)
         paused = sea.schedule_daily_update(str(repo))
         assert paused.startswith(f"Paused: job {job_id} ({name})") and "'resume'" in paused
         assert [job["id"] for job in load_jobs() if job["name"] == name] == [job_id]
-        # Outdated (an older schedule here), it is updated and stays paused: the job
-        # that replaced it used to be a new one, which ran.
-        stored_jobs = load_jobs()
-        for stored in stored_jobs:
-            if stored["id"] == job_id:
-                stored.update(schedule="0 11 * * *", next_run_at=1.0)
-        save_jobs(stored_jobs)
+        # At an hour set by hand (11:00 is 03:00 Pacific on a machine that runs on UTC) it
+        # keeps the hour, which the answer says, and the store is left as it is.
+        by_hand = _edit_job(job_id, schedule="0 11 * * *")
+        paused = sea.schedule_daily_update(str(repo))
+        assert paused.startswith(f"Paused: job {job_id} ({name}), schedule '0 11 * * *' ")
+        assert paused.endswith(
+            "\nKept the schedule '0 11 * * *' set by hand (this SEA's: '0 3 * * *')."
+        )
+        assert load_jobs() == by_hand
+        # Outdated (the 04:00 of the previous version here), it is updated and stays paused:
+        # the job that replaced it used to be a new one, which ran.  A command of blanks is
+        # none, as cron runs the job: it was no job of the source, which got a second one,
+        # and cron's update would have written the prompt into the command.
+        _edit_job(job_id, schedule="0 4 * * *", next_run_at=1.0, command=" \t")
         before = time.time()
         paused = sea.schedule_daily_update(str(repo))
-        assert paused.startswith(f"Updated outdated job {job_id}.\nPaused: job {job_id} ({name})")
+        assert paused.startswith(
+            f"Updated job {job_id}: the schedule (from '0 4 * * *' to '0 3 * * *').\n"
+            f"Paused: job {job_id} ({name})"
+        )
         [job] = [job for job in load_jobs() if job["name"] == name]
-        assert (job["id"], job["enabled"], job["schedule"]) == (job_id, False, "0 4 * * *")
-        next_runs = [compute_next_run("0 4 * * *", now) for now in (before, time.time())]
+        assert (job["id"], job["enabled"], job["schedule"]) == (job_id, False, "0 3 * * *")
+        assert (job["command"], job["prompt"]) == ("", sea.daily_update_job(str(repo))["prompt"])
+        next_runs = [compute_next_run("0 3 * * *", now) for now in (before, time.time())]
         assert job["next_run_at"] in next_runs
+        # A job that has lost its schedule gets this SEA's, as one of an older version does.
+        stored = load_jobs()
+        del next(job for job in stored if job["id"] == job_id)["schedule"]
+        save_jobs(stored)
+        paused = sea.schedule_daily_update(str(repo))
+        lost = f"Updated job {job_id}: the schedule (from '' to '0 3 * * *').\nPaused: job "
+        assert paused.startswith(lost + job_id)
+        # So does one whose schedule is blank: cron compares a stored field stripped.  (It was
+        # a schedule set by hand, and the answer an error for as long as it stayed.)
+        _edit_job(job_id, schedule=" \t")
+        assert sea.schedule_daily_update(str(repo)).startswith(lost)
+        # An outdated job whose own schedule cron refuses is not updated: it is left as it is.
+        outdated = _edit_job(job_id, schedule=" every blue moon ", prompt=previous)
+        refused = sea.schedule_daily_update(str(repo))
+        assert refused.startswith(f"Error: outdated job {job_id} was not updated: ")
+        assert "every blue moon" in refused and load_jobs() == outdated
     finally:
         _remove_cron_jobs_named(name, "unrelated")
 
@@ -998,8 +1270,10 @@ def test_a_schedule_change_keeps_a_job_edited_meanwhile_and_never_leaves_none(re
     the Schedule panel had made it another job since, and before its replacement was
     stored, which a create the store refused then left out for good.
 
-    The one branch no test reaches is the refusal of the update itself: the schedule is
-    this SEA's own, so only a guest of a multi-user machine can be refused the job.
+    The branch no test reaches is the refusal of the creation: the schedule is this SEA's
+    own and the source has no job, so only a guest of a multi-user machine can be refused
+    the job, or a caller that lost a race with the Schedule panel between the two holds of
+    the store lock.
     """
     name = sea.JOB_NAME_PREFIX + "ledger"
     schedule = partial(sea.schedule_daily_update, str(repo))
@@ -1022,26 +1296,156 @@ def test_a_schedule_change_keeps_a_job_edited_meanwhile_and_never_leaves_none(re
         [job_id] = [job["id"] for job in load_jobs() if job["name"] == name]
         wanted = sea.daily_update_job(str(repo), 3.5)
         updated = schedule(max_budget=3.5)
-        assert updated.startswith(f"Updated outdated job {job_id}.\nAlready scheduled: ")
+        assert updated.startswith(f"Updated job {job_id}: the prompt.\nAlready scheduled: ")
         assert [job["prompt"] for job in load_jobs() if job["name"] == name] == [wanted["prompt"]]
-        # A job under another name that does the wanted work is the one in place: the
-        # outdated job goes instead of becoming a second copy that runs the work too.
+        # An hour and a model set by hand are kept and said, and the store is left as it is:
+        # every run of the SEA put the job back to 03:00 and to its own model.
+        by_hand = _edit_job(job_id, schedule="0 6 * * *")
+        kept = schedule(max_budget=3.5)
+        assert kept.startswith(f"Already scheduled: job {job_id} ({name}), schedule '0 6 * * *' ")
+        said = "\nKept the schedule '0 6 * * *' set by hand (this SEA's: '0 3 * * *')."
+        assert kept.endswith(said) and load_jobs() == by_hand
+        by_hand = _edit_job(job_id, model_name="gpt-4.1")
+        said = (
+            "\nKept the schedule '0 6 * * *' and the model 'gpt-4.1' set by hand "
+            "(this SEA's: '0 3 * * *', 'claude-fable-5-1')."
+        )
+        assert schedule(max_budget=3.5).endswith(said) and load_jobs() == by_hand
+        # Outdated by its prompt (another budget), the job gets the prompt and keeps both.  A
+        # job under another name that runs this SEA on the source is the source's too, at
+        # whatever hour: the first stays and the answer names the other.  (It stayed beside
+        # the first unless both ran at one time, and then it was the first that went, with
+        # the hour and the model a person had set.)
         wanted = sea.daily_update_job(str(repo), 4.5)
         twin = yaml.safe_load(cron_job(
             "create", name="same work", schedule=wanted["schedule"], prompt=wanted["prompt"]
         ))["created"]["id"]
+        updated = schedule(max_budget=4.5)
+        assert updated.startswith(
+            f"Updated job {job_id}: the prompt.\n"
+            f"Removed the other job(s) of the source: {twin} (same work).\n"
+            f"Already scheduled: job {job_id} "
+        ) and updated.endswith(said)
+        doing = [
+            (job["id"], job["name"], job["schedule"], job["model_name"]) for job in load_jobs()
+            if job["prompt"] == wanted["prompt"]
+        ]
+        assert doing == [(job_id, name, "0 6 * * *", "gpt-4.1")]
+        # So is a copy beside a job that is as wanted, which ran the work a second time.
+        copy = yaml.safe_load(cron_job(
+            "create", name="copy", schedule="0 7 * * *", prompt=wanted["prompt"]
+        ))["created"]["id"]
+        [job] = [job for job in load_jobs() if job["id"] == job_id]
+        _edit_job(copy, schedule=job["schedule"], next_run_at=job["next_run_at"])
         assert schedule(max_budget=4.5).startswith(
-            f"Job {twin} (same work) does this work.\nRemoved outdated job(s) {job_id}.\n"
-            f"Already scheduled: job {twin} "
+            f"Removed the other job(s) of the source: {copy} (copy).\n"
+            f"Already scheduled: job {job_id} "
         )
-        doing = [job["id"] for job in load_jobs() if job["prompt"] == wanted["prompt"]]
-        assert doing == [twin]
+        # A job is the source's by what its prompt gives run_agent as the agent and as the
+        # task, each on the one line that sets it.  A job of another agent with the source's
+        # task is not, though this SEA's name is in the name of its file or of a directory;
+        # nor is a job with the source's task on another line, or with a second agent.  A
+        # build of this SEA is this SEA.  (This SEA's name anywhere in the prompt made a job
+        # the source's: it was removed, or, with the source's job paused, it was given this
+        # SEA's prompt and the paused job removed.)  The prompt holds the file as Python
+        # writes it: with its escapes, when the installation is in a directory that has any.
+        file, task = str(_SEA_PATH), repr(f"update {repo}")
+        prompts = [
+            wanted["prompt"].replace(repr(file), repr(file.removesuffix(".py") + "_reports.py")),
+            wanted["prompt"].replace(repr(file), repr(f"/{_SEA_PATH.stem}/sales_report_sea.py")),
+            wanted["prompt"].replace(task, f"'report'\n  about      = {task}"),
+            wanted["prompt"].replace("  task ", "  agent      = 'sales_report_sea.py'\n  task "),
+            wanted["prompt"].replace(repr(file), repr(file + "c")),
+        ]
+        *others, build = [
+            yaml.safe_load(cron_job(
+                "create", name="another's", schedule="0 9 * * *", prompt=prompt
+            ))["created"]["id"]
+            for prompt in prompts
+        ]
+        theirs = [job for job in load_jobs() if job["id"] in others]
+        assert len(theirs) == 4
+        assert schedule(max_budget=4.5).startswith(
+            f"Removed the other job(s) of the source: {build} (another's).\n"
+            f"Already scheduled: job {job_id} "
+        )
+        cron_job("pause", job_id=job_id)
+        assert schedule(max_budget=4.5).startswith(f"Paused: job {job_id} ")
+        cron_job("resume", job_id=job_id)
+        assert [job for job in load_jobs() if job["name"] == "another's"] == theirs
+        # A stored prompt that is no text is no directive, and is not written as text to see
+        # that: a call costs what it costs with a text of that size.  (Every job's prompt was
+        # written as text first, and a value nested deep takes long to write: this one half
+        # a second of processor time, in every call.)
+        leaf = "x" * 4_000_000
+        nested: Any = leaf
+        for _ in range(300):
+            nested = [nested]
+        costs = []
+        for prompt in (leaf, nested):
+            _edit_job(others[0], prompt=prompt)
+            tries = []
+            for _ in range(3):
+                started = time.process_time()
+                assert schedule(max_budget=4.5).startswith(f"Already scheduled: job {job_id} ")
+                tries.append(time.process_time() - started)
+            costs.append(min(tries))
+        assert costs[1] < costs[0] + 0.1
+        _remove_cron_jobs_named("another's")
+        # Under a name a person gave it, the job is the source's still: at an hour set by
+        # hand it was unknown, and the source got a second job, which ran the work too.
+        by_hand = _edit_job(job_id, name="ledger at six")
+        kept = schedule(max_budget=4.5)
+        assert kept.startswith(f"Already scheduled: job {job_id} (ledger at six), schedule ")
+        assert kept.endswith(said) and load_jobs() == by_hand
+        # It keeps the name when it is brought up to date.  The model it lost meanwhile is
+        # set; a next run that is no time is told as stored.
+        _edit_job(job_id, model_name="", next_run_at="not-a-date")
+        wanted = sea.daily_update_job(str(repo), 5.5)
+        assert schedule(max_budget=5.5) == (
+            f"Updated job {job_id}: the prompt, the model (to 'claude-fable-5-1': it had "
+            f"none).\nAlready scheduled: job {job_id} (ledger at six), schedule '0 6 * * *' "
+            "local time, next run 'not-a-date' (no time).\n"
+            "Kept the schedule '0 6 * * *' set by hand (this SEA's: '0 3 * * *')."
+        )
+        doing = [
+            (job["id"], job["name"], job["model_name"]) for job in load_jobs()
+            if job["prompt"] == wanted["prompt"]
+        ]
+        assert doing == [(job_id, "ledger at six", sea.DAILY_UPDATE_MODEL)]
+        assert len(load_jobs()) == len(by_hand)
+        # Of several, a job that runs stays, not a paused one before it: the call would
+        # end the refresh that was running.  With all of them paused the first stays.
+        cron_job("pause", job_id=job_id)
+        ids = [
+            yaml.safe_load(cron_job(
+                "create", name=each, schedule=hour, prompt=wanted["prompt"],
+            ))["created"]["id"]
+            for each, hour in (("copy", "0 7 * * *"), ("same work", "0 8 * * *"))
+        ]
+        cron_job("pause", job_id=ids[1])
+        assert schedule(max_budget=5.5).startswith(
+            f"Updated job {ids[0]}: the model (to 'claude-fable-5-1': it had none).\n"
+            f"Removed the other job(s) of the source: {job_id} (ledger at six), {ids[1]} "
+            f"(same work).\nAlready scheduled: job {ids[0]} (copy), schedule '0 7 * * *' "
+        )
+        cron_job("pause", job_id=ids[0])
+        later = yaml.safe_load(cron_job(
+            "create", name="same work", schedule="0 8 * * *", prompt=wanted["prompt"],
+        ))["created"]["id"]
+        cron_job("pause", job_id=later)
+        assert schedule(max_budget=5.5).startswith(
+            f"Removed the other job(s) of the source: {later} (same work).\n"
+            f"Paused: job {ids[0]} (copy), schedule '0 7 * * *' "
+        )
         # A store that cannot be read is an error: nothing of it is compared or saved.
         legacy.write_text("{}")
         assert schedule().startswith("Error: the cron job store cannot be read: ")
     finally:
         legacy.unlink(missing_ok=True)
-        _remove_cron_jobs_named(name, "mine now", "same work")
+        _remove_cron_jobs_named(
+            name, "mine now", "same work", "copy", "ledger at six", "another's"
+        )
 
 
 def test_cli_drives_the_same_tools(repo: Path) -> None:
@@ -1063,6 +1467,13 @@ def _main_output(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, s
     return sea.main(list(args)), capsys.readouterr().out
 
 
+def _cli_takes(command: str) -> bool:
+    """Whether the CLI has the sub-command *command*: its ``--help`` is the exit status 0,
+    and the ``--help`` of a command the CLI does not know the status 2."""
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        return sea.main([command, "--help"]) == 0
+
+
 def _run_cli(cwd: Path, argv: list[str]) -> subprocess.CompletedProcess[str]:
     """Run *argv* from *cwd* against the test's KISS home and return the completed process."""
     return subprocess.run(
@@ -1080,23 +1491,91 @@ def _spawn_cli(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return _run_cli(cwd, [sys.executable, "-m", sea.MODULE, *args])
 
 
-def test_lookup_page_commands_run_for_paths_with_spaces(tmp_path: Path) -> None:
-    """The quoted shell commands on the lookup page work as written."""
+def test_lookup_page_commands_run_as_written(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every command of the lookup page works as written, from any directory: each names the
+    memory, and a file and a definition the store has (the file's name, with its space,
+    quoted for the shell)."""
     _forget("space-repo")
     repo = _make_repo(tmp_path, "space repo")
+    steps = "".join(f"def step_{i}():\n    return {i}\n\n\n" for i in range(12))
+    (repo / "src" / "pkg" / "audit trail.py").write_text(steps)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "audit trail")
     sea.index_repo(str(repo))
     page = MemoryDir(_memory_dir(repo)).read(sea.LOOKUP_PAGE).body
-    command = next(line.strip() for line in page.splitlines() if " status " in line)
-    out = _run_cli(tmp_path, shlex.split(command))
-    assert out.returncode == 0 and f"repository: {repo}" in out.stdout, out.stderr
+    # The one command written in full, in a shell of its own.
+    program = f"{shlex.quote(sys.executable)} -m {sea.MODULE} "
+    [full] = [line.strip() for line in page.splitlines() if line.startswith(f"    {program}")]
+    out = _run_cli(tmp_path, shlex.split(full))
+    assert out.returncode == 0 and out.stdout.startswith("./  8 files, "), out.stderr
+    # Every example, appended to the program as the page says.
+    examples = re.findall(r"^  Example: `(.+)`$", page, re.MULTILINE)
+    assert [example.split()[0] for example in examples] == [
+        "read-file", "grep", "tree", "outline", "symbol", "history", "sql", "export",
+        "coverage", "search", "read", "status",
+    ]
+    monkeypatch.chdir(tmp_path)  # the directory the ``export`` example writes below
+    outputs = {}
+    for example in examples:
+        code, outputs[example.split()[0]] = _main_output(capsys, *shlex.split(example))
+        assert code == 0, (example, outputs)
+    assert "     1\tdef step_0():" in outputs["read-file"]
+    assert "src/pkg/audit trail.py:1-2  def step_0" in outputs["symbol"]
+    assert outputs["read"].startswith("file:src/pkg/audit trail.py\n")
+    assert f"repository: {repo}\n" in outputs["status"]
+    exported = tmp_path / "space-repo-copy" / "src" / "pkg" / "audit trail.py"
+    assert exported.read_text() == steps
+    # A source whose only file has a name an option parser or a shell would take apart, no
+    # line, or a path too long to be preferred: the examples name that file, and run.
+    for slug, name, shown in (
+        ("dash", "-file.py", "./-file.py"),
+        ("quoted", "it's a file.txt", "'it'\"'\"'s a file.txt'"),
+        ("hollow", "empty.txt", "empty.txt"),
+        ("lengthy", "a" * 81 + ".py", "a" * 81 + ".py"),
+    ):
+        _forget(slug)
+        (tmp_path / slug).mkdir()
+        text = "" if slug == "hollow" else "def run():\n    return 1\n"
+        (tmp_path / slug / name).write_text(text)
+        sea.index_repo(str(tmp_path / slug))
+        page = MemoryDir(kiss_home() / "memories" / slug).read(sea.LOOKUP_PAGE).body
+        examples = re.findall(r"^  Example: `(.+)`$", page, re.MULTILINE)
+        assert f"read-file {slug} {shown} --lines 1-40" in examples, examples
+        assert f"export {slug} ./{slug}-copy --path {shown}" in examples, examples
+        assert f"read {slug} {shlex.quote(f'file:{name}')}" in examples, examples
+        for example in examples:
+            code, said = _main_output(capsys, *shlex.split(example))
+            assert code == 0, (example, said)
+        assert (tmp_path / f"{slug}-copy" / name).read_text() == text
+    # So does every lookup the generated pages print, with the memory's name as ``<repo>``.
+    assert sea.generate_pages("space-repo", model="none").startswith("pages written: ")
+    memory = MemoryDir(_memory_dir(repo))
+    hints = {
+        hint
+        for name in memory.page_names()
+        if pages.is_generated(name)
+        for hint in re.findall(r"`([a-z-]+ <repo>[^`<]*)`", memory.read(name).body)
+    }
+    assert "read-file <repo> 'src/pkg/audit trail.py'" in hints
+    assert {hint.split()[0] for hint in hints} == {
+        "read-file", "outline", "grep", "tree", "history", "read",
+    }
+    for hint in sorted(hints):
+        code, text = _main_output(capsys, *shlex.split(hint.replace("<repo>", "space-repo")))
+        assert code == 0, (hint, text)
 
 
 def test_cli_in_process_covers_every_subcommand(
     repo: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``main`` maps each sub-command to its tool, prints its text and exits 1 on an error."""
+    """``main`` maps each sub-command to its tool, prints its text and exits 1 on an error,
+    also one of its own: a body file it cannot read (a traceback before) and a working
+    directory that is gone."""
     cli = partial(_main_output, capsys)
     code, out = cli("index", str(repo))
     assert code == 0 and "mode: full" in out
@@ -1127,15 +1606,60 @@ def test_cli_in_process_covers_every_subcommand(
     assert code == 1 and out.startswith("Error: no memory page named 'ledger/faq'.")
     code, out = cli("read", str(tmp_path), "repo")  # not a repository
     assert code == 1 and out.startswith("Error: ")
+    not_run = "Error: write_knowledge_page was not run: "
+    code, out = cli("write-page", str(repo), "faq", "--file", str(tmp_path / "none.md"))
+    assert code == 1 and out.startswith(f"{not_run}[Errno 2] No such file or directory: ")
+    body.write_bytes(b"\xff")
+    code, out = cli("write-page", str(repo), "faq", "--file", str(body))
+    assert code == 1 and out.startswith(f"{not_run}'utf-8' codec can't decode byte 0xff")
+    code, out = cli("write-page", str(repo), "faq", "--file", f"{body}\0")
+    assert (code, out) == (1, f"{not_run}embedded null byte\n")
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    code, out = cli("status", "a-relative-path")
+    monkeypatch.chdir(tmp_path)
+    assert code == 1 and out.startswith("Error: knowledge_status was not run: [Errno 2] ")
+    if not IS_WINDOWS:  # a link to a directory needs no privilege
+        # A relative path is taken as it is written: ``..`` after a link is the directory
+        # above what the link names, not the one the link is in, which was answered for.
+        (tmp_path / "far" / "deep").mkdir(parents=True)
+        os.symlink(tmp_path / "far" / "deep", repo / "link", target_is_directory=True)
+        monkeypatch.chdir(repo)
+        code, out = cli("status", "link/../src")
+        monkeypatch.chdir(tmp_path)
+        (repo / "link").unlink()
+        assert code == 0 and out.startswith("No memory yet (")
     try:
         code, out = cli("schedule", str(repo))
         assert code == 0 and out.startswith("created:")
-        scheduled = [job for job in load_jobs() if job["name"] == sea.JOB_NAME_PREFIX + "ledger"]
-        assert len(scheduled) == 1
+        [created] = [job for job in load_jobs() if job["name"] == sea.JOB_NAME_PREFIX + "ledger"]
+        assert f"max_budget = {str(sea.DAILY_UPDATE_BUDGET_USD)!r}" in created["prompt"]
+        # ``--max-budget`` is the tool's ``max_budget``: the job takes it, in place.
+        code, out = cli("schedule", str(repo), "--max-budget", "7.5")
+        assert code == 0 and out.startswith(f"Updated job {created['id']}: the prompt.\n")
+        [updated] = [job for job in load_jobs() if job["name"] == sea.JOB_NAME_PREFIX + "ledger"]
+        assert updated["id"] == created["id"] and "max_budget = '7.5'" in updated["prompt"]
+        code, out = cli("schedule", str(repo), "--max-budget", "0")
+        assert (code, out) == (
+            1, f"Error: max_budget must be greater than 0 and at most {sea.MOST}, not 0.0.\n"
+        )
+        # An answer is printed as the stream can write it: half of a surrogate pair in a
+        # name the cron store holds made ``print`` raise ``UnicodeEncodeError`` out of ``main``.
+        _edit_job(created["id"], name="half \ud800")
+        code, out = cli("schedule", str(repo), "--max-budget", "7.5")
+        assert code == 0 and out.startswith(
+            f"Already scheduled: job {created['id']} (half \\ud800), schedule "
+        )
     finally:
-        _remove_cron_jobs_named(sea.JOB_NAME_PREFIX + "ledger")
-    with pytest.raises(SystemExit):
-        sea.main([])
+        _remove_cron_jobs_named(sea.JOB_NAME_PREFIX + "ledger", "half \ud800")
+    # A command line that is none of this CLI is the exit status 2 and argparse's words, not
+    # its ``SystemExit`` out of ``main``; a count of more digits than ``int`` reads is one.
+    for usage in ([], ["sql", str(repo), "SELECT 1", "--limit", "9" * 4301]):
+        with contextlib.redirect_stderr(io.StringIO()) as told:
+            assert sea.main(usage) == 2
+        assert told.getvalue().startswith("usage: ")
 
 
 def test_segments_are_linear_and_cap_giant_diffs() -> None:
@@ -1361,9 +1885,11 @@ def test_agent_indexes_writes_a_page_and_finishes(repo: Path, tmp_path: Path) ->
             },
             prompt_tokens=600,
         ),
+        # A word of the page alone: for ``ledger``, which the lookup page repeats in every
+        # example, the two notes were 0.8% of a BM25 score apart, in either order.
         tool_call_body(
             "knowledge_search",
-            {"repo": str(repo), "query": "ledger", "kinds": "note"},
+            {"repo": str(repo), "query": "accounts", "kinds": "note"},
             prompt_tokens=700,
         ),
         finish_body("<h3>Memory built</h3>", prompt_tokens=800),
@@ -1695,13 +2221,19 @@ def test_giant_files_and_diffs_are_flagged_not_dropped(tmp_path: Path) -> None:
 # ----- runs that stall, fail midway or overlap ---------------------------------
 #
 # Branches no test runs, because no real repository produces them on demand: giving
-# up the wait for another process's lock (``GIT_TIMEOUT`` is an hour, ``LOCK_TIMEOUT``
-# and the store's ``INIT_LOCK_TIMEOUT`` a minute, and the constants are not patched),
+# up the wait for the lock of a checkout that another process clones or fetches into
+# (``GIT_TIMEOUT``, an hour; the waits for the notes lock, the pages lock and the index
+# lock are cut short in ``test_runs_sharing_a_store_take_turns``, the one for the lock
+# that opening a store takes in
+# ``test_tools_answer_a_file_system_error_of_the_store_with_an_error``),
 # a git process that cannot be created (a missing executable fails in the child),
 # a git that has written everything and is still running a moment later, a finished
 # clone that cannot be moved to its place, a page deleted between the listing and the
-# reading of one mirror run, and an outdated daily job that was listed and then cannot
-# be removed.
+# reading of one mirror run, the first daily job of a source that the cron store refuses
+# to create (a guest's limit, or what was stored between the two holds of its lock), and
+# a page call refused for the reserve of its run (``PageModel.ask``): the pages are
+# given what the run can spend above that reserve as their budget and ask nothing once
+# it is spent, so only a call that another page worker's charge overtakes is refused.
 
 
 def _closed_by_peer(conn: socket.socket) -> bool:
@@ -1810,7 +2342,7 @@ def test_a_stop_ends_a_silent_git_command_and_what_it_started(tmp_path: Path) ->
         silent.bind(("127.0.0.1", 0))
         silent.listen()
         silent.settimeout(30)
-        clone = partial(index.resolve_repo, f"git://127.0.0.1:{silent.getsockname()[1]}/quiet")
+        clone = partial(index.sync_checkout, f"git://127.0.0.1:{silent.getsockname()[1]}/quiet")
         cloner = threading.Thread(target=_ended_by, args=(clone, ended_by))
         cloner.start()
         remote = silent.accept()[0]  # git waits for the remote now
@@ -1919,11 +2451,12 @@ def _result_once_unlocked(lock: Path, call: Callable[[], Any], watched: Callable
     return results[0]
 
 
-def test_runs_sharing_a_store_take_turns(repo: Path) -> None:
+def test_runs_sharing_a_store_take_turns(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """One index run, one change of the note mirror and one schedule change at a time, across
     processes: interleaved, two index runs left blocks of both checkouts in the store, a
     mirror put back the note of a page deleted meanwhile, and two schedule calls with
-    different budgets created two daily jobs."""
+    different budgets created two daily jobs.  A run that waited its time for a lock gives
+    up with an error that says so."""
     store = _store(repo)
     report = _result_once_unlocked(
         index.index_lock_path(store), partial(_index, repo, store), store.counts
@@ -1961,6 +2494,29 @@ def test_runs_sharing_a_store_take_turns(repo: Path) -> None:
     assert _result_once_unlocked(lock, mirror, notes) == 1 and notes() == ["note:guide"]
     delete = partial(sea.delete_knowledge_page, str(repo), "guide")
     assert _result_once_unlocked(lock, delete, notes).startswith("Deleted") and notes() == []
+    # The generated pages are written by one call at a time, never while a run indexes
+    # (which takes the same lock first); a lookup does not wait for them.
+    lock = sea.pages_lock_path(store.path)
+    generate = partial(sea.generate_pages, str(repo), model="none")
+    assert _result_once_unlocked(lock, generate, store.pages).startswith("pages written: ")
+    stale = partial(sea.stale_pages, str(repo))
+    assert _result_once_unlocked(lock, stale, store.pages).startswith("generated pages to write: 0")
+    with exclusive_file_lock(lock):
+        assert sea.knowledge_read_file(str(repo), "README.md").startswith("file: README.md\n")
+    with monkeypatch.context() as patched:  # the waits, a minute and an hour, cut short
+        patched.setattr(sea, "LOCK_TIMEOUT", 0.2)
+        with exclusive_file_lock(lock):
+            refused = sea.generate_pages(str(repo), model="none")
+        assert refused.startswith("Error: ") and "or generating its pages" in refused
+        with exclusive_file_lock(sea.notes_lock_path(store.path)):
+            assert write().startswith("Error: ") and "note:guide" not in notes()
+        assert not (_memory_dir(repo) / "guide.md").exists()  # refused before the page
+        with (
+            exclusive_file_lock(index.index_lock_path(store)),
+            pytest.raises(index.KnowledgeError, match="another run is still indexing into"),
+            index.index_lock(store, timeout=0.2),
+        ):
+            pass
     name = sea.JOB_NAME_PREFIX + "ledger"
     try:
         schedule = partial(sea.schedule_daily_update, str(repo))
@@ -1974,8 +2530,11 @@ def test_runs_sharing_a_store_take_turns(repo: Path) -> None:
 @posix_only("a page is made unreadable with chmod")
 def test_a_mirror_that_cannot_read_a_page_keeps_the_previous_notes(repo: Path) -> None:
     """The notes are replaced in one transaction once every page was read: a mirror run
-    used to delete them first, so one that failed left the store without any."""
-    assert sea.write_knowledge_page(str(repo), "guide", "# Guide\n\nGUIDEFACT").startswith("Wrote")
+    used to delete them first, so one that failed left the store without any.  The tools
+    answer the error: the index run on top of the mirror and the readers of the pages
+    raised it."""
+    spec = str(repo)
+    assert sea.write_knowledge_page(spec, "guide", "# Guide\n\nGUIDEFACT").startswith("Wrote")
     store = _store(repo)
     page = _memory_dir(repo) / "guide.md"
     page.chmod(0)
@@ -1984,6 +2543,17 @@ def test_a_mirror_that_cannot_read_a_page_keeps_the_previous_notes(repo: Path) -
             pytest.skip("this user (root) reads the page whatever its mode")
         with pytest.raises(PermissionError):
             sea.sync_note_blocks(_memory_dir(repo), store)
+        denied = (
+            f"Error: the knowledge store of {spec!r} or a page of its memory could not be "
+            f"read or written: [Errno 13] Permission denied: '{page}'"
+        )
+        for tool in (
+            partial(sea.index_repo, spec),
+            partial(sea.list_knowledge_pages, spec),
+            partial(sea.read_knowledge_page, spec, "guide"),
+            partial(sea.search_knowledge_pages, spec, "guide"),
+        ):
+            assert tool() == denied, tool
     finally:
         page.chmod(0o644)
     assert store.keys("note") == ["note:guide"]
@@ -2017,7 +2587,7 @@ def test_two_remotes_of_one_name_resolved_at_once_get_their_own_checkouts(tmp_pa
     # read-only, as git writes the objects of a clone: Windows deletes no such file as it is
     (leftover / "junk" / "pack").touch(0o444)
     with ThreadPoolExecutor(max_workers=4) as pool:
-        checkouts = list(pool.map(index.resolve_repo, urls * 2))
+        checkouts = list(pool.map(index.sync_checkout, urls * 2))
     assert checkouts[:2] == checkouts[2:] and checkouts[0] != checkouts[1]
     for url, checkout, side in zip(urls, checkouts, ("left", "right")):
         assert git(checkout, "remote", "get-url", "origin") == url
@@ -2040,19 +2610,33 @@ def test_a_checkout_is_not_deleted_or_reset_for_another_url(tmp_path: Path) -> N
     of a URL was fetched into and reset although another repository had been cloned there."""
     _forget("twin")
     _forget("twin.cloning")
-    staged = index.resolve_repo(_origin(tmp_path / "staged", "twin.cloning", "staged"))
+    staged = index.sync_checkout(_origin(tmp_path / "staged", "twin.cloning", "staged"))
     (staged / "kept").write_text("untracked\n")
-    first = index.resolve_repo(_origin(tmp_path / "first", "twin", "first"))
+    first = index.sync_checkout(_origin(tmp_path / "first", "twin", "first"))
     assert (first.name, staged.name) == ("twin", "twin.cloning")
     assert (staged / "kept").exists() and (staged / "side.txt").read_text() == "staged\n"
     second = _origin(tmp_path / "second", "twin", "second")
-    hashed = index.resolve_repo(second)  # ``twin`` is the first one's: ``twin-<hash>``
+    hashed = index.sync_checkout(second)  # ``twin`` is the first one's: ``twin-<hash>``
     assert (hashed / "side.txt").read_text() == "second\n"
+    # The checkout of a URL is looked for under both names before one is cloned into: with
+    # the plain name vacated, the second URL was cloned there too, beside its own checkout.
+    first.rename(first.with_name("moved"))
+    assert index.sync_checkout(second) == hashed and not first.exists()
+    if not IS_WINDOWS:  # a file is closed with chmod
+        # Nor when git cannot read what the checkout was cloned from: that read as "from
+        # nothing", and the checkout as another repository's.
+        unread = "(?s)git config .* failed in .*Permission denied"
+        with _mode(hashed / ".git" / "config", 0):
+            for look in (index.sync_checkout, index.checkout_of):
+                with pytest.raises(index.KnowledgeError, match=unread):
+                    look(second)
+        assert index.checkout_of(second) == hashed and not first.exists()
+    first.with_name("moved").rename(first)
     rmtree_force(hashed)  # the objects of a clone are read-only
     third = _origin(tmp_path / "third", hashed.name, "third")  # a repository of that very name
-    assert index.resolve_repo(third) == hashed
+    assert index.sync_checkout(third) == hashed
     with pytest.raises(index.KnowledgeError, match="are checkouts of other repositories"):
-        index.resolve_repo(second)
+        index.sync_checkout(second)
     assert git(hashed, "remote", "get-url", "origin") == third
     assert (hashed / "side.txt").read_text() == "third\n"
 
@@ -2068,7 +2652,7 @@ def test_a_url_git_rewrites_keeps_its_one_checkout(
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{real.removesuffix('alias')}.insteadOf")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "demo://")
-    checkouts = [index.resolve_repo("demo://alias") for _ in range(3)]
+    checkouts = [index.sync_checkout("demo://alias") for _ in range(3)]
     assert [checkout.name for checkout in checkouts] == ["alias"] * 3
     assert (checkouts[0] / "side.txt").read_text() == "aliased\n"
 
@@ -2090,14 +2674,16 @@ def test_a_run_writes_its_lookup_page_before_the_next_run_indexes(repo: Path) ->
         older.start()
         _wait_until_asking_for(older, pages_lock)  # it has indexed, and has its page to write
         newer.start()
-        _wait_until_asking_for(newer, index.index_lock_path(store))
+        # The first lock of a run: the one that keeps ``generate_pages`` off a store
+        # that is being indexed.
+        _wait_until_asking_for(newer, sea.pages_lock_path(store.path))
     for run in (older, newer):
         run.join(120)
         assert not run.is_alive()
     head = git(repo, "rev-parse", "HEAD")
     page = MemoryDir(memory_dir).read(sea.LOOKUP_PAGE)
     assert store.get_meta("head") == head and f"Last indexed {head[:12]}" in page.body
-    assert f"The memory of the repository `{repo}`" in page.body
+    assert f"describes the git repository `{repo}`" in page.body
     note = store.get(f"note:{sea.LOOKUP_PAGE}")
     assert note is not None and note.text == page.raw
 
@@ -2169,7 +2755,7 @@ def test_a_run_waits_for_the_reset_of_its_url_checkout(tmp_path: Path) -> None:
     (origin / "a.txt").write_text("OLDFACT\n")
     git(origin, "add", "-A")
     git(origin, "commit", "-q", "-m", "old")
-    checkout = index.resolve_repo(origin.as_uri())
+    checkout = index.sync_checkout(origin.as_uri())
     store = _store(checkout)
     _index(checkout, store)
     (origin / "a.txt").write_text("NEWFACT\n")
@@ -2185,7 +2771,7 @@ def test_a_run_waits_for_the_reset_of_its_url_checkout(tmp_path: Path) -> None:
     reports: list[Any] = []
     run = partial(_index, checkout, store)
     threads = [
-        threading.Thread(target=index.resolve_repo, args=(origin.as_uri(),), daemon=True),
+        threading.Thread(target=index.sync_checkout, args=(origin.as_uri(),), daemon=True),
         threading.Thread(target=_collect, args=(run, reports), daemon=True),
     ]
     threads[0].start()
@@ -2203,6 +2789,27 @@ def test_a_run_waits_for_the_reset_of_its_url_checkout(tmp_path: Path) -> None:
     block = store.get("file:a.txt")
     assert reports[0].head == head == store.get_meta("head")
     assert block is not None and "NEWFACT" in block.text
+    # A sync of another URL of that name works in ``held-<hash>`` and holds the lock of this
+    # checkout for its look at it only: a run of this one does not wait for the other's
+    # clone or fetch.  (With the locks of both held to the end of the work, it would.)
+    other = _origin(tmp_path / "other", "held", "first")
+    hashed = index.sync_checkout(other)
+    assert hashed.name.startswith("held-")
+    (tmp_path / "other" / "held" / "side.txt").write_text("second\n")
+    git(tmp_path / "other" / "held", "commit", "-q", "-am", "second")
+    os.mkfifo(gate)
+    shutil.copy2(hook, hashed / ".git" / "hooks" / hook.name)
+    syncing = threading.Thread(target=index.sync_checkout, args=(other,), daemon=True)
+    syncing.start()
+    held = _open_when_read(gate)  # the reset in ``held-<hash>`` waits at the pipe
+    try:
+        with exclusive_file_lock(checkout.with_name("held~lock"), timeout=5):
+            pass
+    finally:
+        gate.unlink()
+        os.close(held)
+    syncing.join(60)
+    assert not syncing.is_alive() and (hashed / "side.txt").read_text() == "second\n"
 
 
 def _wait_until_in(thread: threading.Thread, *functions: Callable[..., Any]) -> None:
@@ -2422,24 +3029,44 @@ def test_directories_sharing_a_readme_text_each_show_it(tmp_path: Path) -> None:
         assert block is not None and "SAMEFACT applies here." in block.text, directory
 
 
-def test_lookups_before_the_first_index_run_create_no_store(repo: Path) -> None:
+def test_lookups_before_the_first_index_run_create_no_store(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A search or read of an unindexed repository left an empty store behind, which
     ``knowledge_status`` reported as an index with a blank HEAD and date."""
-    assert sea.knowledge_search(str(repo), "ledger") == "No blocks match 'ledger'."
-    assert sea.knowledge_read(str(repo), "repo") == "No block with key 'repo'."
+    missing = f"Error: no knowledge store for {str(repo)!r}: "
+    assert sea.knowledge_search(str(repo), "ledger").startswith(missing)
+    assert sea.knowledge_read(str(repo), "repo").startswith(missing)
+    assert sea.knowledge_read_file(str(repo), "README.md").startswith(missing)
     assert sea.delete_knowledge_page(str(repo), "nope").startswith("Error")
+    # A write that is refused opens no store either (one that is written makes the store).
+    assert sea.write_knowledge_page(str(repo), "No Page", "x").startswith("Error: Invalid page")
     assert not index.store_path(repo).exists()
-    assert sea.knowledge_status(str(repo)).startswith("No memory yet")
+    status = sea.knowledge_status(str(repo))
+    assert status.startswith("No memory yet (") and status.endswith(
+        ": run index_repo on the source first."
+    )
     # A page written before the first index run has its note: the status says what is missing.
     assert sea.write_knowledge_page(str(repo), "early", "# Early\n\nEARLYFACT").startswith("Wrote")
     status = sea.knowledge_status(str(repo))
     assert "last indexed HEAD: (not indexed yet: run index_repo)" in status
     assert "blocks: 1 (note 1)" in status
+    # Pages that came without a store (copied from another machine) are read by the
+    # memory's name.
+    MemoryDir(kiss_home() / "memories" / "copied").write("overview", "# Overview\n\nCOPIEDFACT")
+    assert "COPIEDFACT" in sea.read_knowledge_page("copied", "overview")
+    assert sea.knowledge_status("copied").startswith("No memory yet")
+    # A home in which no memory was ever written has no directory of memories to list.
+    monkeypatch.setenv("KISS_HOME", str(repo.parent / "home"))
+    assert sea.knowledge_status(str(repo)).endswith(
+        "its memory (none yet)): run index_repo on the source first."
+    )
 
 
 def test_tools_report_a_checkout_that_is_gone(tmp_path: Path) -> None:
-    """A repository resolved earlier in the process and removed since is an error: the
-    page tools raised ``StopIteration`` for it."""
+    """A repository resolved earlier in the process, never indexed and removed since is an
+    error: the page tools raised ``StopIteration`` for it.  (One that was indexed answers
+    from its store: ``test_the_memory_answers_after_its_source_is_deleted``.)"""
     _forget("vanishing")
     repo = _init(tmp_path, "vanishing")
     assert not sea.list_knowledge_pages(str(repo)).startswith("Error")  # resolved from now on
@@ -2450,8 +3077,846 @@ def test_tools_report_a_checkout_that_is_gone(tmp_path: Path) -> None:
         sea.search_knowledge_pages(str(repo), "q"),
         sea.write_knowledge_page(str(repo), "overview", "x"),
         sea.delete_knowledge_page(str(repo), "overview"),
-        sea.knowledge_status(str(repo)),
+        sea.index_repo(str(repo)),
         sea.schedule_daily_update(str(repo)),
     ]
     for result in results:
-        assert result == f"Error: {repo} is not a git work tree", result
+        assert result == f"Error: {str(repo)!r} is not a directory or a repository URL", result
+    assert sea.knowledge_status(str(repo)).startswith("No memory yet")
+
+
+@posix_only("the alias of a directory is a symbolic link")
+def test_an_alias_pointed_at_another_source_names_that_source(tmp_path: Path) -> None:
+    """A path is resolved on every use: the source an alias named first answered for it for
+    the life of the process, so the alias went on being indexed and scheduled as that one
+    after it was pointed at another."""
+    _forget("first")
+    _forget("second")
+    first, second, alias = _make_repo(tmp_path, "first"), tmp_path / "second", tmp_path / "now"
+    second.mkdir()
+    (second / "notes.txt").write_text("a plain folder\n")
+    alias.symlink_to(first)
+    assert sea.index_repo(str(alias)).startswith(f"repository: {first}\nmemory slug: first\n")
+    alias.unlink()
+    alias.symlink_to(second)
+    assert sea.index_repo(str(alias)).startswith(f"folder: {second}\nmemory slug: second\n")
+    names = [sea.JOB_NAME_PREFIX + slug for slug in ("first", "second")]
+    try:
+        assert sea.schedule_daily_update(str(alias)).startswith("created:")
+        [job] = [job for job in load_jobs() if job["name"] in names]
+        assert job["name"] == names[1] and f"= {f'update {second}'!r}\n" in job["prompt"]
+    finally:
+        _remove_cron_jobs_named(*names)
+
+
+def test_tools_answer_a_database_error_with_an_error(repo: Path, tmp_path: Path) -> None:
+    """An error of the store's database escaped the tools as ``sqlite3.Error``: a column the
+    code reads is missing, the file is no database.  Each tool that opens the store
+    answers ``Error: ...`` with SQLite's message, and a page tool writes nothing.  While a
+    store cannot be read, a directory that no other store names is not called never
+    indexed (it may be that store's), and a page for it starts no memory."""
+    spec = str(repo)
+    sea.index_repo(spec)
+    # Text that SQLite cannot hold (half of a surrogate pair) is an error of the argument:
+    # the binding, or the path of the file system, raised ``UnicodeEncodeError`` out of the
+    # tool.  A NUL in a directory to write to is no path (``ValueError``).
+    for tool in (
+        partial(sea.knowledge_search, spec, "ledger", path_prefix="\udcff"),
+        partial(sea.knowledge_read, spec, "file:\udcff"),
+        partial(sea.knowledge_read_file, spec, "\udcff.py"),
+        partial(sea.knowledge_symbol, spec, "\udcff"),
+        partial(sea.knowledge_sql, spec, "SELECT '\udcff'"),
+        partial(sea.knowledge_export, spec, str(tmp_path / "out\ud800")),
+        partial(sea.write_knowledge_page, spec, "overview", "x", title="\udcff"),
+        partial(sea.delete_knowledge_page, spec, "\udcff"),
+    ):
+        assert tool().startswith("Error: an argument is not valid UTF-8 text: "), tool
+    for no_path in (f"{tmp_path}\0out", *([] if IS_WINDOWS else ["~no-such-user-of-this-test"])):
+        assert sea.knowledge_export(spec, no_path) == (
+            f"Error: {no_path!r} is not the absolute path of a directory"
+        )
+    # A number that the layers below do not take (SQLite's cursor fetches no 2**32 rows, and
+    # ``str`` prints no integer of 5,000 digits) is refused as a number, and text that
+    # Python takes for no line range or no regular expression as that: each raised.
+    for tool, name, least in (
+        (partial(sea.knowledge_sql, spec, "SELECT 1"), "limit", 1),
+        (partial(sea.knowledge_grep, spec, "ledger"), "context", 0),
+        (partial(sea.knowledge_search, spec, "ledger"), "k", 1),
+    ):
+        for number in (2**31, 2**32 - 1, 10**5000, -(10**5000)):
+            assert tool(**{name: number}) == (
+                f"Error: {name} must be from {least} to {sea.MOST}."
+            ), name
+        assert tool(**{name: least - 1}) == (
+            f"Error: {name} must be from {least} to {sea.MOST}, not {least - 1}."
+        )
+    assert sea.knowledge_sql(spec, "SELECT 1", sea.MOST) == "1\n1\n1 rows"
+    for budget in (10**5000, -(10**5000), float("inf"), float("nan")):  # the prompt prints it
+        assert sea.schedule_daily_update(spec, max_budget=budget) == (
+            f"Error: max_budget must be greater than 0 and at most {sea.MOST}."
+        )
+    for lines in ("9" * 4301, "1-" + "9" * 4301):
+        assert sea.knowledge_read_file(spec, "README.md", lines).startswith(
+            "Error: lines must be 'A-B', 'A-' or 'A'"
+        )
+    for pattern in ("a{4294967296}", "a{" + "9" * 4301 + "}", "(" * 550 + "a" + ")" * 550):
+        assert " is no regular expression: " in sea.knowledge_grep(spec, pattern)
+    failed = f"Error: the knowledge store of {spec!r} failed: "
+    _store_sql(repo, "ALTER TABLE files RENAME COLUMN language TO tongue")
+    for tool in (
+        partial(sea.knowledge_tree, spec),
+        partial(sea.knowledge_read_file, spec, "README.md"),
+        partial(sea.knowledge_coverage, spec),
+        partial(sea.generate_pages, spec, model="none"),
+        partial(sea.stale_pages, spec),
+        partial(sea.check_memory, spec),
+        partial(sea.index_repo, spec),
+    ):
+        assert tool().startswith(failed + "no such column: "), tool
+    index.store_path(repo).write_bytes(b"this is no database\n" * 64)
+    for tool in (
+        partial(sea.index_repo, spec),
+        partial(sea.knowledge_status, spec),
+        partial(sea.knowledge_search, spec, "ledger"),
+        partial(sea.knowledge_read, spec, "repo"),
+        partial(sea.knowledge_grep, spec, "ledger"),
+        partial(sea.generate_pages, spec, model="none"),
+        partial(sea.stale_pages, spec),
+        partial(sea.check_memory, spec),
+        partial(sea.write_knowledge_page, spec, "overview", "x"),
+        partial(sea.delete_knowledge_page, spec, sea.LOOKUP_PAGE),
+    ):
+        assert tool() == failed + "file is not a database", tool
+    assert MemoryDir(_memory_dir(repo)).page_names() == [sea.LOOKUP_PAGE]
+    # The pages are files beside the store, which is found and not opened to read them.
+    for answer in (
+        sea.list_knowledge_pages(spec),
+        sea.read_knowledge_page(spec, sea.LOOKUP_PAGE),
+        sea.search_knowledge_pages(spec, "look up knowledge"),
+    ):
+        assert "How to look up knowledge about ledger" in answer, answer
+    other = tmp_path / "other"
+    other.mkdir()
+    untold = (
+        f"Error: cannot tell which memory {str(other)!r} belongs to: the store of ledger cannot "
+        "be read (file is not a database). Pass the name of the memory instead."
+    )
+    assert sea.knowledge_status(str(other)) == untold
+    assert sea.write_knowledge_page(str(other), "early", "x") == untold
+    assert not (kiss_home() / "memories" / "other").exists()
+    # A store that is being created has no table yet: it names no directory and hides none.
+    index.store_path(repo).write_bytes(b"")
+    assert sea.knowledge_status(str(other)).startswith("No memory yet (no knowledge store for ")
+
+
+def test_tools_answer_a_file_system_error_of_the_store_with_an_error(
+    repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ``OSError`` of the store's files escaped the tools: while another process held the
+    lock that the opening of a store takes for a minute (here the test holds it, and the
+    minute is cut short), every tool raised ``TimeoutError``.  Each tool answers ``Error:
+    ...`` with the source and the system's message, a page tool writes nothing, and the CLI
+    exits 1; the schedule tool, which opens no store, answers the error of its own lock."""
+    spec = str(repo)
+    sea.index_repo(spec)
+    lock = index.store_path(repo).with_name(index.store_path(repo).name + ".lock")
+    monkeypatch.setattr(f"{KnowledgeStore.__module__}.INIT_LOCK_TIMEOUT", 0.2)
+    failed = (
+        f"Error: the knowledge store of {spec!r} or a page of its memory could not be read or "
+        f"written: {lock} still locked by another process after 0.2s"
+    )
+    with exclusive_file_lock(lock):
+        for tool in (
+            partial(sea.knowledge_read_file, spec, "README.md"),
+            partial(sea.knowledge_status, spec),
+            partial(sea.write_knowledge_page, spec, "overview", "x"),
+        ):
+            assert tool() == failed, tool
+        assert _main_output(capsys, "status", spec) == (1, failed + "\n")
+        assert sea.LOOKUP_PAGE in sea.list_knowledge_pages(spec)  # the pages need no store
+    assert MemoryDir(_memory_dir(repo)).page_names() == [sea.LOOKUP_PAGE]
+    # The schedule tool opens no store: the lock file it takes is what fails here.
+    lock = kiss_home() / "knowledge" / "schedule.lock"
+    lock.unlink(missing_ok=True)
+    lock.mkdir(parents=True)
+    try:
+        refused = sea.schedule_daily_update(spec)
+    finally:
+        lock.rmdir()
+    assert refused.startswith(f"Error: the nightly job of {spec!r} could not be scheduled: ")
+    assert str(lock) in refused
+    assert not [job for job in load_jobs() if job["name"] == sea.JOB_NAME_PREFIX + "ledger"]
+
+
+@contextlib.contextmanager
+def _mode(directory: Path, mode: int) -> Iterator[None]:
+    """Give *directory* the permission bits *mode* for the block."""
+    before = stat.S_IMODE(directory.stat().st_mode)
+    directory.chmod(mode)
+    try:
+        yield
+    finally:
+        directory.chmod(before)
+
+
+def _store_at(memory: Path, statement: str) -> None:
+    """Run *statement* in the store of the memory directory *memory*, made when it has none."""
+    store = KnowledgeStore(memory / index.STORE_NAME)
+    with contextlib.closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute(statement)
+
+
+@posix_only("a memory directory is closed with chmod")
+def test_a_store_that_cannot_be_read_is_an_error_and_never_absent(
+    repo: Path, tmp_path: Path,
+) -> None:
+    """A memory directory that may not be written, listed or entered made its store absent:
+    the status of an indexed folder by its path was ``No memory yet``, a page for a
+    directory of it started a second memory, and the status raised ``PermissionError``
+    where it listed the pages.  A path whose store cannot be told is an error that names
+    the memories that cannot be read, and why; the root of a source whose store can be
+    read, a directory of its work tree and the name of a memory answer as before."""
+    _forget("shop")
+    folder = _make_folder(tmp_path)
+    for source in (repo, folder):
+        assert not sea.index_repo(str(source)).startswith("Error")
+    memories = kiss_home() / "memories"
+    listed = sorted(os.listdir(memories))
+    docs, src, never = folder / "docs", repo / "src", tmp_path / "never"
+    never.mkdir()
+    untold = (
+        "Error: cannot tell which memory {!r} belongs to: the store of {} cannot be read ({}). "
+        "Pass the name of the memory instead{}."
+    )
+    failed = "Error: the knowledge store of {!r} failed: {}"
+    denied = (
+        "Error: the knowledge store of {!r} or a page of its memory could not be read or "
+        "written: [Errno 13] Permission denied: {!r}"
+    )
+    why = "attempt to write a readonly database"  # a store in WAL mode needs a file beside it
+    with _mode(memories / "shop", 0o555):
+        assert sea.knowledge_status("shop") == failed.format("shop", why)
+        for path in (folder, docs, never):
+            assert sea.knowledge_status(str(path)) == untold.format(str(path), "shop", why, "")
+        refused = sea.write_knowledge_page(str(docs), "early", "x")
+        assert refused == untold.format(str(docs), "shop", why, "")
+        # An index run goes to the memory of the folder's name: the store that is there.
+        assert sea.index_repo(str(folder)) == failed.format(str(folder), why)
+        assert sea.knowledge_status(str(repo)).startswith(f"repository: {repo}\n")
+        assert "A ledger tracks accounts." in sea.knowledge_read_file(str(src), "README.md")
+    with _mode(memories / "ledger", 0o555):
+        # The store above a directory of a folder may not be the nearest: a folder below the
+        # root can be a source of its own.  A directory of a work tree is its repository's.
+        above = " (shop was indexed from a directory above it)"
+        assert sea.knowledge_status(str(docs)) == untold.format(str(docs), "ledger", why, above)
+        assert sea.knowledge_status(str(folder)).startswith(f"folder: {folder}\n")
+        assert sea.knowledge_status(str(src)) == failed.format(str(src), why)
+    with _mode(memories / "shop", 0o300):  # the store is read; the pages cannot be listed
+        for spec in ("shop", str(folder)):
+            assert sea.knowledge_status(spec) == denied.format(spec, str(memories / "shop"))
+    # A path that no store names and that cannot be looked at may name, through a link, a
+    # directory that a store does name: that is not known to be never indexed either.
+    inner = never / "inner"
+    inner.mkdir()
+    with _mode(never, 0):
+        assert sea.knowledge_status(str(inner)) == denied.format(str(inner), str(inner))
+    # Nor is such a path the path of its text: a link below a directory of the folder that
+    # may not be searched passed for a directory of the folder, and a page for what it
+    # names was written into the folder's memory, and one deleted there.
+    private = folder / "private"
+    private.mkdir()
+    linked = str(private / "link")
+    os.symlink(never, linked, target_is_directory=True)
+    with _mode(private, 0o600):
+        for answer in (
+            sea.knowledge_status(linked), sea.write_knowledge_page(linked, "early", "x"),
+            sea.delete_knowledge_page(linked, "early"), sea.index_repo(linked),
+        ):
+            assert answer == denied.format(linked, linked)
+    assert not (memories / "shop" / "early.md").exists()
+    shutil.rmtree(private)
+    # A path below a file names nothing, and that is known: it is no path that cannot be
+    # looked at, and the folder's store is the nearest above it, as for a missing one.
+    for nothing in (folder / "todo.txt" / "below", folder / "gone" / "below"):
+        assert sea.knowledge_status(str(nothing)).startswith(f"folder: {folder}\n")
+    for memory, source in (("shop", folder), ("ledger", repo)):
+        store = str(memories / memory / index.STORE_NAME)
+        with _mode(memories / memory, 0):  # the store file cannot be looked at
+            assert sea.knowledge_status(memory) == denied.format(memory, store)
+            by_path = sea.knowledge_status(str(source))
+            if memory == "ledger":  # a repository's store is the one of its name
+                assert by_path == denied.format(str(source), store)
+            else:
+                hidden = f"[Errno 13] Permission denied: {store!r}"
+                assert by_path == untold.format(str(source), memory, hidden, "")
+    # An index run names its source with its first write: a first run that fails after it
+    # leaves a store that its path finds, and that keeps no other path from being known as
+    # never indexed.
+    late = tmp_path / "late"
+    late.mkdir()
+    (late / "a.txt").write_text("a\n")
+    _store_at(memories / "late", "ALTER TABLE files RENAME COLUMN language TO tongue")
+    failed_run = f"Error: the knowledge store of {str(late)!r} failed: "
+    assert sea.index_repo(str(late)).startswith(failed_run)
+    assert not sea.knowledge_status(str(late)).startswith(("No memory", "Error: cannot tell"))
+    assert sea.knowledge_status(str(never)).startswith("No memory yet (")
+    shutil.rmtree(memories / "late")
+    # A store that was indexed and does not say from where (its value was lost; the first
+    # run of an earlier version did not end) may be the store of any path: the folder was
+    # called never indexed, and a page for a directory of it started another memory.
+    _store_at(memories / "shop", "DELETE FROM meta WHERE key = 'repo'")
+    lost = (
+        "Error: cannot tell which memory {!r} belongs to: the store of shop does not say "
+        "what it was indexed from. Pass the name of the memory instead."
+    )
+    for path in (folder, docs, never):
+        assert sea.knowledge_status(str(path)) == lost.format(str(path))
+    assert sea.write_knowledge_page(str(docs), "early", "x") == lost.format(str(docs))
+    assert not sea.knowledge_status("shop").startswith(("Error", "No memory"))
+    assert sea.knowledge_status(str(repo)).startswith(f"repository: {repo}\n")
+    assert not sea.index_repo(str(folder)).startswith("Error")  # the run names it again
+    assert sea.knowledge_status(str(docs)).startswith(f"folder: {folder}\n")
+    # A store that a newer version wrote is found, and refuses when it is opened: a page for
+    # a directory of its folder is written neither there nor into a memory of its own.
+    KnowledgeStore(memories / "shop" / index.STORE_NAME).set_meta(schema="999")
+    refused = sea.write_knowledge_page(str(docs), "early", "x")
+    assert " was written by a newer version of " in refused and refused.startswith("Error: ")
+    assert sorted(os.listdir(memories)) == listed
+
+
+def test_a_store_written_by_newer_code_is_refused_and_left_as_it_is(repo: Path) -> None:
+    """A store whose ``schema`` is newer than the code's is an error of the lookups, of the
+    status, of an index run, which does not rebuild what the newer code wrote, and of a
+    page write and delete, which change nothing: the write replaced the page and then
+    left its note block with the earlier text.  The pages are plain files of the memory,
+    and are listed, read and searched as before."""
+    spec = str(repo)
+    sea.index_repo(spec)
+    prior = sea.write_knowledge_page(spec, "demo", "# Demo\n\nPRIOR", sources="docs")
+    assert prior.startswith("Wrote")
+    store = _store(repo)
+    store.set_meta(schema="999")
+    for answer in (
+        sea.knowledge_read_file(spec, "README.md"),
+        sea.knowledge_search(spec, "ledger"),
+        sea.knowledge_status(spec),
+        sea.index_repo(spec),
+    ):
+        assert answer.startswith("Error: "), answer
+    page = _memory_dir(repo) / "demo.md"
+    before = page.read_bytes(), store.get("note:demo"), store.pages()
+    refused = f"Error: the knowledge store {store.path} was written by a newer version of "
+    for name in (spec, "ledger"):  # the source's path and the memory's name
+        assert sea.write_knowledge_page(name, "demo", "# Demo\n\nLATER").startswith(refused)
+        assert sea.delete_knowledge_page(name, "demo").startswith(refused)
+        assert (page.read_bytes(), store.get("note:demo"), store.pages()) == before
+        assert "ledger/demo" in sea.list_knowledge_pages(name)
+        assert "PRIOR" in sea.read_knowledge_page(name, "demo")
+        assert "ledger/demo" in sea.search_knowledge_pages(name, "demo")
+    with contextlib.closing(sqlite3.connect(index.store_path(repo))) as conn:
+        assert conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone() == ("999",)
+
+
+def test_tools_refuse_a_number_out_of_range_before_any_work(repo: Path) -> None:
+    """A count below 1 and a negative limit are errors of the tool, found before it opens
+    anything: ``k=0`` returned one hit or none, a check of no sample succeeded and one
+    of -1 samples raised ``ValueError``, a ``grep`` with ``limit=0`` showed nothing, and a
+    negative budget or page limit of ``generate_pages`` was no limit at all."""
+    spec = str(repo)  # not indexed yet: a tool that got as far as the store says so
+    from_1, from_0 = f"from 1 to {sea.MOST}", f"from 0 to {sea.MOST}"
+    for call, name, least in (
+        (partial(sea.knowledge_search, spec, "ledger", k=0), "k", from_1),
+        (partial(sea.search_knowledge_pages, spec, "ledger", k=-1), "k", from_1),
+        (partial(sea.knowledge_grep, spec, "ledger", limit=0), "limit", from_1),
+        (partial(sea.knowledge_grep, spec, "ledger", context=-1), "context", from_0),
+        (partial(sea.knowledge_tree, spec, depth=0), "depth", from_1),
+        (partial(sea.knowledge_history, spec, limit=0), "limit", from_1),
+        (partial(sea.knowledge_sql, spec, "SELECT 1", limit=0), "limit", from_1),
+        (partial(sea.check_memory, spec, samples=0), "samples", from_1),
+        (partial(sea.check_memory, spec, samples=-1), "samples", from_1),
+        (partial(sea.generate_pages, spec, model="none", limit=-1), "limit", from_0),
+        (partial(sea.generate_pages, spec, model=JUDGE, max_budget=-1), "max_budget", from_0),
+        (partial(sea.schedule_daily_update, spec, max_budget=0), "max_budget",
+         f"greater than 0 and at most {sea.MOST}"),
+    ):
+        assert call().startswith(f"Error: {name} must be {least}, not "), call
+    assert not [job for job in load_jobs() if job["name"] == sea.JOB_NAME_PREFIX + "ledger"]
+    # The least each takes, and 0 where it means no limit.
+    sea.index_repo(spec)
+    assert sea.knowledge_search(spec, "ledger", k=1).startswith("1. ")
+    assert sea.knowledge_grep(spec, "ledger", context=0, limit=1).endswith("(shown 1)")
+    assert sea.knowledge_tree(spec, depth=1).startswith("./  ")
+    assert sea.check_memory(spec, samples=1).startswith("checked 1 of ")
+    written = sea.generate_pages(spec, model="none", max_budget=0, limit=0)
+    assert written.startswith("pages written: ") and ", pending: 0\n" in written
+
+
+SHOP_PY = '''"""Totals of the shop's sales."""
+import csv
+
+TAX_RATE = 0.2
+
+
+def load(path):
+    """Read the sales rows of the CSV file at *path*."""
+    with open(path, newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def total(rows, region=""):
+    """Sum the amount of every row, or of the rows of one *region*."""
+    return sum(
+        float(row["amount"]) for row in rows
+        if not region or row["region"] == region
+    )
+
+
+class Report:
+    """A printable summary of the sales."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def lines(self):
+        return [f"{row['region']}: {row['amount']}" for row in self.rows]
+'''
+
+
+def _make_folder(root: Path, name: str = "shop") -> Path:
+    """Create a plain folder (no repository) with code, a document, data and a short note."""
+    folder = root / name
+    (folder / "data").mkdir(parents=True)
+    (folder / "docs").mkdir()
+    (folder / "shop.py").write_text(SHOP_PY)
+    (folder / "data" / "sales.csv").write_text("region,amount\nnorth,10.5\nsouth,4\nnorth,2\n")
+    (folder / "docs" / "guide.md").write_text("# Shop guide\n\n## Totals\nRun `total(rows)`.\n")
+    (folder / "todo.txt").write_text("restock\n")
+    return folder
+
+
+@pytest.fixture
+def shop(tmp_path: Path) -> Path:
+    """Where a plain folder was: indexed into the memory ``shop``, given its pages without a
+    model (six: the root, two directories, the code file, the data file, the month), and
+    deleted."""
+    _forget("shop")
+    folder = _make_folder(tmp_path)
+    assert sea.index_repo(str(folder)).startswith(f"folder: {folder}\nmemory slug: shop\n")
+    generated = sea.generate_pages(str(folder), model="none")
+    assert generated.startswith(
+        "pages written: 6, unchanged: 0, deleted: 0, failed: 0, pending: 0\n"
+        "model: none (pages written by code)"
+    ), generated
+    # The pages are mirrored into the store and embedded by the call; the lookup page
+    # was embedded by the index run that wrote it.
+    assert generated.endswith(
+        "a later call with a model rewrites them.\n"
+        "pages mirrored as note blocks: 7; page search index: 6 added, 0 updated, 0 removed"
+    ), generated
+    shutil.rmtree(folder)
+    return folder
+
+
+def test_a_folder_memory_answers_after_the_folder_is_deleted(shop: Path, tmp_path: Path) -> None:
+    """A folder that is no repository is a source, and its memory outlives it: every lookup
+    and page tool answers by the memory's name, and by the path the folder had."""
+    gone = f"Error: {str(shop)!r} is not a directory or a repository URL"
+    assert sea.index_repo(str(shop)) == sea.schedule_daily_update(str(shop)) == gone
+    status = sea.knowledge_status("shop")
+    assert status.startswith(f"folder: {shop}\nmemory slug: shop\n")
+    assert "\nlast snapshot: snap-" in status
+    assert status.endswith("\ngenerated pages: 6\ncurated pages: knowledge-lookup")
+    assert sea.knowledge_status(str(shop)) == status
+    assert "     1\trestock" in sea.knowledge_read_file(str(shop / "docs"), "todo.txt")
+    # The lookup page of a folder speaks of what a folder has: snapshots, the first without
+    # patches, and no branches, tags or authors.
+    said = " ".join(sea.read_knowledge_page("shop", sea.LOOKUP_PAGE).split())
+    assert "one generated page per month of snapshots" in said
+    assert "the first without patches" in said and "`change:<snapshot>:<path>`" in said
+    for word in ("per-file patches", "commit messages", "<sha>", "tag:", "branch:", "author:"):
+        assert word not in said, word
+    copy = tmp_path / "copy"
+    for answer, expected in (
+        (sea.knowledge_read_file("shop", "shop.py", "13-13"),
+         'lines 13-13 of 28:\n    13\tdef total(rows, region=""):'),
+        (sea.knowledge_grep("shop", r"def \w+\(rows", "*.py"),
+         'shop.py:13:def total(rows, region=""):\n1 matches in 1 files'),
+        (sea.knowledge_tree("shop"), "todo.txt  Text, 1 lines, 8 bytes, page kb-root"),
+        (sea.knowledge_outline("shop", "shop.py"), "def total(rows, region='')  lines 13-18"),
+        (sea.knowledge_symbol("shop", "Report"), "shop.py:21-28  class Report"),
+        (sea.knowledge_history("shop"), "4 added, 0 changed, 0 removed\n1 snapshots"),
+        (sea.knowledge_sql("shop", "SELECT region, sum(amount) FROM t_1 GROUP BY 1"),
+         "north\t12.5\nsouth\t4.0\n2 rows"),
+        (sea.knowledge_export("shop", str(copy)), f"exported 4 files (744 bytes) to {copy}"),
+        (sea.knowledge_coverage("shop"), "files without a page: 0"),
+        (sea.stale_pages("shop"), "generated pages to write: 0"),
+        (sea.check_memory("shop"), "path: 4 of 4 found in the first 5 results"),
+        (sea.list_knowledge_pages("shop"), "shop/kb-root  —  ./ (root directory)"),
+        (sea.search_knowledge_pages("shop", "how are the sales totalled", 3),
+         "shop/kb-file-shop-py-"),
+        (sea.read_knowledge_page("shop", "kb-root"), "- `todo.txt`: Text doc, 1 line"),
+    ):
+        assert expected in answer, answer
+    assert (copy / "shop.py").read_text() == SHOP_PY
+    assert (copy / "data" / "sales.csv").read_text().startswith("region,amount\nnorth,10.5\n")
+    # A lookup that the store refuses is an error, not a traceback.
+    assert sea.knowledge_read_file("shop", "nope.py").startswith("Error: ")
+    assert sea.knowledge_sql("shop", "DELETE FROM files").startswith("Error: ")
+
+
+def test_cli_reads_a_memory_by_its_name_and_writes_its_pages_with_a_model(
+    shop: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each lookup and page command of the CLI, by the memory's name, from a directory that
+    holds nothing of the source; ``generate-pages`` with a model rewrites what code wrote."""
+    cli = partial(_main_output, capsys)
+    monkeypatch.chdir(tmp_path)  # ``export`` writes below the shell's directory
+    for command, expected in (
+        ("read-file shop shop.py --lines 13-13", "    13\tdef total("),
+        ("grep shop DEF -i --path *.py --context 1 --limit 2", "shop.py:7:def load(path):"),
+        ("grep shop def --count", "shop.py:4"),
+        ("grep shop --count -- '-?[0-9]+[.]5'", "data/sales.csv:1"),  # a pattern with a dash
+        ("tree shop data --depth 1", "sales.csv"),
+        ("outline shop shop.py", "class Report"),
+        ("symbol shop total --path shop.py", "shop.py:13-18"),
+        ("history shop shop.py --limit 1", "shop.py (+28 -0)\n1 snapshots touch shop.py"),
+        ("sql shop 'SELECT count(*) FROM t_1' --limit 1", "\n3\n"),
+        ("export shop out --path docs", "exported 1 files"),
+        ("coverage shop", "data tables: 1 from 1 files"),
+        ("stale-pages shop", "generated pages to write: 0"),
+        ("check-memory shop --samples 2", "checked 2 of 4 files"),
+        ("search-pages shop 'sales totals' --k 1", "shop/"),
+        ("generate-pages shop --model none --max-budget 1 --limit 1",
+         "pages written: 0, unchanged: 6"),
+    ):
+        code, out = cli(*shlex.split(command))
+        assert code == 0 and expected in out, (command, out)
+    assert (tmp_path / "out" / "docs" / "guide.md").read_text().startswith("# Shop guide\n")
+    reply = text_body("SUMMARY: The scripted summary.\n\n## Purpose\nSCRIPTEDFACT")
+    with judge_model([reply]) as requests:
+        code, out = cli("generate-pages", "shop", "--model", JUDGE)
+    assert code == 0 and out.startswith(
+        f"pages written: 6, unchanged: 0, deleted: 0, failed: 0, pending: 0\nmodel: {JUDGE}; "
+    ), out
+    assert len(requests) == 6 and "rewrites them" not in out
+    root = MemoryDir(kiss_home() / "memories" / "shop").read("kb-root")
+    assert root.summary == "The scripted summary." and "SCRIPTEDFACT" in root.body
+    code, out = cli("read-file", "shop", "nope.py")
+    assert code == 1 and out.startswith("Error: ")
+    # A relative path is a path, also ``..``, which is the name of no memory.
+    below = shop / "sub"
+    below.mkdir(parents=True)
+    monkeypatch.chdir(below)
+    code, out = cli("read-file", "..", "todo.txt")
+    assert code == 0 and out.rstrip().endswith("     1\trestock"), out
+
+
+def _run_as_task(
+    task: str, script: list[bytes], work_dir: Path, **overrides: Any
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Run the SEA on *task* against *script* as a registered task, which is how its tools
+    find the run they are charged to (``current_agent``).
+
+    Returns:
+        The results of the tool calls of the run, and every request its model received.
+    """
+    agent = ChatSorcarAgent("knowledge-pages-test")
+    run = sea_commands.evaluate_sea([GitExtractKnowledgeSea()], task)
+    with registered(agent, "knowledge-pages-test"):
+        result, requests = run_sea(
+            run, script, work_dir, agent=agent, every_request=True, **overrides
+        )
+    assert result["success"] is True
+    return tool_results([r for r in requests if r.get("tools")][-1]), requests
+
+
+def test_generate_pages_in_a_run_is_charged_to_it_and_repeats_no_call(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Inside an agent run every page is one call on the model, charged to the run; the pages
+    are mirrored and embedded; a second call finds every page current and asks nothing."""
+    assert "mode: full" in sea.index_repo(str(repo))
+    store = _store(repo)
+    wanted = len(pages.plan_pages(store))
+    page = text_body("SUMMARY: A scripted page.\n\n## Purpose\nSCRIPTEDFACT", prompt_tokens=25_000)
+    generate = {"repo": "ledger", "model": MODEL}
+    script = [
+        tool_call_body("generate_pages", generate, prompt_tokens=500),
+        *[page] * wanted,
+        tool_call_body("generate_pages", generate, prompt_tokens=600),
+        finish_body("<p>done</p>", prompt_tokens=700),
+    ]
+    (first, second), requests = _run_as_task(f"update {repo}", script, tmp_path)
+    assert wanted > 1 and len(prompts(requests)) == wanted  # the second call asked nothing
+    assert first.startswith(
+        f"pages written: {wanted}, unchanged: 0, deleted: 0, failed: 0, pending: 0\n"
+        f"model: {MODEL}; cost $"
+    ), first
+    cost = re.search(r"cost \$(\d+\.\d+)", first)
+    assert cost is not None and float(cost[1]) > 0  # what the run's own ledger was charged
+    mirrored = f"pages mirrored as note blocks: {wanted + 1}; page search index: {wanted} added"
+    assert mirrored in first and store.get("note:kb-root") is not None
+    assert second.startswith(f"pages written: 0, unchanged: {wanted}, ")
+    assert "cost $0.0000" in second and "page search index: 0 added, 0 updated, 0 removed" in second
+    root = MemoryDir(_memory_dir(repo)).read("kb-root")
+    assert root.summary == "A scripted page." and "SCRIPTEDFACT" in root.body
+    assert {entry.model for entry in store.pages()} == {MODEL}
+
+
+def test_generate_pages_keeps_the_reserve_of_its_run(repo: Path, tmp_path: Path) -> None:
+    """The last tenth of a run's budget pays for its report: a reply that must be asked for
+    again there is not, which leaves the page to code and says why, and a call made with
+    nothing above the reserve writes no page.  A ``--judge`` of the task text that names
+    no model stops the calls, as it stops the memory jobs whose model calls these are."""
+    sea.index_repo(str(repo))
+    one = {"repo": "ledger", "model": MODEL, "limit": 1}
+    script = [
+        tool_call_body("generate_pages", one, prompt_tokens=500),
+        text_body("a reply without its first line", prompt_tokens=50_000),  # not asked again
+        tool_call_body("generate_pages", one, prompt_tokens=600),
+        finish_body("<p>done</p>", prompt_tokens=700),
+    ]
+    # The step that calls the tool and the page call leave less than a tenth of this budget.
+    budget = (calculate_cost(MODEL, 500, 100) + calculate_cost(MODEL, 50_000, 100)) / 0.92
+    (first, second), requests = _run_as_task(
+        f"update {repo}", script, tmp_path, max_budget=budget
+    )
+    assert first.startswith("pages written: 0, unchanged: 0, deleted: 0, failed: 1, pending: ")
+    assert re.search(r"\n  kb-[\w-]+: [^\n]*budget", first), first  # the failed page, and why
+    assert second.startswith("Error: this run's budget is down to its reserve ($")
+    assert len(prompts(requests)) == 1
+    (refused, *_), _ = _run_as_task(
+        f"update {repo} --judge no-such-model-x", [script[0], script[-1]], tmp_path
+    )
+    assert refused.startswith("Error: --judge names no known model: no-such-model-x")
+
+
+def test_curated_pages_record_their_sources_and_go_stale(repo: Path) -> None:
+    """A curated page is recorded with the content of the sources it declares: a change of
+    one is reported by ``stale_pages`` until the page is written again; the name of a
+    generated page is refused; a deleted page leaves no record."""
+    sea.index_repo(str(repo))
+    body = "# Bank API\n\n`open_account(owner)` creates an account (src/pkg/bank.py:6)."
+    written = sea.write_knowledge_page(
+        str(repo), "api-bank", body, sources="src/pkg, docs/guide.md, nowhere.py"
+    )
+    assert written.startswith("Wrote ledger/api-bank.md") and written.endswith(
+        "\nWarning: these sources of api-bank name no file of the source and are not tracked: "
+        "nowhere.py"
+    ), written
+    store = _store(repo)
+    [entry] = store.pages("curated")
+    assert (entry.name, entry.source) == ("api-bank", "src/pkg, docs/guide.md")
+    assert "hand-written pages whose sources changed: 0" in sea.stale_pages(str(repo))
+    for refused in (
+        sea.write_knowledge_page(str(repo), "kb-root", "x"),
+        sea.delete_knowledge_page(str(repo), "kb-root"),
+    ):
+        assert refused.startswith("Error: 'kb-root' is the name of a generated page (kb-*)")
+    (repo / "src" / "pkg" / "bank.py").write_text(BANK_PY)
+    (repo / "src" / "pkg" / "audit.py").write_text("LOG = []\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "drop withdraw, add audit")
+    sea.index_repo(str(repo))
+    stale = sea.stale_pages(str(repo))
+    assert "hand-written pages whose sources changed: 1\n" in stale
+    assert "api-bank: src/pkg/audit.py (added), src/pkg/bank.py (changed)" in stale
+    # Written again, with the sources it declared kept, the page is current.
+    assert sea.write_knowledge_page(str(repo), "api-bank", body + "\nRevised.").startswith("Wrote")
+    assert "hand-written pages whose sources changed: 0" in sea.stale_pages(str(repo))
+    assert sea.delete_knowledge_page(str(repo), "api-bank").startswith("Deleted")
+    assert store.pages("curated") == []
+
+
+FAULT = "CREATE TRIGGER fault BEFORE {event} ON {table} WHEN {row} BEGIN {refuse}; END".format
+"""The SQL of a trigger that makes the store's database refuse one write: a real failure
+between two steps of a tool, made with nothing but SQLite."""
+
+
+def test_a_page_write_or_delete_cut_short_is_finished_later(repo: Path) -> None:
+    """A page, its note block and its record are written one after the other, so a failure
+    leaves some of them.  A write says that the page is written and ``index_repo`` adds
+    what is missing; a delete removes whatever is left of a page, the page itself last,
+    so calling it again finishes it; ``index_repo`` forgets the record of a page that is
+    gone and records a page that has none, or whose record is of the sources that an
+    earlier text of the page declared."""
+    spec = str(repo)
+    sea.index_repo(spec)
+    store, page = _store(repo), _memory_dir(repo) / "demo.md"
+    write = partial(sea.write_knowledge_page, spec, "demo", "# Demo\n\nDEMOFACT", sources="docs")
+    delete = partial(sea.delete_knowledge_page, spec, "demo")
+    refuse = "SELECT RAISE(ABORT, 'refused by the test')"
+    for table, row in (("blocks", "key = 'note:demo'"), ("pages", "name = 'demo'")):
+        _store_sql(repo, FAULT(event="INSERT", table=table, row=f"NEW.{row}", refuse=refuse))
+        assert write() == (
+            "Error: the page is written but its note block or its record of sources is not "
+            "(refused by the test); run index_repo to repair it."
+        )
+        assert "DEMOFACT" in page.read_text() and store.page("demo") is None
+        assert (store.get("note:demo") is None) == (table == "blocks")
+        _store_sql(repo, "DROP TRIGGER fault")
+        sea.index_repo(spec)
+        assert store.get("note:demo") is not None
+        [entry] = store.pages("curated")
+        assert (entry.name, entry.source) == ("demo", "docs")
+        # A rewrite with other sources that fails there keeps the record of the earlier ones
+        # until ``index_repo`` records the page as it is, so its changes are seen again.
+        _store_sql(repo, FAULT(event="INSERT", table=table, row=f"NEW.{row}", refuse=refuse))
+        rewrite = sea.write_knowledge_page(spec, "demo", "# Demo\n\nDEMOFACT", sources="src/pkg")
+        assert rewrite.startswith("Error: the page is written but")
+        assert [entry.source for entry in store.pages("curated")] == ["docs"]
+        _store_sql(repo, "DROP TRIGGER fault")
+        sea.index_repo(spec)
+        assert [entry.source for entry in store.pages("curated")] == ["src/pkg"]
+        # The delete that fails leaves the page, and with it something to call again for.
+        _store_sql(repo, FAULT(event="DELETE", table=table, row=f"OLD.{row}", refuse=refuse))
+        assert delete() == f"Error: the knowledge store of {spec!r} failed: refused by the test"
+        assert page.exists() and store.get("note:demo") is not None
+        _store_sql(repo, "DROP TRIGGER fault")
+        assert delete() == "Deleted ledger/demo."
+        assert not page.exists() and store.get("note:demo") is None and store.pages() == []
+        assert delete() == "Error: no memory page named 'ledger/demo'."
+    # A page whose file went by other means: a delete removes its note and its record ...
+    assert write().startswith("Wrote")
+    page.unlink()
+    assert delete() == "Deleted what was left of ledger/demo (the page itself was gone)."
+    assert store.get("note:demo") is None and store.pages() == []
+    assert delete() == "Error: no memory page named 'ledger/demo'."
+    # ... and so does ``index_repo``, which also records a page that has no record.
+    assert write().startswith("Wrote")
+    assert store.delete_page("demo")
+    sea.index_repo(spec)
+    assert [entry.name for entry in store.pages()] == ["demo"]
+    page.unlink()
+    sea.index_repo(spec)
+    assert store.get("note:demo") is None and store.pages() == []
+    # The records of the generated pages are not ``index_repo``'s to correct.
+    sea.generate_pages(spec, model="none")
+    assert store.page("kb-root") is not None
+    (_memory_dir(repo) / "kb-root.md").unlink()
+    sea.index_repo(spec)
+    assert store.page("kb-root") is not None
+
+
+class _EmbeddingProvider:
+    """What the local server of a test answers to ``/embeddings`` as OpenAI does: a vector
+    for each input, or the 429 of its rate limit for the requests whose numbers, counted
+    from 1 since :meth:`refuse` was last called, are in what it was given."""
+
+    REFUSAL = (
+        "Rate limit reached for text-embedding-3-small in organization org-test on tokens per "
+        "min (TPM): Limit 1000000, Used 996000, Requested 12000. Please try again in 52ms."
+    )
+
+    def __init__(self) -> None:
+        self.refuse(())
+
+    def refuse(self, refused: Container[int]) -> None:
+        """Refuse the requests to come whose numbers, from 1, are in *refused*."""
+        self.refused = refused
+        self.asked = 0
+
+    def __call__(self, request: Request) -> Reply:
+        self.asked += 1
+        if self.asked in self.refused:
+            error = {"message": self.REFUSAL, "type": "tokens", "code": "rate_limit_exceeded"}
+            # The client waits what the provider asks for, then sends the request once more.
+            return Reply(status=429, json_body={"error": error}, headers={"retry-after-ms": "1"})
+        texts = request.body["input"]
+        vectors = map(vector_index.hashed_embedding, [texts] if isinstance(texts, str) else texts)
+        data = [{"object": "embedding", "index": i, "embedding": v} for i, v in enumerate(vectors)]
+        usage = {"prompt_tokens": len(data), "total_tokens": len(data)}
+        body = {"object": "list", "model": request.body["model"], "data": data, "usage": usage}
+        return Reply(json_body=body)
+
+
+class _StopOnceWaitedFor(threading.Event):
+    """The Stop of a task, pressed the moment the task waits for it: when it pauses."""
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.set()
+        return super().wait(timeout)
+
+
+def test_an_embedding_its_provider_refuses_is_continued_and_fails_no_page_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The embedding of the pages is a step that a later call continues, and its failure is
+    not the failure of the call that wrote them.  On this repository (23,786 pages) the
+    provider refused one request after 44 minutes, for its rate limit: ``generate_pages``
+    raised, its report was lost, and a second call embedded the 4,565 pages left.  A
+    failed embedding is now tried again while it adds pages, and for
+    ``EMBEDDING_IDLE_ATTEMPTS`` attempts in a row that add none; then the call reports
+    its pages and says in its last line how far the index is.  The provider is a local
+    server that answers as OpenAI does, the client is the model's own, which sends a
+    refused request twice, and each page is a request (``EMBED_BATCH_INPUTS``)."""
+    _forget("shop")
+    folder = _make_folder(tmp_path)
+    provider = _EmbeddingProvider()
+    with ScriptedOpenAIServer(provider) as server:
+        rows = tuple(
+            dataclasses.replace(row, base_url=server.base_url) if row.name == "openai" else row
+            for row in model_info.OPENAI_COMPATIBLE_PROVIDERS
+        )
+        monkeypatch.setattr(model_info, "OPENAI_COMPATIBLE_PROVIDERS", rows)
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-local")  # the embedder is the model's then
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENAI_API_KEY", "sk-local")
+        monkeypatch.setattr(vector_index, "EMBED_BATCH_INPUTS", 1)
+        monkeypatch.setattr(sea, "EMBEDDING_RETRY_PAUSE", 0.01)
+        monkeypatch.setattr(sea, "EMBEDDING_IDLE_ATTEMPTS", 2)
+        sea.index_repo(str(folder))  # embeds the lookup page it writes
+        # One page is embedded and every later request refused: the attempt that added the
+        # page and two that added none (seven requests), then the report of the pages.
+        provider.refuse(range(2, 99))
+        given_up = sea.generate_pages("shop", model="none")
+        assert provider.asked == 7
+        assert given_up.startswith(
+            "pages written: 6, unchanged: 0, deleted: 0, failed: 0, pending: 0\n"
+        ), given_up
+        behind = (
+            "Warning: the page search index is not up to date (pages in it: 2, page files: 7); "
+            "a later generate_pages or page search continues the embedding, and the exact "
+            "lookups and the block-store search do not depend on it. Last failure: KISS Error: "
+            "Embedding generation failed for model text-embedding-3-small: Error code: 429 - "
+            "Rate limit reached for text-embedding-3-small in organization org-test on tokens "
+            "per min (TPM): Limit…"
+        )
+        assert given_up.endswith(
+            "\npages mirrored as note blocks: 7; page search index: 1 added\n" + behind
+        ), given_up
+        # No lookup and no search of the block store asks the provider for anything ...
+        provider.refuse(range(1, 99))
+        assert "restock" in sea.knowledge_read_file("shop", "todo.txt")
+        assert "todo.txt" in sea.knowledge_search("shop", "restock") and provider.asked == 0
+        # ... and the check of the page search, whose whole work it is, fails with it.
+        assert sea.check_memory("shop", samples=1) == (
+            "Error: KISS Error: Embedding generation failed for model text-embedding-3-small: "
+            f"Error code: 429 - {provider.REFUSAL}"
+        )
+        # A Stop of the task ends the pause after the first attempt: the answer is there.
+        monkeypatch.setattr(sea, "EMBEDDING_RETRY_PAUSE", 600.0)
+        provider.refuse(range(1, 99))
+        outer, started = stop_signal.get_thread_stop_event(), time.monotonic()
+        stop_signal.set_thread_stop_event(_StopOnceWaitedFor())
+        try:
+            stopped = sea.generate_pages("shop", model="none")
+        finally:
+            stop_signal.set_thread_stop_event(outer)
+        assert provider.asked == 2 and time.monotonic() - started < 60
+        assert stopped.endswith("page search index: 0 added\n" + behind), stopped
+        # The next call continues the index: an attempt that adds nothing, one that adds a
+        # page, one that adds nothing again (not the second in a row) and one that ends.
+        monkeypatch.setattr(sea, "EMBEDDING_RETRY_PAUSE", 0.01)
+        provider.refuse({1, 2, 4, 5, 6, 7})
+        finished = sea.generate_pages("shop", model="none")
+        assert provider.asked == 11
+        assert finished.startswith(
+            "pages written: 0, unchanged: 6, deleted: 0, failed: 0, pending: 0\n"
+        ), finished
+        assert finished.endswith(
+            "\npages mirrored as note blocks: 7; page search index: 5 added, 0 updated, 0 removed"
+        ), finished
+        assert "shop/kb-" in sea.search_knowledge_pages("shop", "the total of a region")

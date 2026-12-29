@@ -200,19 +200,19 @@ function scmBadge(win) {
   return byId(win, 'source-control-app-btn').querySelector('.kapp-badge');
 }
 
-/** Open an app from the Apps grid and check that its content tab is showing. */
+/**
+ * Open an app from the Apps grid and check that its window shows in
+ * the Apps section.  An app that is open has the grid's place: its
+ * back button brings the grid back first, as a user would.
+ */
 function showApp(win, id) {
   showSection(win, 'meta-launcher-section');
+  const back = byId(win, 'meta-app-back');
+  if (!back.hidden) click(win, back);
   click(win, byId(win, id + '-app-btn'));
-  const view = byId(win, id + '-app').closest(
-    '#content-tab-area > .kapp-tab-view',
-  );
-  if (
-    !view ||
-    view.style.display === 'none' ||
-    view.parentElement.style.display === 'none'
-  )
-    throw new Error(id + ' app did not open in a visible content tab');
+  const app = byId(win, id + '-app');
+  if (app.hidden || app.parentElement.hidden || back.hidden)
+    throw new Error(id + ' app did not open in the Apps section');
 }
 
 /** Open the workspace app requested by a caller using its former tab id. */

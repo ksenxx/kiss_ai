@@ -289,10 +289,10 @@ class Film:
             self.page.screenshot(path=str(self.frames_dir / f"{self.frames:05d}.png"))
         self.frames += 1
 
-    def still(self, path: Path) -> None:
-        """Photograph the film's present picture into the PNG file ``path``."""
+    def still(self) -> bytes:
+        """Photograph the film's present picture and return it as a PNG."""
         self.draw()
-        self.page.screenshot(path=str(path))
+        return self.page.screenshot()
 
     def hold(self, ms: int) -> None:
         """Let ``ms`` of film pass."""

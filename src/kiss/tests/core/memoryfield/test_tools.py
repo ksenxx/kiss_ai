@@ -3,6 +3,7 @@
 import re
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from types import FrameType
 
@@ -19,7 +20,8 @@ from kiss.core.memoryfield.tools import (
     MemoryTools,
 )
 from kiss.tests.conftest import requires_anthropic_api_key, requires_openai_api_key
-from kiss.tests.core.memoryfield.support import make_tools, profiled
+from kiss.tests.core.memoryfield.support import CallCount, make_tools, profiled
+from kiss.tests.core.memoryfield.test_derived import AtCall
 
 live_api = pytest.mark.live_api
 
@@ -133,6 +135,27 @@ def test_list_counts_pages_not_lines_of_a_multiline_summary(tmp_path: Path) -> N
     assert whole == "first  —  First: one two three four five\nsecond  —  Second: short"
     cut = tools.memory_list(max_output_chars=45)
     assert cut.startswith("first  —  First: one two three four five\n... [1 more pages not shown")
+
+
+def test_list_reads_no_page_for_a_full_listing_and_shows_a_line_that_ends_at_the_budget(
+    tmp_path: Path,
+) -> None:
+    """Pages ``a``, ``b`` and ``c`` are listed on lines of seven characters."""
+    tools = make_tools(tmp_path)
+    for name in "abc":
+        tools.memory.write(name, "body")
+    reads = CallCount(MemoryDir.read.__code__)
+    # One line uses up a budget of 7: the second page is not read.
+    with profiled(reads):
+        listing = tools.memory_list(max_output_chars=7)
+    assert listing.startswith("a  —  a\n... [2 more pages not shown") and reads.count == 1
+    # Two lines use up 15: both are shown, and the third page is not read.
+    with profiled(reads):
+        listing = tools.memory_list(max_output_chars=15)
+    assert listing.startswith("a  —  a\nb  —  b\n... [1 more pages not shown")
+    assert reads.count == 1 + 2
+    # All three use up 23: the listing is whole.
+    assert tools.memory_list(max_output_chars=23) == "a  —  a\nb  —  b\nc  —  c"
 
 
 def test_pull_caps_total_output(tmp_path: Path) -> None:
@@ -460,7 +483,13 @@ class DeletesPageDuringSearch:
         return hashed_embedding(text)
 
 
-def test_search_lists_a_page_deleted_since_the_scan_without_its_statement(tmp_path: Path) -> None:
+def become_directory(page: Path) -> None:
+    """Put a directory where the page file *page* is."""
+    page.unlink()
+    page.mkdir()
+
+
+def test_search_does_not_list_a_page_deleted_since_the_scan(tmp_path: Path) -> None:
     query = "daemon port"
     embedding = DeletesPageDuringSearch(query, tmp_path / "daemon-ports.md")
     tools = MemoryTools(tmp_path, embed=embedding)
@@ -469,9 +498,20 @@ def test_search_lists_a_page_deleted_since_the_scan_without_its_statement(tmp_pa
     embedding.scanned.clear()
     lines = tools.memory_search(query).splitlines()
     assert not (tmp_path / "daemon-ports.md").exists()
-    gone = next(i for i, line in enumerate(lines) if "  daemon-ports  —  Ports" in line)
-    assert not any(line.startswith("       > ") for line in lines[gone + 1 : gone + 2])
-    assert "       > The daemon port is in the unit file." in lines
+    # Found by its row and seen to be gone: the row goes, and the page is not listed.
+    assert tools.index.count() == 1 and len(lines) == 2 and "  new-page  —  " in lines[0]
+    assert lines[1] == "       > The daemon port is in the unit file."
+    # A page deleted later still, as its text is to be read, is listed without a statement.
+    with profiled(AtCall(MemoryTools._locate.__code__, 1, (tmp_path / "new-page.md").unlink)):
+        lines = make_tools(tmp_path).memory_search(query).splitlines()
+    assert len(lines) == 1 and "  new-page  —  " in lines[0]
+    # So is a page whose name is a directory by then.
+    (tmp_path / "new-page.md").write_text("The daemon port is in the unit file.", encoding="utf-8")
+    assert len(make_tools(tmp_path).memory_search(query).splitlines()) == 2
+    swap = partial(become_directory, tmp_path / "new-page.md")
+    with profiled(AtCall(MemoryTools._locate.__code__, 1, swap)):
+        lines = make_tools(tmp_path).memory_search(query).splitlines()
+    assert len(lines) == 1 and "  new-page  —  " in lines[0]
 
 
 class RewritesPageOnceFound:

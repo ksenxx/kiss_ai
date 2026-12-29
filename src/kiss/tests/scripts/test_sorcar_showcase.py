@@ -12,6 +12,16 @@ presses something the page no longer has fails here.
 Not reachable without a chat page that misbehaves: the exit status 1 of
 ``main`` when the page reported an error while it was photographed.  What
 makes a complaint is tested on a real page of its own below.
+
+A take that ``retake`` throws away lost a request to a change of the
+machine's network.  No abort code of Playwright or of the DevTools
+protocol ends a request with ``net::ERR_NETWORK_CHANGED``, and a test that
+changed the machine's links would cut the requests of every other test's
+browser.  Chromium's own page of that error does: a navigation to it ends
+so (``_cut_a_request``).  Not reachable is the moment of a real change:
+where a take must be cut as its page closes, which only a listener sees, a
+request that was cut so is reported once more
+(``_complaints_cut_at_the_close``).
 """
 
 from __future__ import annotations
@@ -56,22 +66,25 @@ BROKEN_PAGE = (
     "<script>console.log('fine'); console.error('broken'); throw new Error('lost')</script>"
     "<img src='/gone.png'>"
 )
+# Chromium's own page of the error that ends the requests which a change of the machine's
+# network cut: a navigation to it ends with that error, and no network link has to change.
+NETWORK_CHANGED_URL = "chrome://network-error/-21"
 # The areas of the fake daemon that a release has data of.
 RELEASED_AREAS = ["composer", "content", "history", "panels", "run"]
-# The tiles of the Apps grid that the tour shows: of a release, and of the page with the
-# private features, which has the tiles of their apps after them (Calendar and Chat are
-# places of the Meetings app); the apps of src/kiss/apps come last on both.
-APP_TILES = [
-    f"{name}-app-btn"
-    for name in (
-        "explorer", "source-control", "machines", "skills", "extensions", "plugins",
-        "connectors", "schedule", "spend",
-    )
+# The tiles of the Apps grid that the tour shows, in the grid's order.  The free apps come
+# first, by the name under the icon (Browser, the apps of src/kiss/apps, Terminal): they are
+# all that a release shows.  The page with the private features has the tiles of their apps
+# after them, by name too (``simpleapp-btn`` is Baby TV; Calendar, Chat and Meetings are the
+# apps of KISS Office that the page shows itself, Calendar and Chat as places of the
+# Meetings app).
+RELEASED_TILES = [
+    "browser-btn", "connectors-app-btn", "explorer-app-btn", "extensions-app-btn",
+    "machines-app-btn", "plugins-app-btn", "schedule-app-btn", "skills-app-btn",
+    "source-control-app-btn", "spend-app-btn", "terminal-btn",
 ]
-RELEASED_TILES = ["terminal-btn", "browser-btn", *APP_TILES]
 PRIVATE_TILES = [
-    "terminal-btn", "browser-btn", "meetings-btn", "calendar-btn", "chat-btn", "connect-btn",
-    "sdlc-btn", "simpleapp-btn", *APP_TILES,
+    *RELEASED_TILES, "simpleapp-btn", "calendar-btn", "chat-btn", "connect-btn",
+    "meetings-btn", "sdlc-btn",
 ]
 # Prints the areas that the fake daemon behind the showcase's chat page has data of,
 # then the tiles that the page's Apps grid shows.
@@ -138,32 +151,52 @@ def _launch(playwright: Any) -> Any:
 def _open_stage(browser: Any, base: str, complaints: Any) -> Any:
     """Open the showcase's chat page on the tour's stage in *browser* and return a film of it.
 
-    Chromium ends every request it has under way with ``net::ERR_NETWORK_CHANGED``
-    when a network link of the machine comes or goes, as the links of other
-    tests' containers do.  A page that loses a file of its load that way loads
-    itself again (``media/assetLoadGuard.js``) and is whole, but the browser's
-    line about the file stays among the *complaints*.  That one is the
-    machine's, not the page's: the complaints are forgotten and the stage is
-    opened anew, the third time for good.  Not driven by a test: only
-    Chromium's network stack ends a request that way.
+    Chromium ends every request that waits for a connection with
+    ``net::ERR_NETWORK_CHANGED`` when a network link of the machine comes or
+    goes, as the links of other tests' containers do.  A load that loses a
+    file that way is the machine's, not the page's: the stage is opened anew,
+    as the script shoots a picture again (``retake``).
+    """
+    retake = script_module("sorcar_showcase").retake
+    return retake(complaints, "the stage", _film_of_the_stage, browser, base)
+
+
+def _film_of_the_stage(browser: Any, base: str, complaints: Any) -> Any:
+    """One take of the tour's stage with the chat page on it: a film of it that rehearses.
+
+    The film's browser context stays open.  ``retake`` closes it when the
+    take fails or the network cut it, whenever that happened.
     """
     app_page = script_module("showcase.app_page")
     stage = script_module("showcase.stage")
     layout = script_module("showcase.storyboard").FILM
-    tries = 3
-    while True:
-        context = app_page.new_context(browser, layout.width, layout.height, 1)
-        complaints.watch(context)
-        page, app = stage.open_stage(context, base, layout, "dark", 1, False)
-        tries -= 1
-        cut = any("net::ERR_NETWORK_CHANGED" in found for found in complaints.found)
-        if tries == 0 or not cut:
-            film = stage.Film(page, app, layout, None)
-            # The page a Browser tab shows has a context of its own (``remote_browser.py``).
-            film.watch = complaints.watch
-            return film
-        context.close()
-        complaints.found.clear()
+    context = app_page.new_context(browser, layout.width, layout.height, 1)
+    complaints.watch(context)
+    page, app = stage.open_stage(context, base, layout, "dark", 1, False)
+    film = stage.Film(page, app, layout, None)
+    # The page a Browser tab shows has a context of its own (``remote_browser.py``).
+    film.watch = complaints.watch
+    return film
+
+
+@contextlib.contextmanager
+def _studio() -> Iterator[tuple[Any, str]]:
+    """Yield a browser and the base URL of a media server that has the showcase's pages.
+
+    The calling test is skipped where Playwright or its Chromium is not installed.
+    """
+    sync_api = pytest.importorskip("playwright.sync_api")
+    shots = script_module("ui_theme_screenshots")
+    server, base = shots.start_media_server()
+    try:
+        with (
+            sync_api.sync_playwright() as playwright,
+            contextlib.closing(_launch(playwright)) as browser,
+        ):
+            yield browser, base
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 @contextlib.contextmanager
@@ -175,23 +208,12 @@ def _rehearsal(*, without_editor_cdn: bool = False) -> Iterator[Any]:
     *without_editor_cdn* fails every request to the editor's CDN once the
     page is open; the console errors of those requests are then expected.
     """
-    sync_api = pytest.importorskip("playwright.sync_api")
-    show = script_module("sorcar_showcase")
-    shots = script_module("ui_theme_screenshots")
-    complaints = show.Complaints()
-    server, base = shots.start_media_server()
-    try:
-        with (
-            sync_api.sync_playwright() as playwright,
-            contextlib.closing(_launch(playwright)) as browser,
-        ):
-            film = _open_stage(browser, base, complaints)
-            if without_editor_cdn:
-                film.page.context.route(f"{EDITOR_CDN}/**", _abort)
-            yield film
-    finally:
-        server.shutdown()
-        server.server_close()
+    with _studio() as (browser, base):
+        complaints = script_module("sorcar_showcase").Complaints()
+        film = _open_stage(browser, base, complaints)
+        if without_editor_cdn:
+            film.page.context.route(f"{EDITOR_CDN}/**", _abort)
+        yield film
     if without_editor_cdn:
         complaints.found = [found for found in complaints.found if EDITOR_CDN not in found]
     assert complaints.found == []
@@ -203,7 +225,7 @@ def _abort(route: Any) -> None:
 
 
 def _shown_tiles(film: Any) -> list[str]:
-    """Bring the Apps grid of *film*'s chat page on show and return the ids of its visible tiles."""
+    """Return the ids of the visible tiles of the Apps grid of *film*'s chat page, in its order."""
     grid = script_module("showcase.storyboard").show_view(film, "launcher")
     return [tile.get_attribute("id") for tile in grid.locator(".launcher-tile:visible").all()]
 
@@ -240,9 +262,130 @@ def _serve_broken_page(route: Any) -> None:
         route.fulfill(status=404)
 
 
+def _serve_broken_page_and_reset_the_rest(route: Any) -> None:
+    """Answer ``BROKEN_URL`` with the broken page and reset the connection of everything else."""
+    if route.request.url == BROKEN_URL:
+        route.fulfill(content_type="text/html", body=BROKEN_PAGE)
+    else:
+        route.abort("connectionreset")
+
+
+def _take_of_the_broken_page(browser: Any, takes: list[str], outcome: str, complaints: Any) -> str:
+    """One take of the broken page, whose picture's connection is reset; ``fails`` raises.
+
+    Notes itself in *takes*, and returns *outcome* once the page reported everything.
+    """
+    takes.append(outcome)
+    context = browser.new_context()
+    try:
+        context.route("**/*", _serve_broken_page_and_reset_the_rest)
+        complaints.watch(context)
+        page = context.new_page()
+        with (
+            context.expect_event("weberror"),
+            context.expect_event("requestfailed"),
+            context.expect_console_message(_is_about_the_missing_picture),
+        ):
+            page.goto(BROKEN_URL)
+    finally:
+        context.close()
+    if outcome == "fails":
+        raise RuntimeError("the take failed")
+    return outcome
+
+
 def _is_about_the_missing_picture(message: Any) -> bool:
     """Whether a console message comes from ``MISSING_URL``."""
     return bool(message.location["url"] == MISSING_URL)
+
+
+def _cut_a_request(context: Any) -> Any:
+    """Have Chromium end a request of *context* with ``net::ERR_NETWORK_CHANGED``; return it.
+
+    The request is the navigation of a new page to ``NETWORK_CHANGED_URL``.
+    """
+    page = context.new_page()
+    with (
+        context.expect_event("requestfailed") as failed,
+        pytest.raises(Exception, match="net::ERR_NETWORK_CHANGED"),
+    ):
+        page.goto(NETWORK_CHANGED_URL)
+    page.close()
+    return failed.value
+
+
+def _complaints_cut_at_the_close(request: Any) -> Any:
+    """Return complaints under whose takes the network changes as each of their pages closes.
+
+    They stand in for the machine's network at a moment that no test can make
+    it change at: *request*, which Chromium ended with
+    ``net::ERR_NETWORK_CHANGED``, is reported once more as every context they
+    watch closes, after the take's last look at its page.
+    """
+    show = script_module("sorcar_showcase")
+
+    class CutAtTheClose(show.Complaints):  # type: ignore[misc, name-defined]
+        """Complaints that get the cut request again as a context they watch closes."""
+
+        def __init__(self, request: Any) -> None:
+            """Start with nothing reported."""
+            super().__init__()
+            self.request = request
+
+        def watch(self, context: Any) -> None:
+            """Watch *context*, and its end."""
+            super().watch(context)
+            context.on("close", self.cut_again)
+
+        def cut_again(self, context: Any) -> None:
+            """Report the cut request, as Chromium did."""
+            self.failed(self.request)
+
+    return CutAtTheClose(request)
+
+
+def _film_that_fails_with_a_page_on_show(
+    browser: Any, base: str, films: list[Any], complaints: Any
+) -> Any:
+    """One take of a film that shows a page in a Browser tab and puts it away again.
+
+    The first take fails with the page on show: the network cuts a navigation
+    of that page, which ends with ``net::ERR_NETWORK_CHANGED``.  Notes its
+    film in *films*.
+    """
+    film = _film_of_the_stage(browser, base, complaints)
+    films.append(film)
+    page = script_module("showcase.remote_browser").RemotePage(film, "admin", 1)
+    if len(films) == 1:
+        page.page.goto(NETWORK_CHANGED_URL)
+    page.hide()
+    return film
+
+
+def _film_that_the_network_cut_once_made(
+    browser: Any, base: str, films: list[Any], complaints: Any
+) -> Any:
+    """One take of the stage's film; the network cuts a request of the first one once it is made.
+
+    Notes its film in *films*.
+    """
+    film = _film_of_the_stage(browser, base, complaints)
+    films.append(film)
+    if len(films) == 1:
+        _cut_a_request(film.page.context)
+    return film
+
+
+def _thrown_away(what: str, then: str) -> str:
+    """A pattern of the line stderr gets about a take of *what* that the network cut.
+
+    The number of requests is left open: a real change of the machine's
+    network, as the containers of other tests bring about, adds to it.
+    """
+    return (
+        rf"{what}: the network of this machine changed under the take"
+        rf" \(net::ERR_NETWORK_CHANGED, requests it ended: \d+\): {then}\n"
+    )
 
 
 def test_the_rehearsal_plays_the_stills_and_the_whole_tour_and_writes_nothing(
@@ -334,6 +477,86 @@ def test_what_a_page_reports_as_an_error_is_a_complaint() -> None:
     assert missing.endswith(f"({MISSING_URL})")
     assert broken == f"console: broken ({BROKEN_URL})"
     assert uncaught == "uncaught: lost"
+
+
+def test_a_take_that_the_network_did_not_cut_is_final(capsys: pytest.CaptureFixture[str]) -> None:
+    """A picture is shot once when none of its requests ended with ``net::ERR_NETWORK_CHANGED``.
+
+    The page of these takes loses its picture to a reset connection, logs an
+    error and throws: all three stay complaints, the take that raises is not
+    shot again, and stderr gets no line about a new take.
+    """
+    sync_api = pytest.importorskip("playwright.sync_api")
+    show = script_module("sorcar_showcase")
+    complaints = show.Complaints()
+    takes: list[str] = []
+    with (
+        sync_api.sync_playwright() as playwright,
+        contextlib.closing(_launch(playwright)) as browser,
+    ):
+        shot = show.retake(complaints, "the page", _take_of_the_broken_page, browser, takes, "shot")
+        with pytest.raises(RuntimeError, match="the take failed"):
+            show.retake(complaints, "the page", _take_of_the_broken_page, browser, takes, "fails")
+    assert shot == "shot"
+    assert takes == ["shot", "fails"]
+    assert complaints.cut == []
+    reset = f"console: Failed to load resource: net::ERR_CONNECTION_RESET ({MISSING_URL})"
+    assert sorted(complaints.found) == sorted(
+        [reset, f"console: broken ({BROKEN_URL})", "uncaught: lost"] * 2
+    )
+    assert capsys.readouterr().err == ""
+
+
+def test_a_still_that_the_network_cut_as_its_page_closed_is_not_written(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A still whose take is thrown away is neither written nor reported as written.
+
+    The network cuts every take here as its page closes, when the picture is
+    taken.  The script used to write the file and print its line before the
+    page closed: five takes that it gave up on left a picture and five lines.
+    """
+    path = tmp_path / "still.png"
+    with _studio() as (browser, base):
+        show = script_module("sorcar_showcase")
+        with contextlib.closing(browser.new_context()) as scratch:
+            complaints = _complaints_cut_at_the_close(_cut_a_request(scratch))
+        with pytest.raises(show.NetworkChangeError):
+            show.retake(complaints, "the still", show.shoot_still, browser, base, "dark", path)
+        assert browser.contexts == []
+    assert not path.exists()
+    said = capsys.readouterr()
+    assert said.out == ""
+    again = _thrown_away("the still", "shooting it again")
+    gave_up = _thrown_away("the still", f"giving up after {show.TAKES} takes")
+    assert re.fullmatch(f"({again}){{{show.TAKES - 1}}}{gave_up}", said.err)
+
+
+@pytest.mark.parametrize(
+    "take", [_film_that_fails_with_a_page_on_show, _film_that_the_network_cut_once_made]
+)
+def test_a_take_that_is_thrown_away_leaves_no_page_open(
+    take: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``retake`` closes the browser contexts that a take it throws away left open.
+
+    A take that fails with a page on show in a Browser tab leaves that page's
+    context open, and a take that hands back its film the film's.  Such a page
+    went on reporting: its errors were taken for the next take's.  Afterwards
+    the film that is kept has the only context.  A real change of the
+    machine's network under a later take costs one more take, no more.
+    """
+    films: list[Any] = []
+    with _studio() as (browser, base):
+        show = script_module("sorcar_showcase")
+        complaints = show.Complaints()
+        kept = show.retake(complaints, "the film", take, browser, base, films)
+        assert browser.contexts == [kept.page.context]
+    assert len(films) > 1 and films[-1] is kept
+    assert complaints.found == []
+    assert complaints.cut == []
+    again = _thrown_away("the film", "shooting it again")
+    assert re.fullmatch(f"({again})+", capsys.readouterr().err)
 
 
 def test_the_media_server_answers_a_burst_of_simultaneous_requests() -> None:
@@ -629,10 +852,34 @@ def test_the_page_of_a_release_gets_its_own_areas_and_shows_its_own_apps_alone()
 
 @pytest.mark.skipif(not singularity.installed(), reason="a release has no private features")
 def test_the_page_with_the_private_features_shows_their_apps_but_not_the_office() -> None:
-    """Its Apps grid shows Terminal, Browser and the private apps' tiles, none of KISS Office's."""
+    """Its Apps grid shows the free apps, then the private apps' tiles, none of KISS Office's.
+
+    Of the seven apps of KISS Office the three that the page shows itself stay,
+    each where its name puts it; the four that KISS Office's own page shows
+    are left out, and the search finds none of them.
+    """
     with _rehearsal() as film:
         shown = _shown_tiles(film)
+        # What the search leaves on show, and what the line under its box says: a tile
+        # that is left out is never found, and "office" asks for the apps of that suite.
+        app, found = film.app, {}
+        for query in ("Documents", "Drive", "no such app", "Calendar", "office", ""):
+            app.locator("#meta-launcher-query").fill(query)
+            found[query] = (
+                [
+                    tile.get_attribute("id")
+                    for tile in app.locator("#meta-launcher .launcher-tile:visible").all()
+                ],
+                app.locator("#meta-launcher-status").text_content(),
+            )
     assert shown == PRIVATE_TILES
+    nothing: tuple[list[str], str] = ([], "No apps found")
+    assert found == {
+        "Documents": nothing, "Drive": nothing, "no such app": nothing,
+        "Calendar": (["calendar-btn"], ""),
+        "office": (["calendar-btn", "chat-btn", "meetings-btn"], ""),
+        "": (PRIVATE_TILES, ""),
+    }
 
 
 def test_the_offsite_task_counts_every_step_its_sub_agents_spent() -> None:

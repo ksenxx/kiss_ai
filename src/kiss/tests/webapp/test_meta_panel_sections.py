@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime
 import functools
+import io
 import json
 import math
 import subprocess
@@ -25,12 +26,15 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from PIL import Image
 from playwright.sync_api import Browser, FloatRect, Locator, Page, expect
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
+from kiss.agents.seas.recommendations.recommendations_sea import recommendations_file
 from kiss.agents.sorcar.task_metadata import ALL_TAGS
 from kiss.agents.third_party_agents import auth_status
 from kiss.apps import media_folders
+from kiss.core.utils import unlink_waiting_for_holders
 from kiss.server.web_server import MEDIA_DIR
 from kiss.tests.conftest import (
     goto_retrying_network_change,
@@ -118,7 +122,7 @@ _MANY_MACHINES: dict[str, object] = {
 # stands: `last` says whether it is the last item of the panel's
 # column, `over` how far under the lowest of the items before it its
 # top edge is, and `under` how far over the panel's bottom edge its
-# bottom edge.  The items before it are the sections' headers, bodies
+# bottom edge.  The items before it are the sections' top rows, bodies
 # and separators: a section is `display: contents`.
 _STRIP_PLACE_JS = """function stripPlace() {
   const bottom = item => {
@@ -138,10 +142,58 @@ _STRIP_PLACE_JS = """function stripPlace() {
   };
 }"""
 
+# The top of the side panel: its first section and that section's
+# first row, what the row shows, how many header bars and fold toggles
+# the section has, how far under the panel's top padding the row
+# starts (`gap`), what the panel shows that starts above the row, how
+# far short of the row's right edge the last thing it shows ends
+# (`room`), and the box of the drawer's close button where the panel
+# has one, with whether it stands in the row's line and how far right
+# of what the row shows it starts.
+_PANEL_TOP_JS = """() => {
+  const panel = document.getElementById('meta-panel');
+  const section = panel.querySelector(':scope > .meta-section');
+  const row = section.firstElementChild;
+  const shown = el =>
+    el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+  const line = row.getBoundingClientRect();
+  const held = Array.from(row.children).filter(shown);
+  const ends = Math.max(...held.map(el => el.getBoundingClientRect().right));
+  const close = document.getElementById('meta-close');
+  const button = close.getBoundingClientRect();
+  return {
+    section: section.id,
+    row: row.className,
+    holds: held.map(el => el.id || el.classList[0]),
+    bars: section.querySelectorAll('.meta-section-hdr, .meta-section-toggle').length,
+    gap: line.top - panel.getBoundingClientRect().top - panel.clientTop
+      - parseFloat(getComputedStyle(panel).paddingTop),
+    above: Array.from(panel.querySelectorAll('*'))
+      .filter(el => shown(el) && el.getBoundingClientRect().top < line.top - 0.5)
+      .map(el => el.id || el.className),
+    room: line.right - ends,
+    close: shown(close) ? {
+      inLine: button.top < line.bottom && button.bottom > line.top,
+      clear: button.left - ends,
+    } : null,
+  };
+}"""
+
 _APPS_BODY = "#meta-launcher"
+# A button in the Apps section's first row that would have the section
+# fill the window: the row has none.
+_APPS_ROW_EXPAND = "#meta-launcher-section > .meta-section-top .kiss-expand-btn"
 _RECOMMENDATIONS_BODY = "#meta-recommendations-body"
 _APPS_HEIGHT = "kiss-meta-section-h:meta-launcher-section"
+# What a page that could fold the Apps kept in the browser of one who did.
+_APPS_FOLDED = "kiss-meta-section-collapsed:meta-launcher-section"
 _SECTION_VERSION = "kiss-meta-sections-version"
+# The space a body keeps over and under what it shows: flex divides
+# the height that is left between that body and the other.
+_BLOCK_PADDING_JS = """el => {
+  const style = getComputedStyle(el);
+  return parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+}"""
 
 
 # What a child Python runs to print the remote HTML page it builds.
@@ -188,8 +240,9 @@ def remote_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 
 @pytest.fixture(scope="module")
 def first_title() -> str:
-    """The title of the first section of the side panel on the page
-    that ``remote_url`` serves."""
+    """The name of the first section of the side panel on the page
+    that ``remote_url`` serves: the one it has for assistive
+    technology, as the section has no header to show a title in."""
     return "Apps"
 
 
@@ -231,12 +284,20 @@ _ENTERED_JS = """async el => {
 
 
 def _open_app(page: Page, app: str) -> None:
-    """Open a tile from the sidebar, bringing the sidebar back first on narrow screens."""
+    """Open an app from its tile, bringing the sidebar back first on narrow screens.
+
+    The app's window takes the place of the Apps grid in the sidebar;
+    the back button of an app that is open brings the grid back first.
+    """
     if not page.locator("body.remote-desktop, #meta-panel.open").count():
         page.locator('.phone-nav-btn[data-screen="info"]').click()
         page.wait_for_selector("#meta-panel.open")
-    page.locator(f"#meta-launcher #{app}-app-btn").click()
-    window = page.locator(f".kapp-tab-view #{app}-app")
+    window = page.locator(f"#meta-app-host #{app}-app")
+    if not window.is_visible():
+        back = page.locator("#meta-app-back")
+        if back.is_visible():
+            back.click()
+        page.locator(f"#meta-launcher #{app}-app-btn").click()
     expect(window).to_be_in_viewport()
     # Measure the window after its entry animation and the phone's card slide.
     window.evaluate(_ENTERED_JS)
@@ -288,6 +349,44 @@ def _deliver(page: Page, data: dict[str, object]) -> None:
         "data => window.dispatchEvent(new MessageEvent('message', {data}))",
         data,
     )
+
+
+# The task the daemon of a page suggests once a test asks for one
+# (``_suggest_a_task``), in a sentence that no task of the tests asks
+# for: the daemon drops a suggestion that the user ran.
+_SUGGESTED = "Run the fold check"
+
+
+def _suggest_a_task(page: Page) -> None:
+    """Have the daemon of *page* suggest a task until the page closes,
+    and wait for the task's card in the Recommendations.  The two
+    buttons over the card's corner come with the card: the one that
+    folds it and the one that has the section fill the window.
+
+    The task is in the daemon's store, so every answer the daemon
+    gives from here on lists it.  A card that only the test handed to
+    the page went with the daemon's next answer, which listed no task:
+    the page asks when it connects, again at the news of a task that
+    ends the daemon's answer to its ``ready``, at every later news of
+    a task and every half minute.  The news delivered here has the
+    page ask now, and the daemon answers a page in the order it was
+    asked: no answer made before the task was stored comes after the
+    answer to this ask."""
+    recommendations_file().write_text(
+        json.dumps({"generatedAt": 5.0, "tasks": [_SUGGESTED]}), encoding="utf-8",
+    )
+    page.once("close", _suggest_nothing)
+    _deliver(page, {"type": "tasks_updated"})
+    page.wait_for_selector("#meta-recommendations .meta-section-toggle", state="visible")
+
+
+def _suggest_nothing(page: Page) -> None:
+    """Take the task of ``_suggest_a_task`` out of the store of the
+    daemon of *page*, which has none to suggest from its next answer
+    on.  The tests of a process share that store.  The daemon may be
+    reading it that moment, and Windows unlinks no file that is open:
+    the unlink waits for the reader."""
+    unlink_waiting_for_holders(recommendations_file())
 
 
 def _hold_the_daemon_up(page: Page) -> None:
@@ -437,7 +536,7 @@ def _box(page: Page, selector: str) -> FloatRect:
 
 
 def _body_heights(page: Page) -> tuple[float, float]:
-    """The two bodies split the space left by headers, divider and footer."""
+    """The two bodies split the space left by the sections' top rows, divider and footer."""
     return _box(page, _APPS_BODY)["height"], _box(page, _RECOMMENDATIONS_BODY)["height"]
 
 
@@ -449,6 +548,40 @@ def _check_the_strip_ends_the_panel(page: Page) -> None:
     place = page.evaluate(f"() => {{ {_STRIP_PLACE_JS} return stripPlace(); }}")
     assert place["last"], place
     assert [place["over"], place["under"]] == pytest.approx([0, 0], abs=0.5), place
+
+
+def _check_the_search_box_heads_the_panel(page: Page) -> None:
+    """Check that the side panel starts with the Apps search box: the
+    Apps, its first section, have no header bar, no fold toggle and no
+    button that would have them fill the window; their first row shows
+    the search box and, on the desktop page, the "_" that collapses
+    the panel, which ends it; the row starts where the panel's top
+    padding ends, and nothing the panel shows starts above it; see
+    ``_PANEL_TOP_JS``.  A drawer's close button stands in the row's
+    line, right of what the row shows, and the row keeps that room for
+    it and for nothing else.  Each of them takes a press."""
+    controls = [page.get_by_role("textbox", name="Search apps by name", exact=True)]
+    holds = ["meta-launcher-search"]
+    collapse = page.get_by_role("button", name="Collapse the side panel", exact=True)
+    if page.locator("body.remote-desktop").count():
+        holds.append("meta-collapse-btn")
+        controls.append(collapse)
+    else:
+        expect(collapse).to_have_count(0)
+    expect(page.locator(_APPS_ROW_EXPAND)).to_have_count(0)
+    top = page.evaluate(_PANEL_TOP_JS)
+    assert [top["section"], top["row"]] == ["meta-launcher-section", "meta-section-top"], top
+    assert [top["bars"], top["above"]] == [0, []], top
+    assert top["holds"] == holds, top
+    assert top["gap"] == pytest.approx(0, abs=0.5), top
+    beside = top["close"] is not None
+    if beside:
+        assert top["close"]["inLine"] and 0 <= top["close"]["clear"] <= top["room"], top
+        controls.append(page.locator("#meta-close"))
+    assert (top["room"] > 0.5) == beside, top
+    for control in controls:
+        expect(control).to_be_in_viewport(ratio=1)
+        control.click(trial=True)
 
 
 def _section_resizer(page: Page) -> Locator:
@@ -473,29 +606,57 @@ def _toggle(page: Page, section_id: str) -> None:
     page.wait_for_function(_PANEL_AT_REST_JS)
 
 
+def _let_the_composer_take_the_keyboard(page: Page) -> None:
+    """Wait until the composer of a page ``_open_sidebar`` opened has
+    stopped asking for the keyboard.
+
+    The daemon ends its answer to the page's ``ready`` with
+    ``focusInput``, after the settings ``_open_sidebar`` waits for:
+    the page puts the keyboard into the composer at once and again
+    100 and 300 ms later (``focusInputWithRetry`` in main.js), which
+    takes it from a button or a boundary pressed meanwhile.  So the
+    composer is waited for, and after it a timer of the page's own
+    that ends after those two."""
+    page.wait_for_function(
+        "document.activeElement === document.getElementById('task-input')"
+    )
+    page.evaluate("() => new Promise(resolve => setTimeout(resolve, 400))")
+
+
 @pytest.mark.parametrize("width, height", [(1440, 900), (1200, 480), (390, 844)])
 def test_apps_take_three_quarters_above_recommendations(
     browser: Browser, two_sections_url: str, width: int, height: int,
 ) -> None:
-    """Both sections are open, including before the first recommendations arrive."""
+    """Both sections are open, including before the first
+    recommendations arrive.  Neither has a header: the search box of
+    the Apps is the first thing in the panel, and the body of the
+    Recommendations starts at the separator.  The one fold toggle is
+    the Recommendations', which keep it in their card: it is away
+    until a task is suggested."""
     page = _open_sidebar(browser, two_sections_url, width, height)
     try:
         sections = page.locator("#meta-panel > .meta-section")
         expect(sections).to_have_count(2)
-        expect(sections.locator(".meta-section-toggle")).to_have_text(["Apps", "Recommendations"])
-        expect(sections.locator('[aria-expanded="true"].meta-section-toggle')).to_have_count(2)
+        expect(page.locator("#meta-panel :is(.meta-section-hdr, .sidebar-hdr)")).to_have_count(0)
+        toggle = sections.locator(".meta-section-toggle")
+        expect(toggle).to_have_count(1)
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        expect(toggle).to_be_hidden()
+        expect(page.locator("#meta-panel > .meta-section.collapsed")).to_have_count(0)
+        _check_the_search_box_heads_the_panel(page)
         apps = _box(page, _APPS_BODY)
         recommendations = _box(page, _RECOMMENDATIONS_BODY)
         separator = _section_resizer(page).bounding_box()
         assert separator is not None
         assert apps["y"] + apps["height"] <= separator["y"] + 1
-        assert separator["y"] + separator["height"] < recommendations["y"]
+        # Nothing stands between the separator and the body but what
+        # the separator keeps clear under it: a pixel, and the 2px it
+        # has on either side in a window too short for more.
+        clear = recommendations["y"] - separator["y"] - separator["height"]
+        assert clear == pytest.approx(2 if height < 600 else 1, abs=0.5)
         # The grid has fixed space above and below the icons. Flex divides
         # the remaining height between the grid content and Recommendations.
-        padding = page.locator(_APPS_BODY).evaluate("""el => {
-          const style = getComputedStyle(el);
-          return parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-        }""")
+        padding = page.locator(_APPS_BODY).evaluate(_BLOCK_PADDING_JS)
         available = apps["height"] - padding + recommendations["height"]
         assert available > height / 2
         assert apps["height"] - padding == pytest.approx(3 * available / 4, abs=2)
@@ -513,23 +674,41 @@ def test_apps_take_three_quarters_above_recommendations(
 def test_folding_and_unfolding_only_changes_its_own_section(
     browser: Browser, two_sections_url: str,
 ) -> None:
-    """The two toggles are independent, even when both bodies have been folded."""
+    """The Recommendations' card folds to one line and unfolds again:
+    the folded body stays on show, as high as that line.  The Apps
+    have no toggle and stay open: they take the room the folded card
+    gives up and give it back."""
     page = _open_sidebar(browser, two_sections_url)
     try:
+        _suggest_a_task(page)
         before = _body_heights(page)
-        for section, apps, recommendations in [
-            ("meta-launcher-section", False, True),
-            ("meta-recommendations", False, False),
-            ("meta-launcher-section", True, False),
-            ("meta-recommendations", True, True),
-        ]:
-            _toggle(page, section)
-            for body, expanded in [(_APPS_BODY, apps), (_RECOMMENDATIONS_BODY, recommendations)]:
-                assert page.locator(body).is_visible() == expanded
-                toggle = page.locator(f'.meta-section-toggle[aria-controls="{body[1:]}"]')
-                expect(toggle).to_have_attribute("aria-expanded", str(expanded).lower())
-                if expanded and apps != recommendations:
-                    assert _box(page, body)["height"] >= sum(before) - 10
+        apps = page.locator("#meta-launcher-section")
+        toggle = page.locator(".meta-section-toggle")
+        card = page.locator(f"{_RECOMMENDATIONS_LIST} > .recommendation-row:not([inert])")
+        expect(toggle).to_have_count(1)
+        expect(toggle).to_have_attribute("aria-controls", _RECOMMENDATIONS_LIST[1:])
+        for expanded in (False, True):
+            _toggle(page, "meta-recommendations")
+            expect(page.locator(_RECOMMENDATIONS_BODY)).to_be_visible()
+            expect(toggle).to_be_visible()
+            expect(toggle).to_have_attribute("aria-expanded", str(expanded).lower())
+            expect(page.locator("#meta-panel > .meta-section.collapsed")).to_have_count(
+                0 if expanded else 1
+            )
+            expect(apps).not_to_contain_class("collapsed")
+            expect(page.locator(_APPS_BODY)).to_be_visible()
+            if not expanded:
+                folded = _body_heights(page)
+                # The sentence is lower than two lines of its text are.
+                sentence = card.locator(".sidebar-panel-name").evaluate(
+                    "el => [el.getBoundingClientRect().height,"
+                    " 2 * parseFloat(getComputedStyle(el).fontSize)]"
+                )
+                assert 0 < sentence[0] < sentence[1], sentence
+                box = card.bounding_box()
+                assert box is not None
+                assert folded[1] == pytest.approx(box["height"], abs=0.5), (folded, box)
+                assert folded[0] == pytest.approx(sum(before) - folded[1], abs=1)
         assert _body_heights(page) == pytest.approx(before, abs=1)
     finally:
         page.close()
@@ -538,7 +717,10 @@ def test_folding_and_unfolding_only_changes_its_own_section(
 def test_drag_keyboard_resize_reload_and_version_reset(
     browser: Browser, two_sections_url: str,
 ) -> None:
-    """An ordinary reload keeps the split and folds. A new version resets both."""
+    """An ordinary reload keeps the split and the fold of
+    Recommendations; the Apps, which no page folds any more, are open
+    after it whatever an older page kept of them.  A new version
+    resets the split and the fold."""
     page = _open_sidebar(browser, two_sections_url)
     try:
         apps, recommendations = _body_heights(page)
@@ -557,11 +739,16 @@ def test_drag_keyboard_resize_reload_and_version_reset(
         assert page.evaluate("key => localStorage.getItem(key)", _APPS_HEIGHT) is None
 
         _drag_separator_by(page, 64)
+        _suggest_a_task(page)
         _toggle(page, "meta-recommendations")
-        _toggle(page, "meta-launcher-section")
+        page.evaluate("key => localStorage.setItem(key, '1')", _APPS_FOLDED)
         reload_retrying_network_change(page)
-        page.wait_for_selector("#meta-launcher-section .meta-section-toggle")
-        expect(page.locator("#meta-panel > .meta-section.collapsed")).to_have_count(2)
+        # The sections are set up in the panel's order: once
+        # Recommendations are folded again the Apps have been looked at.
+        expect(page.locator("#meta-recommendations")).to_contain_class("collapsed")
+        expect(page.locator("#meta-panel > .meta-section.collapsed")).to_have_count(1)
+        expect(page.locator(_APPS_BODY)).to_be_visible()
+        _check_the_search_box_heads_the_panel(page)
         assert page.evaluate("key => localStorage.getItem(key)", _APPS_HEIGHT)
         version = page.evaluate("key => localStorage.getItem(key)", _SECTION_VERSION)
         assert version
@@ -575,41 +762,197 @@ def test_drag_keyboard_resize_reload_and_version_reset(
         page.close()
 
 
+# The Apps section while the app *app* is open: what its first row
+# holds, the back button there (how far right of the row's left edge
+# it starts, its height and that of the tallest button beside it,
+# whether it is filled, and whether its name stands inside it), the
+# box of the body that holds the windows, and the app's window (its
+# box, and how far inside the side panel's box the nearest of its
+# edges is).
+_OPEN_APP_JS = """app => {
+  const box = r => ({x: r.x, y: r.y, width: r.width, height: r.height});
+  const back = document.getElementById('meta-app-back');
+  const row = back.parentElement;
+  const held = Array.from(row.children).filter(el => el.getClientRects().length > 0);
+  const button = back.getBoundingClientRect();
+  const name = back.querySelector('.meta-app-back-name').getBoundingClientRect();
+  const view = document.getElementById(app + '-app').getBoundingClientRect();
+  const panel = document.getElementById('meta-panel').getBoundingClientRect();
+  return {
+    holds: held.map(el => el.id || el.classList[0]),
+    indent: button.left - row.getBoundingClientRect().left,
+    height: button.height,
+    beside: Math.max(...held.slice(1).map(el => el.getBoundingClientRect().height)),
+    filled: getComputedStyle(back).backgroundImage !== 'none',
+    named: name.width > 0 && name.left >= button.left && name.right <= button.right,
+    host: box(document.getElementById('meta-app-host').getBoundingClientRect()),
+    window: box(view),
+    inside: Math.min(
+      view.left - panel.left, view.top - panel.top,
+      panel.right - view.right, panel.bottom - view.bottom,
+    ),
+  };
+}"""
+
+
+def _check_the_grid_shows(page: Page, app: str, grid: FloatRect) -> None:
+    """Check that the Apps section shows its grid, in the box *grid*,
+    and no app: the search box and the tile of *app* show; the back
+    button, the body that holds the windows and the window of *app*,
+    which waits in it, are hidden."""
+    expect(page.locator("#meta-launcher-search")).to_be_visible()
+    expect(page.locator(f"#meta-launcher #{app}-app-btn")).to_be_visible()
+    for away in ("#meta-app-back", "#meta-app-host", f"#meta-app-host > #{app}-app"):
+        expect(page.locator(away)).to_have_count(1)
+        expect(page.locator(away)).to_be_hidden()
+    assert _box(page, _APPS_BODY) == pytest.approx(grid, abs=0.5)
+
+
+def _check_the_app_shows(page: Page, app: str, grid: FloatRect) -> None:
+    """Check that the Apps section shows the window of *app*, and no
+    other, in the place of its grid, whose box was *grid*: the search
+    box, the line under it and the grid are hidden; the back button
+    has the keyboard and begins the first row, before the "_" that
+    ends it, filled, named and taller than the "_"; the body
+    that holds the windows has the grid's box, so the boundary to
+    Recommendations is where it was, and the window stands in it, as
+    wide, and inside the side panel; no content tab was opened for it,
+    nothing fills the window and the section has no button that would
+    have it fill it; see ``_OPEN_APP_JS``."""
+    expect(page.locator(f"#meta-app-host > #{app}-app")).to_be_visible()
+    expect(page.locator("#meta-app-host > .kapp:visible")).to_have_count(1)
+    for away in ("#meta-launcher-search", "#meta-launcher-status", "#meta-launcher"):
+        expect(page.locator(away)).to_be_hidden()
+    back = page.get_by_role("button", name="Back to the apps", exact=True)
+    expect(back).to_have_text("Apps")
+    expect(back).to_be_focused()
+    shown = page.evaluate(_OPEN_APP_JS, app)
+    assert shown["holds"] == ["meta-app-back", "meta-collapse-btn"], shown
+    assert shown["indent"] == pytest.approx(0, abs=0.5), shown
+    assert shown["filled"] and shown["named"], shown
+    assert shown["height"] >= 28 and shown["height"] > shown["beside"], shown
+    assert shown["host"] == pytest.approx(grid, abs=0.5), shown
+    place = shown["window"]
+    assert [place["x"], place["width"]] == pytest.approx([grid["x"], grid["width"]], abs=0.5), shown
+    assert place["height"] > 0 and place["y"] >= grid["y"] - 0.5, shown
+    assert place["y"] + place["height"] <= grid["y"] + grid["height"] + 0.5, shown
+    assert shown["inside"] >= -0.5, shown
+    expect(page.locator("#content-tab-list .chat-tab.content-tab")).to_have_count(0)
+    expect(page.locator(
+        "body.content-pane-open, body.kiss-panel-expanded, .kiss-expanded, " + _APPS_ROW_EXPAND
+    )).to_have_count(0)
+
+
 @pytest.mark.parametrize("app", [
     "explorer", "source-control", "machines", "skills", "extensions", "plugins",
     "connectors", "schedule", "spend",
 ])
-def test_app_tile_opens_one_unexpanded_content_tab_and_redocks_on_close(
+def test_app_tile_opens_its_app_in_place_of_the_grid_and_back_returns_the_grid(
     browser: Browser, two_sections_url: str, app: str,
 ) -> None:
-    """A second press selects the same tab; closing parks the window and clears its dot."""
+    """The windows of the nine apps wait hidden in the Apps section.  A
+    press of an app's tile shows its window in the place of the grid,
+    with the back button over it, which has the keyboard; the back
+    button brings the grid back and gives the keyboard to the app's
+    tile.  No content tab opens on the way.  The Enter key does both
+    from where the presses leave the keyboard.  A double click does
+    each once: its second press is not one on what the first put
+    under the pointer."""
     page = _open_sidebar(browser, two_sections_url)
     try:
         tile = page.locator(f"#meta-launcher #{app}-app-btn")
-        docked = page.locator(f"#app-dock > #{app}-app")
-        tabs = page.locator("#content-tab-list .chat-tab.content-tab")
-        expect(tile).to_be_visible()
-        expect(docked).to_have_count(1)
-        expect(docked).to_be_hidden()
-        expect(tabs).to_have_count(0)
-        for _ in range(2):
-            _open_app(page, app)
-            expect(tabs).to_have_count(1)
-            expect(page.locator(f"#content-pane .kapp-tab-view #{app}-app")).to_be_visible()
-            expect(page.locator("body.kiss-panel-expanded, .kiss-expanded")).to_have_count(0)
-            expect(page.locator("#meta-launcher .kapp-open")).to_have_count(1)
-            expect(tile).to_contain_class("kapp-open")
-            expect(docked).to_have_count(0)
+        window = page.locator(f"#meta-app-host > #{app}-app")
+        expect(page.locator("#meta-app-host > .kapp")).to_have_count(9)
+        expect(page.locator("#content-tab-list .chat-tab.content-tab")).to_have_count(0)
+        grid = _box(page, _APPS_BODY)
+        _check_the_grid_shows(page, app, grid)
+        _let_the_composer_take_the_keyboard(page)
+        tile.click()
+        window.evaluate(_ENTERED_JS)
+        _check_the_app_shows(page, app, grid)
         if app == "source-control":
             # The server's repo has two unstaged changes, one staged and one untracked.
             expect(page.locator("#scm-changes-count")).to_have_text("4")
+        page.locator("#meta-app-back").click()
+        _check_the_grid_shows(page, app, grid)
+        expect(tile).to_be_focused()
+        if app == "source-control":
             expect(tile.locator(".kapp-badge")).to_be_visible()
             expect(tile.locator(".kapp-badge")).to_have_text("4")
-        tabs.locator(".chat-tab-close").click()
-        expect(tabs).to_have_count(0)
-        expect(docked).to_have_count(1)
-        expect(docked).to_be_hidden()
-        expect(tile).not_to_contain_class("kapp-open")
+        page.keyboard.press("Enter")
+        window.evaluate(_ENTERED_JS)
+        _check_the_app_shows(page, app, grid)
+        page.keyboard.press("Enter")
+        _check_the_grid_shows(page, app, grid)
+        expect(tile).to_be_focused()
+        tile.dblclick()
+        window.evaluate(_ENTERED_JS)
+        _check_the_app_shows(page, app, grid)
+        page.locator("#meta-app-back").dblclick()
+        _check_the_grid_shows(page, app, grid)
+        expect(tile).to_be_focused()
+    finally:
+        page.close()
+
+
+# The first tile the Apps grid shows.
+_FIRST_TILE_JS = """() => Array.from(document.querySelectorAll('#meta-launcher .launcher-tile'))
+  .find(tile => tile.getClientRects().length).id"""
+
+# Where the tile *id* stands in the Apps grid: how far the grid is
+# scrolled, what has the keyboard, and the tile's top and bottom edge
+# from the top edge of the grid's box, which is `height` tall.
+_TILE_IN_GRID_JS = """id => {
+  const grid = document.getElementById('meta-launcher');
+  const box = grid.getBoundingClientRect();
+  const tile = document.getElementById(id).getBoundingClientRect();
+  return {
+    scrolled: grid.scrollTop,
+    keyboard: document.activeElement.id,
+    top: tile.top - box.top,
+    bottom: tile.bottom - box.top,
+    height: box.height,
+  };
+}"""
+
+
+def test_back_returns_the_grid_scrolled_as_it_was(browser: Browser, remote_url: str) -> None:
+    """The grid that comes back from an app is scrolled as far as it
+    was when the app took its place, and the app's tile has the
+    keyboard where it stands, cut by the grid's edge or not.  A tile
+    no part of which shows is brought into view, so the keyboard is
+    never on what is not seen: the first tile a search leaves, opened
+    by Enter from a grid scrolled past it."""
+    page = _open_page(browser, remote_url, 1000, 600)
+    try:
+        grid = page.locator(_APPS_BODY)
+        tile = "explorer-app-btn"
+        expect(page.locator(f"#{tile}")).to_be_visible()
+        # The grid's top edge cuts the Explorer's tile in two.
+        at = page.evaluate(_TILE_IN_GRID_JS, tile)
+        cut = round((at["top"] + at["bottom"]) / 2)
+        grid.evaluate("(grid, top) => { grid.scrollTop = top; }", cut)
+        box = page.locator(f"#{tile}").bounding_box()
+        assert box is not None
+        page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] - 4)
+        expect(page.locator("#meta-app-host > #explorer-app")).to_be_visible()
+        page.locator("#meta-app-back").click()
+        back = page.evaluate(_TILE_IN_GRID_JS, tile)
+        assert [back["scrolled"], back["keyboard"]] == [cut, tile], back
+        assert back["top"] < 0 < back["bottom"], back
+
+        # The first tile a search leaves is above a grid scrolled to its end.
+        page.fill("#meta-launcher-query", "n")
+        first = page.evaluate(_FIRST_TILE_JS)
+        grid.evaluate("grid => { grid.scrollTop = grid.scrollHeight; }")
+        away = page.evaluate(_TILE_IN_GRID_JS, first)
+        assert away["bottom"] < 0 and away["keyboard"] == "meta-launcher-query", away
+        page.keyboard.press("Enter")
+        expect(page.locator("#meta-app-back")).to_be_focused()
+        page.keyboard.press("Enter")
+        back = page.evaluate(_TILE_IN_GRID_JS, first)
+        assert back["keyboard"] == first and back["scrolled"] < away["scrolled"], back
+        assert 0 <= back["top"] and back["bottom"] <= back["height"], back
     finally:
         page.close()
 
@@ -618,14 +961,31 @@ _APPS_SEARCH = "#meta-launcher-search"
 _APPS_QUERY_CLEAR = "#meta-launcher-query-clear"
 _APPS_STATUS = "#meta-launcher-status"
 
-# The tiles of the Apps grid that have a box, in the grid's order: the
-# name each shows and the name it has for assistive technology.
+# The tiles of the Apps grid that have a box, as the grid shows them,
+# row after row and each row from its left: the name each shows, the
+# name it has for assistive technology, whether its app is one of the
+# free version, its box, and its place among the tiles of the page.
 _TILES_ON_SHOW_JS = """() => Array.from(document.querySelectorAll('#meta-launcher .launcher-tile'))
   .filter(tile => tile.getClientRects().length)
-  .map(tile => [
-    tile.querySelector('.launcher-tile-name').textContent.trim(),
-    tile.getAttribute('aria-label') || '',
-  ])"""
+  .map((tile, place) => {
+    const box = tile.getBoundingClientRect();
+    return {
+      name: tile.querySelector('.launcher-tile-name').textContent.trim(),
+      label: tile.getAttribute('aria-label') || '',
+      free: 'free' in tile.dataset,
+      box: {x: box.x, y: box.y, width: box.width, height: box.height},
+      place,
+    };
+  })
+  .sort((a, b) => Math.round(a.box.y) - Math.round(b.box.y) || a.box.x - b.box.x)"""
+
+# What has the keyboard: the name a tile shows, or the name anything
+# else has for assistive technology.
+_KEYBOARD_STOP_JS = """() => {
+  const at = document.activeElement;
+  const name = at.querySelector('.launcher-tile-name');
+  return name ? name.textContent.trim() : at.getAttribute('aria-label');
+}"""
 
 # A tile the page gets after its load, as an app defined late would add it.
 _ADD_LATE_TILE_JS = """() => {
@@ -638,26 +998,29 @@ _ADD_LATE_TILE_JS = """() => {
 
 
 def _tiles_on_show(page: Page) -> list[str]:
-    """The names the Apps tiles on show carry, in the grid's order."""
-    return [name for name, _ in page.evaluate(_TILES_ON_SHOW_JS)]
+    """The names the Apps tiles on show carry, as the grid shows them."""
+    return [tile["name"] for tile in page.evaluate(_TILES_ON_SHOW_JS)]
 
 
-@pytest.mark.parametrize("surface", ["docked", "expanded", "phone"])
+@pytest.mark.parametrize("phone", [False, True], ids=["docked", "phone"])
 def test_the_apps_search_box_leaves_the_tiles_whose_name_has_the_text(
-    browser: Browser, remote_url: str, surface: str,
+    browser: Browser, remote_url: str, phone: bool,
 ) -> None:
     """The search box at the top of the Apps sub panel, in the side
-    panel, with the sub panel filling the window, and on a phone's Apps
-    screen (an iPhone's, where the box is a row to press): typing
-    leaves the tiles whose shown name or accessible name
-    (less the verb "Open" of the button) holds the text, whatever the
-    case and the blanks around it; the tiles left close ranks and are
-    the Tab key's stops; a tile that comes late is asked the same; "No
-    apps found" stands when none is left; the x, Escape and deleting
-    the text bring every tile back and close nothing; a tile hidden for
-    another reason stays hidden; Enter opens the first tile left; and
-    nothing is sent to the daemon."""
-    phone = surface == "phone"
+    panel and on a phone's Apps screen (an iPhone's, where the box is
+    a row to press): it is the first thing there, with no header over
+    it; the tiles under it are the apps of the free version by name,
+    then the others by name;
+    typing leaves the tiles whose shown name or accessible name (less
+    the verb "Open" of the button) holds the text, whatever the case
+    and the blanks around it; the tiles left close ranks and are the
+    Tab key's stops after the buttons of the box's row; a tile
+    that comes late is asked the same; "No apps found" stands when
+    none is left; the x, Escape and deleting the text bring every tile
+    back and close nothing; a tile hidden for another reason stays
+    hidden; Enter opens the first tile left, in the place of the box
+    and the tiles, which the back button brings back as they were;
+    and nothing is sent to the daemon."""
     page = _open_page(
         browser, remote_url, 390 if phone else 1200, 844 if phone else 900, touch=phone,
         user_agent=_IPHONE_UA if phone else None,
@@ -667,10 +1030,6 @@ def test_the_apps_search_box_leaves_the_tiles_whose_name_has_the_text(
             expect(page.locator("body.remote-mobile")).to_have_count(1)
             page.locator('.phone-nav-btn[data-screen="info"]').tap()
             page.wait_for_selector("#meta-panel.open")
-        filling = page.locator("#meta-launcher-section.kiss-expanded")
-        if surface == "expanded":
-            page.get_by_role("button", name="Expand Apps", exact=True).click()
-            expect(filling).to_have_count(1)
         page.wait_for_function(_PANEL_AT_REST_JS)
         page.locator(_APPS_BODY).evaluate(_ENTERED_JS)
         query = page.get_by_role("textbox", name="Search apps by name", exact=True)
@@ -680,26 +1039,36 @@ def test_the_apps_search_box_leaves_the_tiles_whose_name_has_the_text(
         expect(query).to_have_value("")
         expect(clear).to_be_hidden()
         expect(status).to_be_hidden()
-        header = _box(page, "#meta-launcher-section > .meta-section-hdr")
+        # No header stands over the box: it is the first thing of the
+        # side panel.
         row = _box(page, _APPS_SEARCH)
         grid = _box(page, _APPS_BODY)
-        assert header["y"] + header["height"] <= row["y"] + 0.5, (header, row)
+        _check_the_search_box_heads_the_panel(page)
         assert row["y"] + row["height"] <= grid["y"] + 0.5, (row, grid)
         assert row["x"] >= grid["x"] - 0.5, (row, grid)
         assert row["x"] + row["width"] <= grid["x"] + grid["width"] + 0.5, (row, grid)
         assert row["height"] >= (44 if phone else 0), row
 
         tiles = page.evaluate(_TILES_ON_SHOW_JS)
-        every = [name for name, _ in tiles]
-        assert every[:2] == ["Terminal", "Browser"] and len(every) >= 12, every
-        first_cell = _box(page, "#terminal-btn")
+        every = [tile["name"] for tile in tiles]
+        assert len(every) >= 12, every
+        # The apps of the free version come first, then the others,
+        # each group in the alphabetical order of the names shown; the
+        # page holds the tiles in the order the grid shows them.
+        free = [tile["name"] for tile in tiles if tile["free"]]
+        others = [tile["name"] for tile in tiles if not tile["free"]]
+        assert len(free) >= 2 and len(others) >= 2, tiles
+        assert every == sorted(free, key=str.casefold) + sorted(others, key=str.casefold), every
+        assert [tile["place"] for tile in tiles] == list(range(len(tiles))), tiles
+        first_cell = tiles[0]["box"]
         posted = page.evaluate("window.__posted.length")
 
         def asked(text: str) -> list[str]:
             """The tiles whose shown or accessible name holds *text*."""
             return [
-                name for name, label in tiles
-                if text in name.lower() or text in label.lower().removeprefix("open ")
+                tile["name"] for tile in tiles
+                if text in tile["name"].lower()
+                or text in tile["label"].lower().removeprefix("open ")
             ]
 
         query.fill("  SOURCE  ")
@@ -716,18 +1085,16 @@ def test_the_apps_search_box_leaves_the_tiles_whose_name_has_the_text(
         query.fill("s")
         left = _tiles_on_show(page)
         assert left == asked("s") and 3 <= len(left) < len(every), left
-        # The Tab key stops at the tiles left, in their order, and at no other.
+        # The Tab key goes from the box over the buttons of its row
+        # (its x and, in the docked panel, the "_") to the tiles left,
+        # in their order, and stops at no other.
+        buttons = ["Clear search"] if phone else ["Clear search", "Collapse the side panel"]
         query.focus()
         stops: list[str] = []
-        for _ in range(len(left) + 1):
+        for _ in range(len(buttons) + len(left)):
             page.keyboard.press("Tab")
-            stop = page.evaluate(
-                "document.activeElement.matches('#meta-launcher .launcher-tile') &&"
-                " document.activeElement.querySelector('.launcher-tile-name').textContent.trim()"
-            )
-            if stop:
-                stops.append(stop)
-        assert stops == left
+            stops.append(page.evaluate(_KEYBOARD_STOP_JS))
+        assert stops == [*buttons, *left]
 
         query.fill("zzz")
         assert _tiles_on_show(page) == []
@@ -750,7 +1117,6 @@ def test_the_apps_search_box_leaves_the_tiles_whose_name_has_the_text(
         expect(query).to_have_value("")
         assert _tiles_on_show(page) == every
         expect(query).to_be_in_viewport(ratio=1)
-        expect(filling).to_have_count(1 if surface == "expanded" else 0)
         query.fill("x")
         query.press("Backspace")
         expect(clear).to_be_hidden()
@@ -766,17 +1132,122 @@ def test_the_apps_search_box_leaves_the_tiles_whose_name_has_the_text(
         query.press("Enter")
         query.press("Escape")
         assert _tiles_on_show(page) == others
-        opened = page.locator(".kapp-tab-view")
+        opened = page.locator("#meta-app-host > .kapp:visible")
         expect(opened).to_have_count(0)
         assert page.evaluate("window.__posted.length") == posted
 
         query.fill("spen")
         assert _tiles_on_show(page) == ["Spend"]
         query.press("Enter")
-        expect(page.locator(".kapp-tab-view #spend-app")).to_be_in_viewport()
+        expect(page.locator("#meta-app-host > #spend-app")).to_be_in_viewport()
         expect(opened).to_have_count(1)
+        expect(query).to_be_hidden()
+        page.get_by_role("button", name="Back to the apps", exact=True).click()
+        expect(opened).to_have_count(0)
+        expect(query).to_have_value("spen")
+        assert _tiles_on_show(page) == ["Spend"]
     finally:
         page.close()
+
+
+# What is wrong with what a Recommendations card shows, a line for
+# each fault; none when the card shows the icon of its task's kind,
+# the kind's name, the arrow and the task's sentence, each with a box
+# of its own inside the card's, the two texts whole, and none of the
+# four under the two buttons that lie over the corner of the card in
+# the sidebar (the one that folds it and the one that has the section
+# fill the window; the list that fills the window has neither).
+_CARD_FAULTS_JS = """function cardFaults(row) {
+  const parts = {
+    icon: row.querySelector(':scope > .recommendation-icon[aria-hidden="true"]'),
+    kind: row.querySelector(':scope > .recommendation-kind'),
+    arrow: row.querySelector(':scope > svg.recommendation-go[aria-hidden="true"]'),
+    sentence: row.querySelector(':scope > .sidebar-panel-name'),
+  };
+  const card = row.getBoundingClientRect();
+  const faults = [];
+  const boxes = [];
+  const tools = document.querySelector('#meta-recommendations .recommendation-tools');
+  if (tools.getClientRects().length) boxes.push(['buttons', tools.getBoundingClientRect()]);
+  for (const [name, part] of Object.entries(parts)) {
+    const style = part && getComputedStyle(part);
+    if (!part || !part.getClientRects().length || style.visibility !== 'visible'
+        || style.opacity !== '1') {
+      faults.push('no ' + name);
+      continue;
+    }
+    const box = part.getBoundingClientRect();
+    if (box.left < card.left - 0.5 || box.right > card.right + 0.5
+        || box.top < card.top - 0.5 || box.bottom > card.bottom + 0.5)
+      faults.push(name + ' out of the card');
+    for (const [other, at] of boxes)
+      if (box.left < at.right - 0.5 && at.left < box.right - 0.5
+          && box.top < at.bottom - 0.5 && at.top < box.bottom - 0.5)
+        faults.push(name + ' on the ' + other);
+    boxes.push([name, box]);
+  }
+  const {icon, kind, sentence} = parts;
+  if (icon && !icon.querySelector('svg').getClientRects().length) faults.push('icon not drawn');
+  if (!row.dataset.kind || !kind || !kind.textContent.trim()) faults.push('kind not named');
+  if (kind && kind.scrollWidth > kind.clientWidth) faults.push('kind cut');
+  if (sentence && sentence.textContent !== row.dataset.task) faults.push('not the task');
+  if (sentence && (sentence.scrollWidth > sentence.clientWidth + 1
+      || sentence.scrollHeight > sentence.clientHeight + 1)) faults.push('sentence cut');
+  return faults;
+}"""
+
+# What a card paints, each with the least WCAG 2 contrast it has with
+# what is behind it: 4.5:1 for a text, 3:1 for a drawing.  The icon's
+# drawing is looked at inside its square, whose round corners show
+# the card behind.
+_CARD_PARTS = {
+    ".recommendation-icon > svg": 3, ".recommendation-kind": 4.5,
+    ".recommendation-go": 3, ".sidebar-panel-name": 4.5,
+}
+
+
+def _luminance(colour: tuple[int, ...]) -> float:
+    """The WCAG 2 relative luminance of a colour (its red, green and blue)."""
+    red, green, blue = (
+        c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+        for c in (value / 255 for value in colour)
+    )
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def _ink_contrast(png: bytes) -> float:
+    """The WCAG 2 contrast of a picture's most common colour, its
+    ground, with the colour it holds that stands farthest from that
+    one: the ink of what is painted on the ground."""
+    picture = Image.open(io.BytesIO(png)).convert("RGB")
+    # Each colour of an RGB picture with how often it occurs: there
+    # are no more colours than pixels, so the count is never refused.
+    colours = cast(
+        "list[tuple[int, tuple[int, ...]]]", picture.getcolors(picture.width * picture.height)
+    )
+    ground = _luminance(max(colours)[1])
+    return max(
+        (max(ink, ground) + 0.05) / (min(ink, ground) + 0.05)
+        for ink in (_luminance(colour) for _, colour in colours)
+    )
+
+
+def _check_the_card(card: Locator, task: str, kind: str) -> None:
+    """Check that *card*, a row of the Recommendations at rest, is the
+    card of *task*: it shows the icon and, in capitals, the name of the
+    task's *kind*, the arrow and the sentence, each whole, in sight, inside
+    the card and clear of the others (``_CARD_FAULTS_JS``), and each
+    painted so that it stands out from what is behind it
+    (``_CARD_PARTS``), in whichever theme the page has."""
+    expect(card.locator(".sidebar-panel-name")).to_have_text(task)
+    expect(card.locator(".recommendation-kind")).to_have_text(kind.upper(), use_inner_text=True)
+    card.locator(".recommendation-icon").evaluate(_ENTERED_JS)
+    assert card.evaluate(f"row => {{ {_CARD_FAULTS_JS} return cardFaults(row); }}") == []
+    for selector, least in _CARD_PARTS.items():
+        part = card.locator(selector)
+        expect(part).to_be_in_viewport(ratio=1)
+        contrast = _ink_contrast(part.screenshot(animations="disabled"))
+        assert contrast >= least, (selector, contrast)
 
 
 _TWO_TASKS: dict[str, object] = {
@@ -787,7 +1258,10 @@ _TWO_TASKS: dict[str, object] = {
 def test_recommendations_replace_the_empty_message_without_moving_the_apps_grid(
     browser: Browser, remote_url: str,
 ) -> None:
-    """Recommendations keep their space both before and after a reply."""
+    """Recommendations keep their space both before and after a reply.
+    The first task of a reply is a card with nothing to go back to:
+    the < button is away and keeps its room, so the card stands in the
+    panel's column, under the search box of the Apps."""
     page = _open_page(browser, remote_url, 1200)
     try:
         before = _body_heights(page)
@@ -799,17 +1273,25 @@ def test_recommendations_replace_the_empty_message_without_moving_the_apps_grid(
             " To get some now, send /recommendations now"
         )
         assert _body_heights(page) == pytest.approx(before, abs=1)
+        # The section's buttons are the card's: none shows without one.
+        section = page.locator("#meta-recommendations")
+        expect(section.locator("button:visible")).to_have_count(0)
         _deliver(page, _TWO_TASKS)
         expect(note).to_be_hidden()
-        expect(page.locator(".recommendation-row:not([inert])")).to_have_text("Fix the parser")
         page.wait_for_function(_PANEL_AT_REST_JS)
+        on_show = ".recommendation-row:not([inert])"
+        _check_the_card(page.locator(on_show), "Fix the parser", "Bug fix")
         assert _body_heights(page) == pytest.approx(before, abs=1)
-        section = page.locator("#meta-recommendations")
-        for name in (
-            "Recommendations", "Expand Recommendations",
-            "Previous recommendation", "Next recommendation",
-        ):
+        shown = ("Collapse the recommendation", "Expand Recommendations", "Next recommendation")
+        expect(section.locator("button:visible")).to_have_count(len(shown))
+        for name in shown:
             expect(section.get_by_role("button", name=name, exact=True)).to_be_visible()
+        back = section.locator(".recommendation-step[data-step='-1']")
+        expect(back).to_be_disabled()
+        expect(back).to_have_css("visibility", "hidden")
+        card = _box(page, on_show)
+        column = _box(page, "#meta-launcher-section > .meta-section-top")
+        assert [card["x"], card["width"]] == pytest.approx([column["x"], column["width"]], abs=0.5)
         _check_the_strip_ends_the_panel(page)
     finally:
         page.close()
@@ -832,14 +1314,16 @@ _NO_RECOMMENDATIONS = (
 )
 
 # The Recommendations sub panel as a list: the tasks of the rows in
-# sight and in reach, in the list's order; the rows whose text is cut
-# or that reach out of the list sideways; the rows' top edges, the
-# left and right edges they have (one pair when they stand in one
-# column) and the height of the lowest; whether
-# the list scrolls and how far it is scrolled; how many step buttons
-# are in sight; how many rows slide; what has the keyboard; and what
-# the search box and the message box hold.
+# sight and in reach, in the list's order, and the kinds their cards
+# name; the rows whose text is cut or that reach out of the list
+# sideways, and what is wrong with what a row shows (`_CARD_FAULTS_JS`,
+# after the row's task); the rows' top edges, the left and right edges
+# they have (one pair when they stand in one column) and the height of
+# the lowest; whether the list scrolls and how far it is scrolled; how
+# many step buttons are in sight; how many rows slide; what has the
+# keyboard; and what the search box and the message box hold.
 _ALL_RECOMMENDATIONS_JS = """() => {
+  CARD_FAULTS
   const list = document.getElementById('meta-recommendations-list');
   const seen = el =>
     el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
@@ -853,7 +1337,10 @@ _ALL_RECOMMENDATIONS_JS = """() => {
   const at = document.activeElement;
   return {
     rows: rows.filter(row => !row.inert).map(row => row.dataset.task),
+    kinds: rows.filter(row => !row.inert)
+      .map(row => row.querySelector('.recommendation-kind').textContent),
     cut: rows.filter(cut).map(row => row.dataset.task),
+    faults: rows.flatMap(row => cardFaults(row).map(fault => row.dataset.task + ': ' + fault)),
     tops: rows.map(row => row.getBoundingClientRect().top),
     sides: Array.from(new Set(rows.map(row => {
       const box = row.getBoundingClientRect();
@@ -868,16 +1355,24 @@ _ALL_RECOMMENDATIONS_JS = """() => {
     query: document.getElementById('meta-recommendations-query').value,
     composer: document.getElementById('task-input').value,
   };
-}"""
+}""".replace("CARD_FAULTS", _CARD_FAULTS_JS)
+
+# The kinds the cards of ``_MANY_TASKS`` name, by the verb each task
+# opens with.
+_MANY_KINDS = ["Bug fix", "Operations", "Analysis", *["Review"] * 37]
 
 
-def _recommendations_page(browser: Browser, url: str, phone: bool) -> Page:
-    """Open the released page, on an iPhone for *phone*, with
-    ``_MANY_TASKS`` recommended.  The page's clock is the test's from
-    here on, so the rotation's 30 seconds pass when the test says."""
+def _recommendations_page(
+    browser: Browser, url: str, phone: bool, theme: str | None = None,
+) -> Page:
+    """Open the released page, on an iPhone for *phone* and in *theme*
+    when one is given, with ``_MANY_TASKS`` recommended.  The page's
+    clock is the test's from here on, so the rotation's 30 seconds
+    pass when the test says."""
     page = _open_page(
         browser, url, 390 if phone else 1200, 844 if phone else 900, touch=phone,
         user_agent=_IPHONE_UA if phone else None,
+        storage={"kissRemoteTheme": theme} if theme else None,
     )
     page.clock.install()
     _deliver(page, {"type": "recommendations", "generatedAt": 1, "tasks": _MANY_TASKS})
@@ -905,53 +1400,65 @@ def _asked(tasks: list[str], text: str) -> list[str]:
     return [task for task in tasks if all(word in task.lower() for word in words)]
 
 
+@pytest.mark.parametrize("theme", ["dark", "light"])
 @pytest.mark.parametrize("phone", [False, True], ids=["desktop", "phone"])
 def test_recommendations_that_fill_the_window_are_all_listed_under_a_search_box(
-    browser: Browser, remote_url: str, phone: bool,
+    browser: Browser, remote_url: str, phone: bool, theme: str,
 ) -> None:
     """At its size among the others the sub panel is the card: one
-    task, the step buttons, no search box.  Filling the window it lists
-    every task, in the reply's order, each with its whole text, in a
-    list that scrolls; the step buttons are away and the rotation
-    rests.  The search box over the list leaves the rows that hold
-    every word typed, whatever the case; a line says when none does;
-    the x, Escape and deleting the text bring every row back and close
-    nothing.  Back at its size the card is on the task it was on, the
-    rotation goes on, and the next list starts whole."""
-    page = _recommendations_page(browser, remote_url, phone)
+    task, the step buttons, no search box.  The card shows the icon
+    and the name of its task's kind, the arrow and the sentence, in
+    the dark theme and in the light one.  Filling the window it lists
+    every task, in the reply's order, each a card with its whole
+    text, in a list that scrolls; the step buttons are away and the
+    rotation rests.  The search box over the list leaves the rows that
+    hold every word typed, whatever the case; a line says when none
+    does; the x, Escape and deleting the text bring every row back and
+    close nothing.  Back at its size the card is on the task it was
+    on, the rotation goes on, and the next list starts whole."""
+    page = _recommendations_page(browser, remote_url, phone, theme)
 
     def look() -> dict[str, Any]:
         return cast(dict[str, Any], page.evaluate(_ALL_RECOMMENDATIONS_JS))
 
     try:
+        light = page.evaluate("document.body.classList.contains('light-theme')")
+        assert light == (theme == "light")
         query = page.get_by_role("textbox", name="Search recommendations", exact=True)
         none = page.locator("#meta-recommendations-none")
         step = page.get_by_role("button", name="Next recommendation", exact=True)
-        on_show = page.locator(".recommendation-row:not([inert])")
+        card = page.locator(f"{_RECOMMENDATIONS_LIST} > .recommendation-row:not([inert])")
+        on_show = card.locator(".sidebar-panel-name")
         filling = page.locator(_RECOMMENDATIONS_FILL)
         if phone:
             page.locator('.phone-nav-btn[data-screen="info"]').click()
             page.wait_for_selector("#meta-panel.open")
-        expect(on_show).to_have_text(_MANY_TASKS[0])
+        _check_the_card(card, _MANY_TASKS[0], _MANY_KINDS[0])
         expect(query).to_be_hidden()
         step.click()
-        expect(on_show).to_have_text(_MANY_TASKS[1])
+        _check_the_card(card, _MANY_TASKS[1], _MANY_KINDS[1])
 
         _fill_the_window_with_recommendations(page)
         expect(query).to_be_in_viewport(ratio=1)
         expect(query).to_have_value("")
         expect(step).to_be_hidden()
         listed = look()
-        assert listed["rows"] == _MANY_TASKS, listed
+        assert [listed["rows"], listed["kinds"]] == [_MANY_TASKS, _MANY_KINDS], listed
         assert listed["tops"] == sorted(set(listed["tops"])), listed
-        assert [listed["cut"], listed["steps"], listed["scrollTop"]] == [[], 0, 0], listed
+        assert [listed["cut"], listed["faults"]] == [[], []], listed
+        assert [listed["steps"], listed["scrollTop"]] == [0, 0], listed
         assert listed["scrolls"], listed
+        _check_the_card(card.first, _MANY_TASKS[0], _MANY_KINDS[0])
         search = _box(page, "#meta-recommendations-search")
+        close = _box(page, "#meta-recommendations .kiss-expand-btn")
         rows = _box(page, _RECOMMENDATIONS_LIST)
         assert search["y"] + search["height"] <= rows["y"] + 0.5, (search, rows)
-        # The cards stand in the column of the search box over them,
-        # clear of the window's edges; on a phone each is a row to press.
-        column = [round(search["x"]), round(search["x"] + search["width"])]
+        # The cards stand in the column of the row over them, which is
+        # the search box and, at its end, the button that gives the
+        # window back; they are clear of the window's edges, and on a
+        # phone each is a row to press.
+        assert search["x"] + search["width"] <= close["x"], (search, close)
+        column = [round(search["x"]), round(close["x"] + close["width"])]
         assert listed["sides"] == [column] and column[0] > 0, (listed["sides"], column)
         assert listed["low"] >= (44 if phone else 0), listed["low"]
         # A minute on, no card has slid: the rotation rests.
@@ -1001,6 +1508,16 @@ def test_recommendations_that_fill_the_window_are_all_listed_under_a_search_box(
         page.close()
 
 
+# Deliver the reply *data* and say, in that step, how many boxes the
+# line that says a search found no task has left and whether it is
+# out of reach.
+_NO_MATCH_LINE_AFTER_JS = """data => {
+  window.dispatchEvent(new MessageEvent('message', {data}));
+  const line = document.getElementById('meta-recommendations-none');
+  return [line.getClientRects().length, line.inert];
+}"""
+
+
 @pytest.mark.parametrize("phone", [False, True], ids=["desktop", "phone"])
 def test_a_reply_changes_the_list_of_all_recommendations_in_place_and_a_row_opens_its_task(
     browser: Browser, remote_url: str, phone: bool,
@@ -1033,7 +1550,9 @@ def test_a_reply_changes_the_list_of_all_recommendations_in_place_and_a_row_open
     try:
         query = page.get_by_role("textbox", name="Search recommendations", exact=True)
         filling = page.locator(_RECOMMENDATIONS_FILL)
-        on_show = page.locator(f"{_RECOMMENDATIONS_LIST} > .recommendation-row:not([inert])")
+        on_show = page.locator(
+            f"{_RECOMMENDATIONS_LIST} > .recommendation-row:not([inert]) > .sidebar-panel-name"
+        )
         # The card is on its second task when the sub panel takes the window.
         page.clock.fast_forward(30_000)
         expect(on_show).to_have_text(_MANY_TASKS[1])
@@ -1124,15 +1643,32 @@ def test_a_reply_changes_the_list_of_all_recommendations_in_place_and_a_row_open
         _deliver(page, without)
         query.fill("pull")
         assert reply(tasks)["scrollTop"] == 0
+
+        # A search that finds no task says so in a line over the list.
+        # The reply that brings a task for it takes the line in its
+        # step: nothing of the line is in the way of the row it brings.
+        query.fill("zzz")
+        none = page.locator("#meta-recommendations-none")
+        expect(none).to_have_text("No recommendations found")
+        tasks.append("Fix the zzz parser")
+        gone = page.evaluate(
+            _NO_MATCH_LINE_AFTER_JS, {"type": "recommendations", "generatedAt": 2, "tasks": tasks}
+        )
+        assert gone == [0, False], gone
+        assert look()["rows"] == ["Fix the zzz parser"]
     finally:
         page.close()
 
 
 # The Recommendations body: the tasks whose cards show (a card sliding
 # out is visible only while it slides, so it does not count), the
-# animation each card runs, the body's middle and height, the cards'
-# heights and how many different tops they have (one: they fill a grid
-# cell), and what the message box and the keyboard focus hold.
+# tasks of all the cards, in the list's order, and of those the <
+# button brought back although the list holds them no more; for the <
+# and the > button whether it is disabled, its visibility and its
+# width; the animation each card runs, the body's middle and height,
+# the cards' heights and how many different tops they have (one: they
+# fill a grid cell), and what the message box and the keyboard focus
+# hold.
 _RECOMMENDATIONS_JS = """
 () => {
   const panel = document.getElementById('meta-panel');
@@ -1143,6 +1679,10 @@ _RECOMMENDATIONS_JS = """
     shown: rows.filter(r => getComputedStyle(r).visibility === 'visible'
                             && !r.classList.contains('recommendation-out'))
       .map(r => r.dataset.task),
+    tasks: rows.map(r => r.dataset.task),
+    past: rows.filter(r => r.classList.contains('recommendation-past')).map(r => r.dataset.task),
+    steps: Array.from(document.querySelectorAll('.recommendation-step'), step =>
+      [step.disabled, getComputedStyle(step).visibility, step.getBoundingClientRect().width]),
     slides: rows.map(r => getComputedStyle(r).animationName),
     middle: [box.left + box.width / 2, box.top + box.height / 2],
     bodyHeight: box.height,
@@ -1175,6 +1715,46 @@ task => {
 }
 """
 
+# The slides under way, held at every hundredth of their time one
+# after the other: how many they are, what of the cards is painted
+# under the two buttons of the card's corner at any of them (the
+# hundredth and the part's class, for the icon, the kind's name, the
+# arrow and the sentence of every card), and the farthest a card is
+# off its place (px).  The slides are left held, not ended.
+_SLIDES_UNDER_THE_BUTTONS_JS = """
+() => {
+  const list = document.getElementById('meta-recommendations-list');
+  const tools = document.querySelector('#meta-recommendations .recommendation-tools')
+    .getBoundingClientRect();
+  const clip = list.getBoundingClientRect();
+  const slides = list.getAnimations({subtree: true});
+  const under = [];
+  let travel = 0;
+  for (let share = 0; share < 100; share++) {
+    for (const slide of slides) {
+      slide.pause();
+      slide.currentTime = slide.effect.getComputedTiming().duration * share / 100;
+    }
+    for (const row of list.children) {
+      const card = getComputedStyle(row);
+      travel = Math.max(travel, Math.abs(new DOMMatrix(card.transform).m41));
+      for (const part of row.querySelectorAll('.recommendation-icon, .recommendation-kind,'
+          + ' .recommendation-go, .sidebar-panel-name')) {
+        const box = part.getBoundingClientRect();
+        const style = getComputedStyle(part);
+        if (style.visibility === 'visible' && card.opacity * style.opacity > 0
+            && Math.max(box.left, clip.left) < tools.right
+            && tools.left < Math.min(box.right, clip.right)
+            && box.top < tools.bottom && tools.top < box.bottom) {
+          under.push([share, part.className]);
+        }
+      }
+    }
+  }
+  return {slides: slides.length, under, travel};
+}
+"""
+
 # End the slides of the Recommendations cards: the tasks of the cards
 # in sight afterwards, and how many cards are off their place.
 _END_SLIDES_JS = """
@@ -1198,12 +1778,17 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
     which keeps its share however long the task. The next card
     slides in every 30 seconds as the one before slides out, unless
     the pointer is over the card or a step button, or the keyboard
-    focus on one of them.  The < button brings the task before back,
-    sliding the other way, and > the next.  A task the rotation took
+    focus on one of them.  The < button brings back the task that was
+    on show before the one on show, sliding the other way, also one
+    the list holds no more, and is away, in the room it keeps, while
+    there is none; the > button shows the next and is away while the
+    task on show is the last there is.  A task the rotation took
     off show is kept one turn and then leaves the list.  The list clips the sliding
     cards at its sides, and under prefers-reduced-motion the slide
     takes no time.  A card off show takes neither the focus nor a
-    click. A task taller than its share scrolls within the list."""
+    click. A task taller than its share scrolls within the list, and
+    a card that is no taller than the list may be shows whole in a
+    window too short for a quarter of the panel to hold it."""
     short, long = "Fix the parser", ("Review the open pull requests and " * 6).strip()
     words, more = ("word " * 900).strip(), ("more " * 900).strip()
     page = _open_page(browser, remote_url, 1400)
@@ -1220,6 +1805,11 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         first = look()
         assert [first["shown"], first["tops"]] == [[short], 1], first
         assert first["slides"] == ["none", "none"], first
+        # No task was on show before the first: the < button is away,
+        # in the room it has when it is there, as the > button is.
+        room = first["steps"][0][2]
+        away, there = [True, "hidden", room], [False, "visible", room]
+        assert first["steps"] == [away, there] and room > 0, first
         # Both cards fit the same body, despite the different text lengths.
         assert first["cardHeights"] == [first["bodyHeight"]] * 2 and first["bodyHeight"] > 100
         assert page.evaluate(
@@ -1238,7 +1828,14 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         assert second["slides"] == [
             "recommendation-slide-out", "recommendation-slide-in",
         ], second
+        assert second["steps"] == [there, there], second
         assert second["bodyHeight"] == first["bodyHeight"], (first, second)
+        # The two buttons in the card's corner stay where they are, and
+        # at no time of the slide is anything of a card painted under
+        # them: what heads the card that comes from their side shows
+        # once it is past them.
+        walked = page.evaluate(_SLIDES_UNDER_THE_BUTTONS_JS)
+        assert walked["under"] == [] and walked["travel"] > 100, walked
         # Under way, both cards are in sight: the old one on its way out
         # to the left, the new one coming from the right.  At the end
         # the new one is alone, in its place.
@@ -1251,7 +1848,12 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         # left as the one on show leaves to the right.  The > button
         # steps forward the way the rotation does.
         page.locator(".recommendation-step[data-step='-1']").click()
-        assert look()["shown"] == [short]
+        stepped = look()
+        assert [stepped["shown"], stepped["steps"]] == [[short], [away, there]], stepped
+        # What heads the card that leaves towards the two buttons is
+        # gone at once: nothing passes under them this way either.
+        walked = page.evaluate(_SLIDES_UNDER_THE_BUTTONS_JS)
+        assert walked["under"] == [] and walked["travel"] > 100, walked
         back, gone = page.evaluate(_HOLD_SLIDE_JS, short), page.evaluate(_HOLD_SLIDE_JS, long)
         assert back["visible"] and back["shift"] < -10, back
         assert gone["visible"] and gone["shift"] > 10, gone
@@ -1260,11 +1862,28 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         assert look()["shown"] == [long]
         assert page.evaluate(_HOLD_SLIDE_JS, long)["shift"] > 10
         assert page.evaluate(_END_SLIDES_JS) == {"visible": [long], "moved": 0}
+        # A folded card, whose one line is its sentence, does not
+        # travel: the card before shows up where the other goes, and
+        # nothing is under the buttons then either.  Unfolded again,
+        # the next card slides in as it did.
+        fold = page.locator("#meta-recommendations .meta-section-toggle")
+        for folded, step, shown in ((True, -1, short), (False, 1, long)):
+            fold.click()
+            page.clock.run_for(100)
+            page.wait_for_function(_PANEL_AT_REST_JS, polling=30)
+            page.locator(f".recommendation-step[data-step='{step}']").click()
+            walked = page.evaluate(_SLIDES_UNDER_THE_BUTTONS_JS)
+            assert walked["under"] == [] and walked["slides"], walked
+            assert (walked["travel"] == 0) == folded, walked
+            assert page.evaluate(_END_SLIDES_JS) == {"visible": [shown], "moved": 0}
         # The pointer over the body (it is on the > button, then on the
-        # card) keeps the task; so does the keyboard focus, which Tab
-        # takes from the card to the > button, not to the card off
-        # show, and then out of the body, to the first button of the
-        # strip under the sections (the one that reloads the app).
+        # card) keeps the task; so does the keyboard focus on the card
+        # or on a step button.  Tab takes it from the card over the two
+        # buttons in the card's corner (the one that folds the card,
+        # the one that has the section fill the window) to the >
+        # button, not to the card off show, and then out of the body,
+        # to the first button of the strip under the sections (the one
+        # that reloads the app).
         page.clock.run_for(30_000)
         assert look()["shown"] == [long]
         page.mouse.move(*first["middle"])
@@ -1275,6 +1894,9 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         page.clock.run_for(30_000)
         held = look()
         assert [held["shown"], held["focused"]] == [[long], long], held
+        for corner_button in ("Collapse the recommendation", "Expand Recommendations"):
+            page.keyboard.press("Tab")
+            assert look()["focused"] == corner_button
         page.keyboard.press("Tab")
         page.clock.run_for(30_000)
         held = look()
@@ -1287,10 +1909,43 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         page.clock.run_for(30_000)
         alone = look()
         assert [alone["shown"], alone["tops"]] == [[long], 1], alone
+        assert [alone["tasks"], alone["steps"]] == [[long], [there, away]], alone
         page.clock.run_for(60_000)
         assert look()["shown"] == [long]
-        _deliver(page, {"type": "recommendations", "generatedAt": 2, "tasks": [short, long]})
-        assert look()["shown"] == [short]
+        # The < button still leads to the short task, which was on show
+        # before the long one: it has a card again, the list's last, with
+        # nothing to go back to.  Pressed with the keyboard, the button
+        # goes with the keyboard on it, which the card gets.  The >
+        # button leads forth to the long task, the last there is, and
+        # goes the same way.
+        page.locator(".recommendation-step[data-step='-1']").press("Enter")
+        past = look()
+        assert [past["shown"], past["tasks"]] == [[short], [long, short]], past
+        assert [past["past"], past["steps"], past["focused"]] == [[short], [away, there], short]
+        assert page.evaluate(_HOLD_SLIDE_JS, short)["shift"] < -10
+        assert page.evaluate(_END_SLIDES_JS) == {"visible": [short], "moved": 0}
+        # The list that fills the window holds the tasks listed, not
+        # the one brought back; back at its size the sub panel is on
+        # the card it was on, which takes a press once the window has
+        # changed hands.
+        _fill_the_window_with_recommendations(page)
+        assert page.evaluate(_ALL_RECOMMENDATIONS_JS)["rows"] == [long]
+        page.get_by_role("button", name="Close expanded Recommendations", exact=True).click()
+        expect(page.locator(_RECOMMENDATIONS_FILL)).to_have_count(0)
+        page.locator(".recommendation-row:not([inert])").click(trial=True)
+        back_small = look()
+        assert [back_small["shown"], back_small["steps"]] == [[short], [away, there]], back_small
+        page.locator(".recommendation-step[data-step='1']").press("Enter")
+        again = look()
+        assert [again["shown"], again["steps"], again["focused"]] == [[long], [there, away], long]
+        assert page.evaluate(_END_SLIDES_JS) == {"visible": [long], "moved": 0}
+        # A reply that lists the short task again, twice: the task has
+        # one card, a card of the list, the first, which comes on show.
+        _deliver(
+            page, {"type": "recommendations", "generatedAt": 2, "tasks": [short, long, short]}
+        )
+        listed = look()
+        assert [listed["shown"], listed["tasks"], listed["past"]] == [[short], [short, long], []]
         # Once the slide is over the long card lies over the short one,
         # hidden: a click there opens the one on show.
         assert page.evaluate(_END_SLIDES_JS) == {"visible": [short], "moved": 0}
@@ -1312,13 +1967,39 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         assert cut["bodyHeight"] == pytest.approx(
             min(cut["sectionHeight"], 400 * 0.33), abs=0.5
         ), cut
+        # The two buttons in the card's corner stand on the card.  The
+        # text of a card that is scrolled passes under them: they have
+        # a ground of their own for as long as it does.
+        tools = page.locator("#meta-recommendations .recommendation-tools")
+        ground = "el => getComputedStyle(el).backgroundColor"
+        expect(tools).not_to_contain_class("over-text")
+        bare = tools.evaluate(ground)
         scroll_top = "document.getElementById('meta-recommendations-list').scrollTop"
         assert page.evaluate(f"{scroll_top} = 300, {scroll_top}") == 300
+        expect(tools).to_contain_class("over-text")
+        grounds = [bare, tools.evaluate(ground)]
+        assert grounds[0] == "rgba(0, 0, 0, 0)" and grounds[1].startswith("rgb("), grounds
         page.clock.run_for(30_000)
         assert page.evaluate(scroll_top) == 0 and look()["shown"] == [more]
+        expect(tools).not_to_contain_class("over-text")
         page.evaluate("document.documentElement.style.removeProperty('--dur-slide')")
         page.emulate_media(reduced_motion="reduce")
         assert page.evaluate(duration).strip() == "0s"
+        # Two one-line tasks in a window that is 340px high: their
+        # card needs more than the quarter of the panel the section
+        # has there, and shows whole all the same.  The Apps over it
+        # give the difference up and scroll.
+        page.set_viewport_size({"width": 1400, "height": 340})
+        _deliver(
+            page, {"type": "recommendations", "generatedAt": 3, "tasks": [short, "Check the logs"]}
+        )
+        page.clock.run_for(100)
+        page.wait_for_function(_PANEL_AT_REST_JS, polling=30)
+        whole = look()
+        assert not whole["scrolls"] and not whole["panelOverflows"], whole
+        assert whole["cardHeights"] == [whole["bodyHeight"]] * 2, whole
+        apps = _box(page, _APPS_BODY)
+        assert whole["sectionHeight"] > (apps["height"] + whole["sectionHeight"]) / 4 + 2, whole
     finally:
         page.close()
 
@@ -1329,8 +2010,10 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
 # button, the status line, the time left, the report) and the list
 # under them lie (null for one that has no box), where the body's
 # content starts and ends (inside its padding), where the chat lies
-# and which of the two scrolls, and the side panel's headers, its
-# separators and its open sections.
+# and which of the two scrolls, and of the side panel: the sections
+# that show something (a section is `display: contents`), each by the
+# name it has for assistive technology, the header bars it shows
+# (none: no section has one), its separators and its open sections.
 _PROGRESS_JS = """
 () => {
   const box = selector => {
@@ -1362,7 +2045,10 @@ _PROGRESS_JS = """
     chat: box('#output'),
     bodyScrolls: scrolls(body),
     chatScrolls: scrolls(document.getElementById('output')),
-    headers: Array.from(document.querySelectorAll('#meta-panel .meta-section-hdr'))
+    sections: Array.from(document.querySelectorAll('#meta-panel > .meta-section'))
+      .filter(s => Array.from(s.children).some(shown)).map(s => s.getAttribute('aria-label')),
+    headers: Array.from(document.querySelectorAll(
+      '#meta-panel :is(.meta-section-hdr, .sidebar-hdr)'))
       .filter(shown).map(h => h.textContent.trim()),
     separators: Array.from(document.querySelectorAll('#meta-panel > .meta-section-resizer'))
       .filter(shown).length,
@@ -1403,11 +2089,13 @@ def test_the_task_progress_sits_over_the_list_in_the_task_info_body(
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
         # Without a task the line heads the welcome page, folded, and
-        # both side panel sections are open.
+        # both side panel sections are open, neither under a header:
+        # the separator is all that stands between them.
         idle = page.evaluate(_PROGRESS_JS)
         assert [idle["parent"], idle["expanded"]] == ["welcome", "false"], idle
         assert idle["header"] is not None and idle["body"] is None, idle
-        assert idle["headers"] == [first_title, "Recommendations"] and idle["separators"] == 1, idle
+        assert idle["sections"] == [first_title, "Recommendations"], idle
+        assert [idle["headers"], idle["separators"]] == [[], 1], idle
         assert idle["open"] == ["meta-launcher-section", "meta-recommendations"], idle
 
         now = int(datetime.datetime.now().timestamp() * 1000)
@@ -1424,9 +2112,8 @@ def test_the_task_progress_sits_over_the_list_in_the_task_info_body(
         assert geo["header"]["bottom"] <= geo["body"]["top"], geo
         # The side panel is as it was: no section of the task's, none
         # opened or folded for it.
-        assert [geo["headers"], geo["separators"], geo["open"]] == [
-            idle["headers"], idle["separators"], idle["open"],
-        ], (idle, geo)
+        side = ("sections", "headers", "separators", "open")
+        assert [geo[key] for key in side] == [idle[key] for key in side], (idle, geo)
         # Status, time left, report and list, in that order from the
         # top of the body's content; the list starts a gap under the
         # report.
@@ -1554,7 +2241,8 @@ def test_a_switch_back_to_a_running_task_shows_its_progress_at_once(
 def test_oversized_drag_keeps_both_sections_accessible_in_a_short_window(
     browser: Browser, two_sections_url: str,
 ) -> None:
-    """Even a persisted drag cannot hide the Recommendations body."""
+    """Even a persisted drag cannot hide the Recommendations body, nor
+    the two buttons in the corner of its card."""
     page = _open_sidebar(browser, two_sections_url, 1280, 900)
     try:
         _drag_separator_by(page, 2000)
@@ -1563,9 +2251,9 @@ def test_oversized_drag_keeps_both_sections_accessible_in_a_short_window(
         assert _body_heights(page)[1] > 40
         page.set_viewport_size({"width": 1200, "height": 360})
         reload_retrying_network_change(page)
-        expect(
-            page.locator("#meta-recommendations .meta-section-toggle")
-        ).to_be_in_viewport(ratio=1)
+        _suggest_a_task(page)
+        for name in ("Collapse the recommendation", "Expand Recommendations"):
+            expect(page.get_by_role("button", name=name, exact=True)).to_be_in_viewport(ratio=1)
         apps, recommendations = _body_heights(page)
         assert min(apps, recommendations) > 40
         assert page.locator(_APPS_BODY).evaluate("grid => grid.scrollHeight > grid.clientHeight")
@@ -1577,12 +2265,17 @@ def test_oversized_drag_keeps_both_sections_accessible_in_a_short_window(
 def test_phone_drawer_controls_clear_the_close_and_refresh_buttons(
     browser: Browser, remote_url: str,
 ) -> None:
+    """In the drawer of a narrow window the Apps search box, the
+    panel's first row, ends short of the drawer's close button and each
+    takes its own press.  The close button closes the drawer, and the
+    refresh button of a task's progress takes a tap on its whole face."""
     page = _open_page(browser, remote_url, 500)
     try:
         page.locator("#meta-drawer-btn").click()
         expect(page.locator("#meta-panel.open")).to_be_in_viewport(ratio=1)
-        toggle = _box(page, "#meta-launcher-section .meta-section-toggle")
-        assert toggle["x"] + toggle["width"] <= _box(page, "#meta-close")["x"] + 1
+        page.wait_for_function(_PANEL_AT_REST_JS)
+        expect(page.locator("#meta-close")).to_be_visible()
+        _check_the_search_box_heads_the_panel(page)
         page.locator("#meta-close").click()
         expect(page.locator("#meta-panel")).not_to_be_in_viewport()
         _show_task_update(page, _LONG_REPORT)
@@ -1780,9 +2473,10 @@ def test_spend_heatmap_fills_the_panel_pinned_to_the_latest_week(
 ) -> None:
     """The Spend heatmap lays its week columns out to the panel's width,
     reaches back to the oldest day, scrolls with its pagers and tells
-    the hovered day's cost. The report arrives while Spend is docked.
-    Its heatmap fits when the app opens and remembers the weeks on view
-    after switching to another app and back."""
+    the hovered day's cost.  The report arrives while the Spend app is
+    behind the Apps grid: its heatmap is fitted when the app opens, and
+    comes back showing the weeks it was left on after another app was
+    open in its place."""
     page = _open_page(browser, remote_url, 1200, height=900)
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
@@ -1791,7 +2485,14 @@ def test_spend_heatmap_fills_the_panel_pinned_to_the_latest_week(
         report = _spend_report()
         _deliver(page, report)
         _open_app(page, "spend")
+        # The app took the grid's place, so the pointer that pressed its
+        # tile rests over the graph, which shows its pagers to it: the
+        # pointer leaves, and the pagers fade out.
+        page.mouse.move(1, 1)
         page.wait_for_function(_SPEND_PINNED_JS)
+        page.wait_for_function(
+            "() => getComputedStyle(document.querySelector('.spend-nav.left')).opacity === '0'"
+        )
         geo = page.evaluate(_SPEND_GEOMETRY_JS)
         assert geo["total"] == "All time \u00b7 $12.10 \u00b7 300K tok \u00b7 3 tasks"
         assert (geo["cellWidth"], geo["cellHeight"]) == (11, 11), geo
@@ -1938,8 +2639,8 @@ def test_spend_heatmap_fills_the_panel_pinned_to_the_latest_week(
         # A fresh reply redraws where the user left off (the oldest week).
         _deliver(page, report)
         assert page.evaluate("() => document.querySelector('.spend-viewport').scrollLeft") == 0
-        # So does the pane when its tab is picked again: behind another
-        # tab the heatmap has no width to be scrolled in.  One pager
+        # So does the app when it is opened again: behind another app
+        # the heatmap has no width to be scrolled in.  One pager
         # click on from the oldest week, here.
         page.locator(".spend-nav.right").click()
         scroll_left = "() => document.querySelector('.spend-viewport').scrollLeft"
@@ -1948,6 +2649,7 @@ def test_spend_heatmap_fills_the_panel_pinned_to_the_latest_week(
         _open_app(page, "connectors")
         assert page.locator("#meta-spend-graph").is_hidden()
         _open_app(page, "spend")
+        expect(page.locator("#meta-app-host > #spend-app")).to_be_in_viewport()
         page.wait_for_function(
             "left => document.querySelector('.spend-viewport').scrollLeft === left", arg=left_on,
         )
@@ -1970,7 +2672,7 @@ def test_spend_heatmap_draws_only_the_columns_the_viewport_fits(
         remote_url,
         1200,
         height=900,
-        storage={"kiss-content-w": "354"},
+        storage={"kiss-meta-w": "254"},
     )
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
@@ -1980,8 +2682,8 @@ def test_spend_heatmap_draws_only_the_columns_the_viewport_fits(
         report["days"] = [d for d in report["days"] if d["date"] == _day_key(0)]
         report["daysByModel"] = {_day_key(0): report["daysByModel"][_day_key(0)]}
         _deliver(page, report)
-        # Drawn in the dock, where it has no width, the heatmap has
-        # the 98-day minimum. Opening the Spend app gives it its
+        # Drawn behind the Apps grid, where it has no width, the heatmap
+        # has the 98-day minimum.  Opening the Spend app gives it its
         # width, and the graph's ResizeObserver, which runs before the
         # next frame is painted, fits the columns to it.
         _open_app(page, "spend")
@@ -2048,13 +2750,14 @@ def test_spend_pagers_are_keyboard_reachable_only_when_available(
     can still scroll and shows it (a focused control the user cannot
     see is no control), and skips the pager at the end the heatmap has
     reached, as the mouse does.  Both ends, and a heatmap that fits
-    without scrolling in a narrow content pane."""
+    without scrolling (the panel is resized to 250px so the columns
+    drawn to fit the graph's width also fit its 4px-narrower viewport)."""
     page = _open_page(
         browser,
         remote_url,
         1200,
         height=900,
-        storage={"kiss-content-w": "350"},
+        storage={"kiss-meta-w": "250"},
     )
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
@@ -2134,7 +2837,12 @@ def test_open_apps_show_their_reports_and_launch_a_connect_task(
         expect(page.locator("#meta-recommendations-list .sidebar-panel-name")).to_have_text(
             ["Fix the parser", "Run the tests"]
         )
-        assert _body_heights(page) == pytest.approx(heights, abs=1)
+        # Each app took the grid's place, and the last one has it now:
+        # the body that holds its window is as tall as the grid's body
+        # was, and the Recommendations' kept its height.
+        assert [
+            _box(page, body)["height"] for body in ("#meta-app-host", _RECOMMENDATIONS_BODY)
+        ] == pytest.approx(list(heights), abs=1)
 
         # The static server never completes the websocket handshake, so
         # the page believes the daemon is down (sends are held back).
@@ -2166,16 +2874,16 @@ def test_open_apps_show_their_reports_and_launch_a_connect_task(
         # connect task of that account at once, in a NEW chat, which
         # takes the screen; the idle chat left behind (no task, no draft)
         # is retired, so the open-tab records end up with the new root
-        # chat in place of the old one, beside the four apps opened
-        # above.  No daemon of test_meta_panel_round_trips.py answers in
-        # that shape, so these apps are delivered and the submit is read
-        # from the page here; the task as a daemon runs it is checked
-        # there.
+        # chat in place of the old one, and nothing beside it: the four
+        # apps opened above showed in the side panel, and none made a
+        # content tab.  No daemon of test_meta_panel_round_trips.py
+        # answers in that shape, so these apps are delivered and the
+        # submit is read from the page here; the task as a daemon runs
+        # it is checked there.
         tabs_before = page.evaluate("() => window._testApi.openTabs()")
         chat_before = page.evaluate("() => window._testApi.getActiveTabId()")
         assert [t["id"] for t in tabs_before if not t["isContentTab"]] == [chat_before], tabs_before
-        apps_before = [t["id"] for t in tabs_before if t["isContentTab"]]
-        assert len(apps_before) == 4
+        assert not [t["id"] for t in tabs_before if t["isContentTab"]], tabs_before
         # The shim keeps retrying the websocket and reports the daemon
         # down again after every failed attempt (sendMessage then holds
         # the prompt back), so the "connected" report and the clicks run
@@ -2199,7 +2907,7 @@ def test_open_apps_show_their_reports_and_launch_a_connect_task(
         chats = [t for t in tabs_after if not t["isContentTab"]]
         assert [t["id"] for t in chats] == [chat_after], tabs_after
         assert not chats[0]["isSubagentTab"]
-        assert [t["id"] for t in tabs_after if t["isContentTab"]] == apps_before
+        assert not [t["id"] for t in tabs_after if t["isContentTab"]], tabs_after
     finally:
         page.close()
 
@@ -2321,8 +3029,11 @@ def test_every_connector_is_a_logo_in_colour_when_connected_and_grey_when_not(
 
 # The Connectors grid's boxes: how many tiles the first row holds, a
 # cell's width, whether every cell has one size, every logo is square
-# and the cells of a row touch, whether they fill the content width,
-# and whether the grid overflows sideways.
+# and the cells of a row touch, how far the row's first and last logos
+# are from the ends of the Apps section's first row (the back button
+# that begins it, and where the row ends: the panel's column), how far
+# past that end the row's last button ends (`rowEnd`), and whether the
+# grid overflows sideways.
 _APP_GRID_JS = """
 () => {
   const list = document.getElementById('meta-apps-list');
@@ -2330,6 +3041,8 @@ _APP_GRID_JS = """
   const cells = Array.from(list.querySelectorAll('.app-tile'), box);
   const logos = Array.from(list.querySelectorAll('.app-logo'), box);
   const perRow = cells.filter(cell => cell.top === cells[0].top).length;
+  const top = document.querySelector('#meta-launcher-section > .meta-section-top');
+  const shown = Array.from(top.children).filter(el => el.getClientRects().length > 0);
   return {
     perRow,
     cell: cells[0].width,
@@ -2337,9 +3050,9 @@ _APP_GRID_JS = """
     square: logos.every(logo => Math.abs(logo.width - logo.height) < 0.5),
     touching: cells.every(
       (cell, i) => i % perRow === 0 || Math.abs(cell.left - cells[i - 1].right) < 0.5),
-    left: cells[0].left - box(list).left - parseFloat(getComputedStyle(list).paddingLeft),
-    right: box(list).right - parseFloat(getComputedStyle(list).paddingRight)
-      - cells[perRow - 1].right,
+    left: logos[0].left - box(document.getElementById('meta-app-back')).left,
+    right: box(top).right - logos[perRow - 1].right,
+    rowEnd: box(shown[shown.length - 1]).right - box(top).right,
     overflows: list.scrollWidth > list.clientWidth,
   };
 }
@@ -2372,7 +3085,7 @@ _APP_BOXES_JS = """
 # of it sticks out of its box sideways or is cut short on its line,
 # `cut` is how much the panel, which does not scroll, cuts off, in the
 # whole pixels a browser counts, and `gap` how far under the last
-# section the top strip begins and how far over the panel's bottom
+# section the bottom strip begins and how far over the panel's bottom
 # edge it ends (`_STRIP_PLACE_JS`), in hundredths of a pixel: half a
 # pixel of the strip under the edge is nothing to `cut`.
 _APP_WINDOW_FIT_JS = """
@@ -2434,13 +3147,14 @@ def test_the_connectors_grid_fills_the_panel_column_with_square_tiles(
 ) -> None:
     """The Connectors tiles are equal cells that touch, each a square
     logo, as many to a row as the panel's column fits: the row starts
-    under the section's title and ends under its header's last button, and
-    nothing overflows sideways, in a panel dragged narrow too.  A
-    finger's tile is larger than a mouse's.  The window of an app's
+    under the back button that begins the section's first row and ends
+    where that row does, as the row's last button does, and nothing
+    overflows sideways, in a panel dragged narrow too.  A finger's
+    tile is larger than a mouse's.  The window of an app's
     accounts is a box of the grid under its tile's row; nothing sticks
     out of it, and the panel cuts none of it off: with more accounts
     than the panel has room for, the grid's body scrolls to the rest,
-    and the top strip still ends at the panel's edge, in a panel
+    and the bottom strip still ends at the panel's edge, in a panel
     whose rows are not whole pixels tall too."""
     storage = {"kiss-meta-w": str(panel_width)} if panel_width else None
     page = _open_page(
@@ -2455,7 +3169,7 @@ def test_the_connectors_grid_fills_the_panel_column_with_square_tiles(
         assert grid["right"] == pytest.approx(0, abs=0.5), grid
         assert not grid["overflows"], grid
         assert grid["perRow"] >= per_row and cell <= grid["cell"] < 1.5 * cell, grid
-        expect(page.locator("#connectors-app")).to_be_in_viewport()
+        expect(page.locator("#meta-app-host > #connectors-app")).to_be_in_viewport()
 
         # The window of the accounts of the connected app, whose tile is
         # the first, opens in the grid: a box under the first row and as
@@ -2497,7 +3211,7 @@ def test_the_connectors_grid_fills_the_panel_column_with_square_tiles(
         _press(window.locator(".app-accounts-add"), touch)
         assert page.evaluate(_APP_WINDOW_FIT_JS) == fits
 
-        # Enough accounts to overflow a full content pane: the grid must
+        # More accounts than the panel has room for: the grid must
         # scroll, preserve its position on resize, and reach the last row.
         many = [{"name": f"account_{i:02d}", "channel": None} for i in range(50)]
         _deliver(page, {"type": "appsStatus", "apps": _apps_with_accounts(many), "checkedAt": 3})
@@ -2518,6 +3232,13 @@ def test_the_connectors_grid_fills_the_panel_column_with_square_tiles(
         page.add_style_tag(content="#meta-apps-status { margin-bottom: 6.3px; }")
         _deliver(page, {"type": "appsStatus", "apps": _apps_with_accounts(many), "checkedAt": 4})
         assert page.evaluate(_APP_WINDOW_FIT_JS) == fits
+
+        # No button of the section's first row was pushed out of the
+        # panel when the app opened: the last one, the button that fills
+        # the window with the section, ends where the row does (in a
+        # phone's drawer it leaves the row's end to the drawer's close
+        # button).
+        assert grid["rowEnd"] <= 0.5 and (touch or grid["rowEnd"] >= -0.5), grid
     finally:
         page.close()
 
@@ -3006,40 +3727,6 @@ def test_the_skills_search_row_is_part_of_its_app_window(browser: Browser, remot
         page.close()
 
 
-# The opacity the body *id* is drawn at in every frame for as long as
-# it leaves (KissPresence, which is given the fold of its section as
-# the way to hide it), null in a frame that does not draw it; and
-# whether it is drawn when that is over.
-_FOLD_FADE_JS = """async id => {
-  const body = document.getElementById(id);
-  const drawn = () => body.getClientRects().length > 0;
-  window.KissPresence.leave(body, () => body.closest('.meta-section').classList.add('collapsed'));
-  const seen = [];
-  while (body.getAnimations().length && seen.length < 60) {
-    await new Promise(resolve => requestAnimationFrame(resolve));
-    seen.push(drawn() ? Number(getComputedStyle(body).opacity) : null);
-  }
-  return {seen, after: drawn()};
-}"""
-
-
-def test_the_body_of_a_section_that_folds_can_fade_out(browser: Browser, remote_url: str) -> None:
-    """The rule that folds a section gives way to a fade: a body that
-    the page lets leave (KissPresence) as its section folds is drawn
-    at falling opacities until the fade is over, not gone in the frame
-    of the fold, and is gone after it."""
-    page = _open_page(browser, remote_url, 1200)
-    try:
-        page.wait_for_selector("body.remote-desktop", state="attached")
-        look = page.evaluate(_FOLD_FADE_JS, "meta-launcher")
-    finally:
-        page.close()
-    fading = look["seen"][:-1]
-    assert len(fading) >= 3 and None not in fading, look
-    assert fading == sorted(fading, reverse=True) and fading[-1] < fading[0] <= 1, look
-    assert look["seen"][-1] is None and look["after"] is False, look
-
-
 # The verdict of the skill under review: its buttons as [text, left,
 # top, right, bottom], the verdict's own [left, right], whether a row's
 # + has the keyboard, and how many installs were asked for.
@@ -3131,8 +3818,10 @@ def test_the_schedule_example_wraps_scrolls_and_inserts_its_command(
 ) -> None:
     """The example scrolls with the jobs. Click or Enter inserts the command."""
     cron = "/cron every weekday at 9am summarize my unread email"
-    # A narrow desktop pane needs two lines for the command.
-    page = _open_page(browser, remote_url, 1000)
+    # The panel of a 1400px window has 248px for a line: not enough for
+    # the Schedule line (380px to 400px), which takes two.
+    width = 1400
+    page = _open_page(browser, remote_url, width)
 
     def example() -> dict[str, Any]:
         return cast(dict[str, Any], page.evaluate(_EXAMPLE_JS, "meta-schedule-pane"))
@@ -3156,8 +3845,9 @@ def test_the_schedule_example_wraps_scrolls_and_inserts_its_command(
         assert scrolled > height > 0, (scrolled, height)
         assert example()["offset"] == pytest.approx(-scrolled, abs=0.5)
         page.evaluate(f"{scroll_top} = 0")
-        # A shorter content pane still has room for the example and jobs.
-        page.set_viewport_size({"width": 1000, "height": 420})
+        # The app's body in a short window still has room for the
+        # example and a job under it.
+        page.set_viewport_size({"width": width, "height": 420})
         expect(page.locator("#meta-schedule-pane .meta-section-example")).to_be_in_viewport()
         assert example()["rowOffset"] > height
         page.click("#meta-schedule-pane .meta-example-cmd")
@@ -3291,7 +3981,9 @@ def shown_panel_fonts(
     element at ``label_selector``, in the regular or the medium weight;
     the title of a step (``.tc-h-name``, the Task Info line's) is
     semibold, as every step title of the transcript is. Launcher captions
-    are one pixel smaller than the chat's day labels.
+    are one pixel smaller than the chat's day labels, and so is the
+    name of its kind on a Recommendations card
+    (``.recommendation-kind``), which is semibold.
     Code is the one other face: regular, at the label's size.
 
     Returns:
@@ -3307,16 +3999,19 @@ def shown_panel_fonts(
     for key, elements in fonts["shown"].items():
         shown_family, size, weight, shown_style = key.split(" | ")
         assert [shown_family, shown_style] == [family, style], (key, elements)
-        if set(elements) == {"launcher-tile-name"}:
-            # Captions under the icons are one pixel smaller than day labels.
+        shown = set(elements)
+        if shown in ({"launcher-tile-name"}, {"recommendation-kind"}):
+            # Captions under the icons and the name of a card's kind
+            # are one pixel smaller than day labels.
             assert float(size.removesuffix("px")) == pytest.approx(
                 float(label_size.removesuffix("px")) - 1, abs=0.01
             ), key
-            assert weight == "500"
         else:
             assert size in (row_size, label_size), (key, elements)
-        step_title = set(elements) == {"tc-h-name"}
-        assert weight in (("600",) if step_title else ("400", "500")), (key, elements)
+        if shown == {"launcher-tile-name"}:
+            assert weight == "500"
+        semibold = shown in ({"tc-h-name"}, {"recommendation-kind"})
+        assert weight in (("600",) if semibold else ("400", "500")), (key, elements)
         names += elements
     for key, elements in fonts["code"].items():
         code_family, size, weight, code_style = key.split(" | ")
@@ -3378,10 +4073,12 @@ def test_the_panel_text_is_set_like_the_chats_sidebar(
     and the Skills search field are set as the Chats search field.
     Every other piece of text in the panel and in the line is in that
     family at one of those two sizes, at the regular or the medium
-    weight.  The report keeps to it whatever it is written in: a
-    heading is a label over its part, bold text and a table's header
-    are the medium weight, and code is the code face at the label's
-    size."""
+    weight, but the captions: the names under the Apps icons and, on
+    a recommendation's card, the name of the task's kind, a pixel
+    smaller than a label, the kind's name semibold.  The report keeps
+    to it whatever it is written in: a heading is a label over its
+    part, bold text and a table's header are the medium weight, and
+    code is the code face at the label's size."""
     width, setup = _SURFACES[surface]
     page = _open_page(browser, remote_url, width)
     try:
@@ -3406,15 +4103,13 @@ def test_the_panel_text_is_set_like_the_chats_sidebar(
             "sidebar-inline-form-label", "skill-state review", "skill-state added",
             "skill-severity medium", "skill-finding-where", "skill-add-anyway", "skill-cancel",
             "meta-section-example", "meta-example-cmd", "launcher-tile-name", "sched-what",
-            "sched-last",
+            "sched-last", "recommendation-kind",
         ):
             assert name in idle, (name, idle)
-        if width < 900:
-            # The last app occupies the chat's card on a phone. Dismiss all
-            # four windows before delivering the next task to the chat.
-            for _ in range(4):
-                page.locator("#tab-list .content-tab.active .chat-tab-close").click()
-            expect(page.locator("#tab-list .content-tab")).to_have_count(0)
+        # The four apps showed in the side panel (in the drawer of a
+        # narrow page, which stays open over the chat): none made a tab.
+        tabs = page.evaluate("() => window._testApi.openTabs()")
+        assert not [tab["id"] for tab in tabs if tab["isContentTab"]], tabs
         # The texts of a running task's Task Info line, open in the
         # chat: its header, its progress (the status line of a dated
         # update, the report), its rows.
@@ -3621,17 +4316,9 @@ def test_keyboard_and_pointer_resize_stop_at_the_announced_limits(
     """A drag that turns back from the maximum tracks its original starting point."""
     page = _open_sidebar(browser, two_sections_url)
     try:
-        # The daemon ends its answer to the page's ``ready`` with
-        # ``focusInput``, after the settings ``_open_sidebar`` waits for:
-        # the page puts the keyboard into the composer at once and again
-        # 100 and 300 ms later (``focusInputWithRetry`` in main.js),
-        # which takes it from the boundary between two presses.  So the
-        # composer is waited for, and after it a timer of the page's own
-        # that ends after those two.
-        page.wait_for_function(
-            "document.activeElement === document.getElementById('task-input')"
-        )
-        page.evaluate("() => new Promise(resolve => setTimeout(resolve, 400))")
+        # The composer would take the keyboard from the boundary between
+        # two presses.
+        _let_the_composer_take_the_keyboard(page)
         resizer = _section_resizer(page)
         resizer.focus()
         for _ in range(50):

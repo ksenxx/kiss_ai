@@ -73,7 +73,7 @@ from kiss.tests.webapp.test_mobile_swipe_screens import (
     _wait_screen,
 )
 from kiss.tests.webapp.test_panel_expand import _open as _open_themed
-from kiss.tests.webapp.test_workspace_sections import _open_page_mobile
+from kiss.tests.webapp.test_workspace_sections import _explorer_row, _open_page_mobile
 
 
 @pytest.fixture(scope="module")
@@ -109,6 +109,10 @@ def webkit(engines):
     yield b
     b.close()
 
+
+# The window of the app ``%s`` while it is the one open in the task
+# info, in the place of the Apps grid.
+_OPEN_APP = "#meta-app-host:not([hidden]) #%s-app:not([hidden])"
 
 # The phone's window (test_workspace_sections._open_page_mobile).
 _WIDTH = 390
@@ -413,9 +417,11 @@ def test_a_drag_in_a_rendered_preview_moves_the_card(browser, harness):
     context, page, cdp = _open_mobile(browser, harness)
     try:
         _open_file_from_drawer(page, "README.md")
-        # Closing the preview under the finger must close the last tab.
+        # Closing the preview under the finger must close the last tab:
+        # the Explorer the file was picked in has none, it is the app
+        # that stays open in the drawer.
         assert page.locator("#tab-list .content-tab").count() == 1
-        assert page.locator("#app-dock #explorer-app").count() == 1
+        assert page.locator(_OPEN_APP % "explorer").count() == 1
         preview = page.locator(_VIEW + "iframe.content-html-frame")
         frame = preview.element_handle().content_frame()
         frame.wait_for_selector("script[data-sorcar-swipe]", state="attached")
@@ -784,9 +790,15 @@ def test_the_pill_is_under_the_button_of_the_screen_on_view_however_it_came(
         page.wait_for_timeout(_TOO_SLOW_MS)
         _lift_finger(page, 100)
         _wait_on(page, "info")
-        # An app of the Apps screen opens on the Content screen, which
-        # has a button from then on; its tab closed, the chat is back.
-        page.tap("#machines-app-btn")
+        # An app of the Apps screen opens on that screen, in the place
+        # of the tiles, and gives the Content screen no card.  A file
+        # picked in the Explorer opens on the Content screen, which has
+        # a button from then on; its tab closed, the chat is back.
+        page.tap("#explorer-app-btn")
+        page.wait_for_selector(_OPEN_APP % "explorer", state="visible")
+        _wait_on(page, "info")
+        assert page.get_attribute(_BUTTON % "file", "aria-disabled") == "true"
+        _explorer_row(page, "feature.txt").tap()
         _wait_on(page, "file")
         _tap_button(page, "chat")
         _tap_button(page, "file")

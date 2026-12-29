@@ -708,18 +708,17 @@ async function main() {
       h.send(win, {type: 'daemonStatus', connected: true});
       created[0].editor._type('edited');
       const drawer = h.byId(win, 'meta-panel');
+      // A section of the side panel, docked or in its closed drawer,
+      // gives the window back as a panel that does not hold the file.
       const covers = {
         'the chat view': () => win.PanelExpand.expand(h.byId(win, 'app')),
-        'the Chats panel': () => win.PanelExpand.expand(h.byId(win, 'sidebar')),
+        'the Recommendations': () =>
+          win.PanelExpand.expand(h.byId(win, 'meta-recommendations')),
       };
+      // The docked panel is no drawer to close.
       if (narrow)
         covers["the side panel's drawer"] = () =>
           h.click(win, h.byId(win, 'meta-drawer-btn'));
-      // The docked panel is no drawer to close: its section gives the
-      // window back as a panel that does not hold the file.
-      else
-        covers['the Apps section of the side panel'] = () =>
-          win.PanelExpand.expand(h.byId(win, 'meta-launcher-section'));
       for (const [name, cover] of Object.entries(covers)) {
         h.click(win, win.document.querySelector('.content-save-btn'));
         cover();

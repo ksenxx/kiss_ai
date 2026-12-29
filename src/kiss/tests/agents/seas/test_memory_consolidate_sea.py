@@ -14,6 +14,7 @@ memory is a directory of the test's own with the offline embedder.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 
@@ -236,6 +237,10 @@ def test_apply_merges_what_passes_and_records_what_it_leaves(
     # The page the merge deleted was moved into the folder: the receipt of its deletion.
     assert [path.name for path in (archived / "removed").iterdir()] == ["pg-a.md"]
     assert (archived / "pg-a.md").read_text(encoding="utf-8") == original
+    # The job told the index, which a search of a large memory reads without listing the pages.
+    rows = MemoryTools(memory_root).index.frontmatters()
+    assert list(rows) == ["dns-a", "dns-b", "notes-a", "notes-b", "pg-b"]
+    assert rows["pg-b"]["writer"] == "consolidation"
     assert "pg-a" not in MemoryTools(memory_root).memory_search("staging postgres replica port")
 
     # What was examined and left is recorded, so the next run does not ask about it again.
@@ -254,7 +259,10 @@ def test_apply_merges_what_passes_and_records_what_it_leaves(
 
 
 def test_a_merge_is_listed_and_can_be_undone(
-    memory_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    memory_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     write_pairs(memory_root, "pg", "proj/ci")
     original = (memory_root / "proj" / "ci-b.md").read_text(encoding="utf-8")
@@ -284,6 +292,8 @@ def test_a_merge_is_listed_and_can_be_undone(
     back = MemoryDir(memory_root / "proj").read("ci-b")
     assert back.body == CI + "Maintainer: release team.\n" and back.title == "proj/ci"
     assert back.frontmatter["writer"] == "agent" and back.raw != original  # a fresh `updated`
+    rows = MemoryTools(memory_root, domains={"proj": ""}).indexes["proj"].frontmatters()
+    assert list(rows) == ["ci-a", "ci-b"] and rows["ci-b"]["writer"] == "agent"  # indexed too
     listed, _ = run_memory_job(sea, "--list --memory proj", [], tmp_path)
     assert re.fullmatch(rf"- `{proj_id}`: ci-a, ci-b into ci-b \(restored 20\S+Z\)", listed)
 
@@ -310,6 +320,18 @@ def test_a_merge_is_listed_and_can_be_undone(
     assert again.split("\n\n")[1].startswith(
         "Families not examined (a merge of these pages was undone: 1).\n"
     )
+
+    # A restore stands when the index cannot be told of it (its file is a link, which no sync
+    # follows): the pages are back, and the next sync that can be made indexes them.
+    index = MemoryTools(memory_root).index
+    index.path.rename(tmp_path / "index")
+    index.path.symlink_to(tmp_path / "index")
+    with caplog.at_level(logging.WARNING, logger=memory_consolidate_sea.__name__):
+        restored, _ = run_memory_job(sea, f"--restore {general_id}", [], tmp_path)
+    assert restored == f"Merge `{general_id}`: restored pg-a, pg-b."
+    assert "Memory pages pg-a, pg-b were not indexed: ValueError(" in caplog.text
+    (tmp_path / "index").replace(index.path)
+    assert list(index.frontmatters()) == ["pg-b"] and index.sync().added == 1
 
 
 def test_a_reply_that_cannot_be_used_leaves_the_family_for_another_run(

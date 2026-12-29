@@ -8,7 +8,12 @@
  * the sheet asks the daemon for `getTunnelStatus` and the
  * `tunnelStatus` reply paints the controls.  While nobody is signed
  * in (`signInRequired`) the subpanel
- * is held open and shows the Google and Okta sign-in buttons alone;
+ * is held open and shows the Google and Okta sign-in buttons alone,
+ * or, for a daemon that knows the free Cloudflare tunnel without a
+ * sign-in (its status says `passwordOnly`), asks for the one or the
+ * other: the sign-in, or "Use the free Cloudflare tunnel with the
+ * remote password" (`setTunnelMode` with `passwordOnly`), which once
+ * on is shown with its Stop (`tunnelLogout`) and holds nothing open;
  * signed in, it shows the account with a Sign out button
  * (`tunnelLogout`) and the modes, and the two buttons in no mode: the
  * fields of the tunnel-server mode end with "Use this server and
@@ -506,6 +511,308 @@ function testSignedOutHoldsTheSubpanelOpen() {
   console.log('  ok - signed out: the subpanel is held open with the two sign-in buttons alone');
 }
 
+function testFreeTunnelOnThePasswordAlone() {
+  const {win, posted} = newPage();
+  loadMainCss(win);
+  const shown = ids => ids.map(id => onShow(win, id));
+  const box = byId(win, 'cfg-remote-password');
+  const error = byId(win, 'tunnel-free-error');
+  const stopError = byId(win, 'tunnel-free-stop-error');
+  // What a daemon that knows the free tunnel without a sign-in says
+  // while nobody is signed in: that nothing publishes the machine, or
+  // that this tunnel does.
+  const ASKS = {...SIGNED_OUT, passwordOnly: false};
+  const FREE = {...SIGNED_OUT, passwordOnly: true, url: 'https://quick.trycloudflare.com'};
+  const asking = ['tunnel-ask-note', 'tunnel-free-use', 'tunnel-login-google', 'tunnel-login-okta'];
+  const running = ['tunnel-free-on-row', 'tunnel-free-stop', 'tunnel-free-on-note'];
+  const never = ['tunnel-sign-in-note', 'cfg-tunnel-mode', 'tunnel-account-row'];
+  openSettings(win);
+
+  // Nobody is signed in: the sheet asks for the one or the other, and
+  // is held open as for a sign-in.  The remote password is under both.
+  send(win, ASKS);
+  assert.deepStrictEqual(panelState(win), [true, 'true', 'true']);
+  assert.deepStrictEqual(shown([...asking, 'cfg-remote-password']), [true, true, true, true, true]);
+  assert.deepStrictEqual(shown([...running, ...never, 'tunnel-free-error', 'tunnel-free-stop-error']),
+    [false, false, false, false, false, false, false, false]);
+  assert.strictEqual(byId(win, 'tunnel-ask-note').textContent,
+    'Sign in to the KISS tunnel server with Google or Okta, or set the remote password below ' +
+    'and use the free Cloudflare tunnel. Nothing is published until you do one or the other.');
+  assert.strictEqual(byId(win, 'tunnel-free-use').textContent,
+    'Use the free Cloudflare tunnel with the remote password');
+
+  // Without a password there is nothing to be reached with: nothing
+  // is sent, and the line under the button says why.
+  assert.strictEqual(box.value, '');
+  press(win, 'tunnel-free-use');
+  assert.deepStrictEqual([ofType(posted, 'setTunnelMode').length, onShow(win, 'tunnel-free-error'),
+    error.textContent], [0, true, 'Type a remote password first.']);
+
+  // The password typed is the one meant: it is saved first, as closing
+  // the sheet would save it, and then the tunnel is asked for, to be
+  // reached with that password and no other (`remotePassword`: the
+  // daemon turns the tunnel on only when it is the one it has stored).
+  box.value = ' correct horse ';
+  box.dispatchEvent(new win.Event('input', {bubbles: true}));
+  press(win, 'tunnel-free-use');
+  assert.deepStrictEqual(
+    posted.map(m => m.type).filter(type => ['saveConfig', 'setTunnelMode'].includes(type)),
+    ['saveConfig', 'setTunnelMode']);
+  assert.strictEqual(last(posted, 'saveConfig').config.remote_password, 'correct horse');
+  const asked = last(posted, 'setTunnelMode');
+  assert.deepStrictEqual(asked,
+    {type: 'setTunnelMode', mode: 'cloudflare', passwordOnly: true, remotePassword: 'correct horse',
+      generation: asked.generation});
+  assert.ok(asked.generation > 0, 'its answer is awaited as a mode change is');
+  assert.strictEqual(onShow(win, 'tunnel-free-error'), false, 'the reason goes with the next try');
+
+  // The daemon's refusal is said under the button: the note of the
+  // modes, which says it to an account, is hidden with them.
+  const fixed = 'The KISS_TUNNEL_PROVIDER environment variable sets the tunneling mode.';
+  const reads = ofType(posted, 'getConfig').length;
+  send(win, {...ASKS, generation: asked.generation, error: fixed});
+  assert.deepStrictEqual([onShow(win, 'tunnel-free-error'), error.textContent, onShow(win, 'tunnel-mode-note')],
+    [true, fixed, false]);
+  // The choice may have been refused for the password in the box (the
+  // machine has another one stored): the settings are read again, and
+  // the box then shows the one that is stored.
+  assert.strictEqual(ofType(posted, 'getConfig').length, reads + 1);
+
+  // A sign-in that waits holds this button with the two that start one.
+  press(win, 'tunnel-login-google');
+  assert.deepStrictEqual(disabledStates([byId(win, 'tunnel-free-use'), byId(win, 'tunnel-login-okta')]),
+    disabledStates([byId(win, 'tunnel-login-google'), byId(win, 'tunnel-login-google')]));
+  assert.strictEqual(byId(win, 'tunnel-free-use').disabled, true);
+  assert.strictEqual(onShow(win, 'tunnel-free-error'), false);
+  closeSettings(win);
+  openSettings(win);
+  send(win, ASKS);
+
+  // Turned on: the sheet says what publishes the machine, with its
+  // Stop, and keeps the sign-in buttons, which every other mode takes.
+  // Nothing waits for a sign-in any more: the header folds the
+  // subpanel again.
+  press(win, 'tunnel-free-use');
+  send(win, {...FREE, url: '', generation: last(posted, 'setTunnelMode').generation});
+  assert.deepStrictEqual(shown([...running, 'tunnel-login-google', 'tunnel-login-okta']),
+    [true, true, true, true, true]);
+  assert.deepStrictEqual(
+    shown([...never, 'tunnel-ask-note', 'tunnel-free-use', 'tunnel-free-error', 'tunnel-free-stop-error']),
+    [false, false, false, false, false, false, false]);
+  assert.deepStrictEqual(
+    [byId(win, 'tunnel-free-on').textContent, byId(win, 'tunnel-free-stop').textContent,
+      byId(win, 'tunnel-free-on-note').textContent],
+    ['Free Cloudflare tunnel, reached with the remote password', 'Stop',
+      'Sign in to the KISS tunnel server with Google or Okta to use another tunneling mode.']);
+  assert.deepStrictEqual(panelState(win), [true, 'true', null]);
+  send(win, FREE);
+  click(win, byId(win, 'internet-access-toggle'));
+  assert.deepStrictEqual(panelState(win), [false, 'false', null]);
+  closeSettings(win);
+  openSettings(win);
+  assert.deepStrictEqual(panelState(win), [false, 'false', null], 'its sheet opens folded');
+  send(win, FREE);
+  click(win, byId(win, 'internet-access-toggle'));
+
+  // Stop is the sign-out's command.  A daemon that could not stop the
+  // tunnel says why, and the sheet says it under the row of the tunnel
+  // that still runs: the note of the modes and the line under the
+  // other button, which say a refusal elsewhere, are hidden here.
+  press(win, 'tunnel-free-stop');
+  assert.deepStrictEqual(plain(ofType(posted, 'tunnelLogout')).map(m => m.type), ['tunnelLogout']);
+  const kept = 'Could not sign out: [Errno 28] No space left on device';
+  send(win, {...FREE, generation: last(posted, 'tunnelLogout').generation, error: kept});
+  assert.deepStrictEqual(
+    [onShow(win, 'tunnel-free-stop-error'), stopError.textContent, stopError.getAttribute('aria-live'),
+      byId(win, 'tunnel-free-stop').getAttribute('aria-describedby')],
+    [true, kept, 'polite', 'tunnel-free-stop-error']);
+  assert.deepStrictEqual(shown([...running, 'tunnel-free-error', 'tunnel-mode-note']),
+    [true, true, true, false, false]);
+
+  // The reason goes with the next try, whose answer asks again.
+  press(win, 'tunnel-free-stop');
+  assert.deepStrictEqual([ofType(posted, 'tunnelLogout').length, onShow(win, 'tunnel-free-stop-error'),
+    stopError.textContent], [2, false, '']);
+  send(win, {...ASKS, generation: last(posted, 'tunnelLogout').generation});
+  assert.deepStrictEqual(shown([...asking, ...running, 'tunnel-free-stop-error']),
+    [true, true, true, true, false, false, false, false]);
+  assert.deepStrictEqual(panelState(win), [true, 'true', 'true']);
+  win.close();
+  console.log('  ok - signed out, a daemon that knows it is asked for a sign-in or the free tunnel ' +
+    'on the password alone');
+}
+
+// "Use the free Cloudflare tunnel with the remote password" saves what
+// was edited in the sheet until then as turning to the rest of the page
+// saves it: once, without the boxes of an open custom-model edit, and
+// with the daemon's next values shown.  A password typed since the
+// sheet opened goes with that save; one that was not is saved by
+// nothing, as no field is that was not edited (the sheet may be older
+// than a change made elsewhere).  Either way the mode is asked for with
+// the password in the box, without waiting for the save's answer (the
+// daemon takes the two in the order sent, and turns the tunnel on for
+// the password it was asked with alone); a save it could not make is
+// answered with the settings as they stand, and the box then shows the
+// password that is stored, not the one typed.
+function testFreeTunnelSavesTheEditsOnce() {
+  const {win, posted} = newPage();
+  const STORED = {max_budget: 100, custom_endpoint: 'https://one.example/v1', custom_api_key: '',
+    custom_headers: '', remote_password: 'pw-one'};
+  const ASKS = {...SIGNED_OUT, passwordOnly: false};
+  const saves = () => plain(ofType(posted, 'saveConfig')).map(m => JSON.stringify(m.config));
+  const box = byId(win, 'cfg-remote-password');
+  const open = () => {
+    openSettings(win);
+    send(win, {type: 'configData', config: STORED, apiKeys: {}});
+    send(win, ASKS);
+  };
+
+  // Saved with the press, the edits are not sent again by the close.
+  open();
+  typeInto(win, 'cfg-max-budget', '7');
+  typeInto(win, 'cfg-remote-password', 'pw-two');
+  press(win, 'tunnel-free-use');
+  assert.deepStrictEqual(saves(), ['{"max_budget":7,"remote_password":"pw-two"}']);
+  assert.deepStrictEqual(
+    posted.map(m => m.type).filter(type => ['saveConfig', 'setTunnelMode'].includes(type)),
+    ['saveConfig', 'setTunnelMode']);
+  assert.strictEqual(last(posted, 'setTunnelMode').remotePassword, 'pw-two');
+  closeSettings(win);
+  assert.strictEqual(saves().length, 1, 'the close saves nothing twice');
+
+  // The daemon could not make the save: its answer shows what is
+  // stored, and the close does not send the refused password again.
+  open();
+  typeInto(win, 'cfg-remote-password', 'pw-three');
+  press(win, 'tunnel-free-use');
+  assert.deepStrictEqual(saves().slice(1), ['{"remote_password":"pw-three"}']);
+  send(win, {type: 'configData', config: STORED, apiKeys: {}});
+  assert.strictEqual(box.value, 'pw-one', 'the password in the box is the one stored');
+  closeSettings(win);
+  assert.strictEqual(saves().length, 2);
+
+  // A password that was not typed since the sheet opened is not saved
+  // (it would undo one changed elsewhere since the sheet read it): the
+  // tunnel is asked for with it, and the daemon says whether it is the
+  // one stored.
+  open();
+  press(win, 'tunnel-free-use');
+  assert.deepStrictEqual(saves().slice(2), []);
+  assert.strictEqual(last(posted, 'setTunnelMode').remotePassword, 'pw-one');
+  closeSettings(win);
+  assert.strictEqual(saves().length, 2);
+
+  // The boxes of an open custom-model edit hold that model's endpoint,
+  // key and headers, which are no settings: they are not saved with
+  // the password, and wait for the edit to end.
+  open();
+  send(win, {type: 'myModelsData',
+    models: [{name: 'mine', endpoint: 'https://m.example/v1', apiKey: 'k', headers: ''}]});
+  win.document.querySelector('.custom-model-edit-btn').click();
+  typeInto(win, 'cfg-custom-endpoint', 'https://draft.example/v1');
+  typeInto(win, 'cfg-remote-password', 'pw-four');
+  press(win, 'tunnel-free-use');
+  assert.deepStrictEqual(saves().slice(2), ['{"remote_password":"pw-four"}']);
+  byId(win, 'custom-model-cancel-btn').click();
+  closeSettings(win);
+  assert.strictEqual(saves().length, 3, 'the draft of the cancelled edit is saved by nothing');
+  win.close();
+  console.log('  ok - the free tunnel\'s button saves what was edited once, as a leave of the sheet does');
+}
+
+// The sheet of a registered machine: the save and the choice travel to
+// the machine one after the other.  A save that the machine did not
+// take (it did not answer in time) leaves it the password it had, and
+// the machine turns no tunnel on for a password it was not given: the
+// sheet says so under the button and reads the machine's settings
+// again, so that the box shows the password the machine has, unless
+// another was typed since.  The next press asks for the tunnel with
+// the password the box then shows, and saves it only if it was typed.
+function testFreeTunnelOfAMachineIsForThePasswordItTook() {
+  const {win, posted} = newPage();
+  loadMainCss(win);
+  send(win, {type: 'configData', config: {}, machine: 'laptop'});
+  send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  win._testApi.createNewTab();
+  pickMachine(win, 'gpu-box');
+  openSettings(win);
+  const fromGpu = ev => ({...ev, forwarded: true, machine: 'gpu-box'});
+  const ASKS = {...SIGNED_OUT, passwordOnly: false};
+  const box = byId(win, 'cfg-remote-password');
+  const error = byId(win, 'tunnel-free-error');
+  const saved = () => plain(ofType(posted, 'saveConfig')).map(m => [m.machine, m.config]);
+  send(win, fromGpu({type: 'configData', config: {remote_password: 'pw-old'}, apiKeys: {}}));
+  send(win, fromGpu(ASKS));
+  assert.strictEqual(box.value, 'pw-old');
+  typeInto(win, 'cfg-remote-password', 'pw-new');
+  press(win, 'tunnel-free-use');
+  assert.deepStrictEqual(saved(), [['gpu-box', {remote_password: 'pw-new'}]]);
+  const asked = last(posted, 'setTunnelMode');
+  assert.deepStrictEqual(asked,
+    {type: 'setTunnelMode', mode: 'cloudflare', passwordOnly: true, remotePassword: 'pw-new',
+      generation: asked.generation, machine: 'gpu-box'});
+
+  // The machine did not take the save, and says of the tunnel what
+  // its daemon says of a password it does not have.
+  const refusal = 'The free Cloudflare tunnel was not turned on: the remote password could not ' +
+    'be saved, or was changed meanwhile. Check the password and try again.';
+  const reads = () => plain(ofType(posted, 'getConfig')).map(m => m.machine);
+  const before = reads().length;
+  send(win, fromGpu({type: 'configData', error: 'gpu-box did not answer in 30 s'}));
+  send(win, fromGpu({...ASKS, generation: asked.generation, error: refusal}));
+  assert.deepStrictEqual(
+    [onShow(win, 'tunnel-free-error'), error.textContent, onShow(win, 'tunnel-free-on-row'), box.value],
+    [true, refusal, false, 'pw-new']);
+  // The machine's settings are read again: the box takes the password
+  // the machine has, which is the one a tunnel would be reached with.
+  assert.deepStrictEqual(reads().slice(before), ['gpu-box']);
+  send(win, fromGpu({type: 'configData', config: {remote_password: 'pw-old'}, apiKeys: {}}));
+  assert.strictEqual(box.value, 'pw-old');
+
+  // The next press saves nothing (nothing was typed since): the tunnel
+  // is asked for with the password the box shows, which the machine has.
+  press(win, 'tunnel-free-use');
+  assert.strictEqual(saved().length, 1);
+  const again = last(posted, 'setTunnelMode');
+  assert.deepStrictEqual([again.remotePassword, again.machine, again.generation > asked.generation],
+    ['pw-old', 'gpu-box', true]);
+  send(win, fromGpu({...ASKS, passwordOnly: true, url: 'https://quick.trycloudflare.com',
+    generation: again.generation}));
+  assert.deepStrictEqual(
+    [onShow(win, 'tunnel-free-on-row'), onShow(win, 'tunnel-free-error'), box.value],
+    [true, false, 'pw-old']);
+  assert.strictEqual(reads().length, before + 1, 'a choice that was taken reads nothing again');
+
+  // A password typed after a refusal is the user's: the settings read
+  // again do not replace it, and the next press saves it.
+  press(win, 'tunnel-free-stop');
+  send(win, fromGpu({...ASKS, generation: last(posted, 'tunnelLogout').generation}));
+  typeInto(win, 'cfg-remote-password', 'pw-next');
+  press(win, 'tunnel-free-use');
+  const third = last(posted, 'setTunnelMode');
+  send(win, fromGpu({type: 'configData', error: 'gpu-box did not answer in 30 s'}));
+  send(win, fromGpu({...ASKS, generation: third.generation, error: refusal}));
+  typeInto(win, 'cfg-remote-password', 'pw-last');
+  send(win, fromGpu({type: 'configData', config: {remote_password: 'pw-old'}, apiKeys: {}}));
+  assert.strictEqual(box.value, 'pw-last');
+  press(win, 'tunnel-free-use');
+  assert.deepStrictEqual(saved().slice(1),
+    [['gpu-box', {remote_password: 'pw-next'}], ['gpu-box', {remote_password: 'pw-last'}]]);
+  assert.strictEqual(last(posted, 'setTunnelMode').remotePassword, 'pw-last');
+
+  // A machine that did not answer the choice refused nothing: its
+  // settings are not asked for, which it would not answer either.
+  const unread = reads().length;
+  send(win, fromGpu({type: 'tunnelStatus', error: 'machine unreachable',
+    generation: last(posted, 'setTunnelMode').generation}));
+  assert.strictEqual(reads().length, unread);
+  closeSettings(win);
+  assert.strictEqual(saved().length, 3, 'the close saves nothing more');
+  win.close();
+  console.log('  ok - a machine that did not take the password is not published: the box then ' +
+    'shows the password it has');
+}
+
 function testSignOut() {
   const {win, posted} = openTunnelPanel();
   const note = byId(win, 'tunnel-mode-note');
@@ -976,10 +1283,14 @@ function testRepliesOfReplacedActions() {
   assert.deepStrictEqual([select.value, clock.polls()], ['kiss-relay', 0]);
   // The newest pick's refusal is shown.
   pickMode(win, 'cloudflare');
+  const reads = ofType(posted, 'getConfig').length;
   send(win, {...SIGNED_IN, mode: 'kiss-relay', generation: echo('setTunnelMode'),
     error: 'cloudflared is not installed'});
   assert.deepStrictEqual([select.value, note.textContent],
     ['kiss-relay', 'cloudflared is not installed']);
+  // A mode picked from the list names no password: its refusal says
+  // nothing of the one in the box, and the settings are not read again.
+  assert.strictEqual(ofType(posted, 'getConfig').length, reads);
 
   // A sign-in left behind by closing the sheet, then a new one: the
   // first one's cancellation, coming after the new code, is dropped.
@@ -1121,6 +1432,9 @@ function main() {
   testBrowserSignIn();
   testSignIn();
   testSignedOutHoldsTheSubpanelOpen();
+  testFreeTunnelOnThePasswordAlone();
+  testFreeTunnelSavesTheEditsOnce();
+  testFreeTunnelOfAMachineIsForThePasswordItTook();
   testSignOut();
   testOwnCloudflareTunnel();
   testPoll();

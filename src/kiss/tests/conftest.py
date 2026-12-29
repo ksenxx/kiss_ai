@@ -104,6 +104,15 @@ os.environ["KISS_MUSE_AUTH"] = "0"
 # a project's settings.
 os.environ["KISS_REFUSAL_FALLBACK_MODEL"] = ""
 
+# A memory search has a second stage, a cross-encoder hosted by
+# OpenRouter, on by default wherever an OpenRouter key is exported
+# (``kiss.core.memoryfield.rerank.default_reranker``): every test that
+# searches a memory would send its pages there on the developer's key
+# and rank by the answer.  The session, and the daemons it spawns, start
+# with the stage off; a test of the stage hands ``MemoryTools`` a
+# reranker of its own, or sets the variable with monkeypatch.setenv.
+os.environ["KISS_MEMORY_RERANK"] = "0"
+
 # A developer's ``CDPATH`` redirects a bare ``cd`` in every shell the tests
 # start, and the shell guards judge such a ``cd`` by it (what follows it is
 # then the shell's to resolve): the tests that pin where ``cd sub`` leads
@@ -1347,6 +1356,12 @@ def mark_version_seen(context_or_page) -> None:
     the panel's everyday layout want what every later load shows (every
     section expanded, the user's folds kept), so this stores the running
     version under the key main.js checks before the page's scripts run.
+    The script runs in every document of the profile, and two of them
+    keep nothing and refuse the write: the empty page a dropped load is
+    made again from (``singularity.tests.sdlc.browser.load``) and the
+    page Chromium shows in the place of a load it dropped.  There the
+    script does nothing: an error of it would fail a test that hears the
+    script errors of its pages.
 
     Args:
         context_or_page: A Playwright ``BrowserContext`` or ``Page``;
@@ -1356,7 +1371,7 @@ def mark_version_seen(context_or_page) -> None:
 
     version = _read_version().replace("\\", "\\\\").replace("'", "\\'")
     context_or_page.add_init_script(
-        f"localStorage.setItem('kiss-meta-sections-version', '{version}')"
+        f"try {{ localStorage.setItem('kiss-meta-sections-version', '{version}'); }} catch (e) {{}}"
     )
 
 

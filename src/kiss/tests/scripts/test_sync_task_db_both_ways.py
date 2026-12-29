@@ -35,7 +35,7 @@ from contextlib import closing
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
-from kiss.agents.sorcar import cron_agent, db_files, events_split
+from kiss.agents.sorcar import cron_agent, db_files, events_split, history_archive
 from kiss.agents.sorcar.history_columns import OWNER_DDL
 from kiss.tests.conftest import posix_only
 from kiss.tests.persistence_helpers import redirect_db, restore_db
@@ -115,6 +115,18 @@ def _tasks(path: Path) -> dict[str, str]:
             for task_id, work_dir in con.execute(
                 "SELECT id, work_dir FROM task_history"
             )
+        }
+    finally:
+        con.close()
+
+
+def _costs(path: Path) -> dict[str, float]:
+    """Return what each task of a database cost, by the task's text."""
+    con = _open_read_only(path)
+    try:
+        return {
+            str(task): float(cost)
+            for task, cost in con.execute("SELECT task, cost FROM task_history")
         }
     finally:
         con.close()
@@ -1409,6 +1421,41 @@ exec bash"""))
             Path(db_files.events_db_path(kept)).read_bytes(), b"this is not a database"
         )
 
+    def test_a_remote_history_whose_events_file_is_gone_is_left_as_it_is(self) -> None:
+        """Its history file holds every task of that machine and what each cost.
+
+        The web app there makes the events file again when it starts, so
+        the database is not one to replace by this machine's: the sync
+        ends with both as they were.  A history of an earlier release,
+        which never had such a file, is merged into as before.
+        """
+        _make_db(self.remote_db, ["R1"], work_dir=_SERVER, steps=7)
+        _make_db(self.local_db, ["L1"], work_dir=_LAPTOP)
+        for path in (self.local_db, self.remote_db):
+            _finish_tasks(path)
+        (self.remote_kiss / "events.db").unlink()
+        history = self.remote_db.read_bytes()
+
+        result = self._sync(_LAPTOP, _SERVER)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the history beside it keeps its events in this file", result.stderr)
+        self.assertIn("nothing was synced", result.stderr)
+        self.assertEqual(self.remote_db.read_bytes(), history)
+        self.assertFalse((self.remote_kiss / "events.db").exists())
+        self.assertEqual(_backups(self.remote_kiss), [])
+        self.assertEqual(sorted(_tasks(self.local_db)), ["L1"])
+
+        # The web app starts there: the file is back, and the two are merged.
+        with closing(sqlite3.connect(self.remote_db)) as con:
+            th._init_tables(con)
+        result = self._sync(_LAPTOP, _SERVER)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(_tasks(self.remote_db)), ["L1", "R1"])
+        self.assertEqual(sorted(_tasks(self.local_db)), ["L1", "R1"])
+        self.assertEqual(_backups(self.remote_kiss), [])
+
     def _sync_with_an_older_release(self, older: Path, newer: Path) -> None:
         """Sync a database that is one file (*older*) with one that is two (*newer*)."""
         _make_db(self.local_db, ["L1"], work_dir=_LAPTOP, events=2)
@@ -1541,6 +1588,71 @@ exec bash"""))
         self.assertEqual(len(listed), 8)
         self.assertEqual(listed["server task 3"], _LAPTOP)
         self.assertEqual(listed["laptop task"], _LAPTOP)
+
+    def _run_two_tasks_and_archive_the_first(self, kiss_dir: Path, name: str) -> None:
+        """Have the web app of *kiss_dir* run two tasks and archive the first, of $2.50."""
+        saved = redirect_db(kiss_dir)
+        try:
+            for text in (f"{name} archived", f"{name} live"):
+                task_id, _ = th._add_task(text)
+                th._append_chat_event({"type": "text", "text": text}, task_id=task_id)
+                th._save_task_result("done", task_id, success=True)
+                th._save_task_extra({"endTs": int(time.time() * 1000)}, task_id=task_id)
+                th._flush_chat_events()
+                if text.endswith("archived"):
+                    db = th._get_db()
+                    db.execute("UPDATE task_history SET cost = 2.5 WHERE id = ?", (task_id,))
+                    db.commit()
+                    self.assertEqual(history_archive.run(now=time.time() + 45 * 86400).tasks, 1)
+        finally:
+            restore_db(saved)
+
+    def test_a_first_sync_brings_what_the_remote_archived(self) -> None:
+        """The whole copy a first sync downloads holds the remote's live files alone.
+
+        The tasks of the chats that machine archived, and what they cost,
+        come in the same run, by the merge that follows the copy.
+        """
+        self._run_two_tasks_and_archive_the_first(self.remote_kiss, "server")
+
+        result = self._sync()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Merging what user@example.com keeps in its archive", result.stdout)
+        self.assertEqual(_costs(self.local_db), {"server archived": 2.5, "server live": 0.0})
+
+    def test_a_first_upload_sends_what_this_machine_archived(self) -> None:
+        """So does the whole copy sent to a machine that has no database."""
+        self._run_two_tasks_and_archive_the_first(self.local_kiss, "laptop")
+
+        result = self._sync()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Merging what this machine keeps in its archive", result.stdout)
+        self.assertEqual(_costs(self.remote_db), {"laptop archived": 2.5, "laptop live": 0.0})
+
+    def test_an_archive_that_cannot_be_merged_is_said_and_the_copy_stays(self) -> None:
+        """The whole copy is in place, and the run says that the machines are not in sync yet."""
+        _make_db(self.remote_db, ["R1"])
+        _finish_tasks(self.remote_db)
+        (self.remote_kiss / "history.old.db").write_bytes(b"this is not a database")
+
+        result = self._sync()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not bring here what user@example.com keeps", result.stdout)
+        self.assertEqual(sorted(_tasks(self.local_db)), ["R1"])
+
+        # The same for the copy this machine sends to a server that has no database.
+        shutil.rmtree(self.remote_kiss)
+        self.remote_kiss.mkdir()
+        (self.local_kiss / "history.old.db").write_bytes(b"this is not a database")
+
+        result = self._sync()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not send user@example.com what this machine keeps", result.stdout)
+        self.assertEqual(sorted(_tasks(self.remote_db)), ["R1"])
 
     def test_both_machines_summarise_a_shared_chat_from_all_its_tasks(self) -> None:
         """A chat continued on both machines gets, on both, a summary covering both halves.
@@ -1724,20 +1836,47 @@ exec bash"""))
         self.assertEqual(sorted(_tasks(self.local_db)), ["L1", "R_BUSY", "R_DONE", "R_STARTED"])
 
     def test_a_first_download_leaves_the_servers_running_task_behind(self) -> None:
-        """No database here yet: the server's copy arrives without its running task."""
-        _make_db(self.remote_db, ["R_DONE", "R_STARTED"], work_dir=_SERVER)
+        """No database here yet: the server's copy arrives without its running task.
+
+        Nor does what the server's daemon recorded for that task come: the
+        charge the running row holds, and its record of a sub-agent on a
+        third machine whose parent ("R_UNDER") is under the running task.
+        The record is the baseline of what the daemon charges next, to the
+        parent and to the rows above it, and the running task arrives later
+        with that charge in it: this machine's daemon would add it again.
+        The record of a finished task with nothing held back above it comes.
+        """
+        _make_db(self.remote_db, ["R_DONE", "R_STARTED", "R_UNDER"], work_dir=_SERVER)
         con = _connect(self, self.remote_db)
         con.execute(
             "UPDATE task_history SET result = 'Agent Failed Abruptly' WHERE id = 'R_STARTED'"
         )
+        con.execute("UPDATE task_history SET parent_task_id = 'R_STARTED' WHERE id = 'R_UNDER'")
+        con.executemany(
+            "INSERT INTO remote_subtasks(task_id, parent_task_id, machine, cost, timestamp)"
+            " VALUES (?, ?, 'gpu', 2, 1.0)", [("X", "R_UNDER"), ("Y", "R_DONE")])
+        con.executemany(
+            "INSERT INTO remote_charges(task_id, parent_task_id, cost, tokens, steps)"
+            " VALUES (?, ?, 1, 100, 1)", [("X", "R_STARTED"), ("Y", "R_DONE")])
         con.commit()
         con.close()
 
         result = self._sync(_LAPTOP, _SERVER)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Held back 1 task(s) still in flight", result.stdout)
-        self.assertEqual(_tasks(self.local_db), {"R_DONE": _LAPTOP})
-        self.assertEqual(sorted(_tasks(self.remote_db)), ["R_DONE", "R_STARTED"])
+        self.assertEqual(_tasks(self.local_db), {"R_DONE": _LAPTOP, "R_UNDER": _LAPTOP})
+        self.assertEqual(sorted(_tasks(self.remote_db)), ["R_DONE", "R_STARTED", "R_UNDER"])
+        con = _connect(self, self.local_db, read_only=True)
+        self.assertEqual(
+            con.execute("SELECT task_id, parent_task_id FROM remote_subtasks").fetchall(),
+            [("Y", "R_DONE")])
+        self.assertEqual(
+            con.execute("SELECT task_id, parent_task_id FROM remote_charges").fetchall(),
+            [("Y", "R_DONE")])
+        con.close()
+        con = _connect(self, self.remote_db, read_only=True)
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM remote_subtasks").fetchone(), (2,))
+        con.close()
 
 
 class RelocateWorkDirTest(unittest.TestCase):

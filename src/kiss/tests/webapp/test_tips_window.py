@@ -33,13 +33,17 @@ block of a new chat, which stays in sight under them.
 
 from __future__ import annotations
 
+import functools
 import json
 import re
+import time
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import Browser, Page, expect
+from playwright.sync_api import Browser, ConsoleMessage, Page, Route, expect
 
 from kiss.core.config import machine_home
 from kiss.server import web_server
@@ -51,6 +55,13 @@ from kiss.tests.server.test_explorer_scm_commands import (
 from kiss.tests.webapp.test_chat_presence import BEFORE_START_JS
 from kiss.tests.webapp.test_history_failed_red_cross import daemon_page, open_window
 from kiss.tests.webapp.test_remote_tricks_sheet_chat_pane import _ROW_AT_REST_JS
+from kiss.tests.webapp.test_remote_webapp_script_load_recovery import (
+    _PARSER_AWAITS_JS,
+    _Held,
+    _run_unless_network_churn,
+    _stall_a_minute,
+    _wait_for_commits,
+)
 from kiss.tests.webapp.test_welcome_logo_html import _AT_REST_JS
 from kiss.tests.webapp.test_workspace_sections import (
     _open_page,
@@ -178,23 +189,32 @@ _TIPS_SCROLL_JS = """
 """
 
 
-def _open_page_once_with_tips(browser, harness, phone: bool = False):
-    """``_open_page`` on a page load for which the daemon opens the tips.
+@contextmanager
+def _tips_due() -> Iterator[None]:
+    """Have the daemon open the tips in the pages that load meanwhile.
 
     The test session opts out of the tips (``tests/conftest.py`` writes
-    the marker in its ``$KISS_HOME``): the marker is lifted while the
-    page loads and put back for the tests that follow.  *phone* opens
-    a touch phone's page instead of the desktop's.
+    the marker in its ``$KISS_HOME``): the marker is lifted for the
+    block and put back for the tests that follow.
     """
     marker = machine_home() / TIPS_OPT_OUT_MARKER
     opted_out = marker.read_text()
     marker.unlink()
     try:
+        yield
+    finally:
+        marker.write_text(opted_out)
+
+
+def _open_page_once_with_tips(browser, harness, phone: bool = False):
+    """``_open_page`` on a page load for which the daemon opens the tips (``_tips_due``).
+
+    *phone* opens a touch phone's page instead of the desktop's.
+    """
+    with _tips_due():
         if phone:
             return _open_page_mobile(browser, harness, phone=True)
         return _open_page(browser, harness)
-    finally:
-        marker.write_text(opted_out)
 
 
 def _rect(page, selector: str) -> dict:
@@ -477,6 +497,15 @@ _PENDING_TIPS_LOCKS_JS = """
 async () => (await navigator.locks.query()).pending
   .filter(lock => lock.name === 'kiss-tips-auto-open').length
 """
+# Asks for the windows' lock and notes its grant: whoever asked for it
+# before has had it by then, and has opened the tips or left them.
+_NOTE_TIPS_LOCK_GRANT_JS = """
+() => {
+  navigator.locks.request('kiss-tips-auto-open',
+    () => { window.__tipsDone = true; })
+    .catch(error => { window.__tipsLockError = String(error); });
+}
+"""
 
 
 def test_two_windows_given_a_new_version_at_once_open_its_tips_in_one(browser, harness):
@@ -505,13 +534,7 @@ def test_two_windows_given_a_new_version_at_once_open_its_tips_in_one(browser, h
             )
             assert [w.locator(_TIPS).count() for w in windows] == [0, 0]
             # Granted after both windows' requests: their checks have run.
-            holder.evaluate("""
-                () => {
-                  navigator.locks.request('kiss-tips-auto-open',
-                    () => { window.__tipsDone = true; })
-                    .catch(error => { window.__tipsLockError = String(error); });
-                }
-            """)
+            holder.evaluate(_NOTE_TIPS_LOCK_GRANT_JS)
             holder.evaluate("() => { window.__releaseTips(); }")
             holder.wait_for_function(
                 "window.__tipsDone || window.__tipsLockError", timeout=10000,
@@ -566,6 +589,93 @@ def test_tips_of_a_version_open_once_where_site_data_is_blocked(browser, harness
         assert frame.locator(_TIPS).count() == 0, "the version shown opens once"
     finally:
         context.close()
+
+
+class _FirstDocumentWaits(_Held):
+    """Leaves the first document's request of the asset unanswered; a later one gets its asset."""
+
+    def reset(self) -> None:
+        """Forget every request seen so far, the unanswered one too, and what the page said."""
+        super().reset()
+        self.unanswered: list[Route] = []
+        self.said: list[str] = []
+
+    def route(self, route: Route) -> None:
+        self.asset_requests += 1
+        if self.documents == 1:
+            self.unanswered.append(route)
+        else:
+            route.continue_()
+
+    def hear(self, message: ConsoleMessage) -> None:
+        """Keep what the page says on its console."""
+        self.said.append(message.text)
+
+
+def _fail_the_script(page: Page, loads: _FirstDocumentWaits) -> None:
+    """The script the first document waits for fails, as when the network changes."""
+    deadline = time.monotonic() + 30
+    # Playwright hands a request over only while one of its calls is in progress.
+    while not loads.unanswered and time.monotonic() < deadline:
+        page.wait_for_timeout(50)
+    assert loads.unanswered, "the first document asked for the script"
+    loads.unanswered.pop().abort("connectionaborted")
+
+
+# As the document is asked to go (after tips.js heard of it: listeners
+# run in the order they were added), its tips are closed and the daemon
+# sends tips again, here without a version (nothing to mark as seen).
+# The page says whether its Tips button then tells that tips show.
+_TIPS_SENT_AS_THE_DOCUMENT_GOES_JS = """
+() => window.addEventListener('beforeunload', () => {
+  document.querySelector('kiss-tips-panel').close();
+  window.__kissApplyTipsConfig({tips: ['one'], show: true, optOut: false});
+  const shows = document.getElementById('tips-btn').getAttribute('aria-expanded');
+  console.log('tips sent as the document goes show: ' + shows);
+})
+"""
+
+
+def _check_tips_open_again(lose, page: Page, loads: _FirstDocumentWaits) -> None:
+    """The first document loses its last script (*lose*) with its tips
+    open; the page that takes its place opens them, once."""
+    # The parser waits for the script the test keeps: tips.js has run.
+    page.wait_for_function(_PARSER_AWAITS_JS, arg=loads.asset, timeout=30000)
+    _wait_tips(page, shown=True)
+    page.on("console", loads.hear)
+    page.evaluate(_TIPS_SENT_AS_THE_DOCUMENT_GOES_JS)
+    assert loads.commits == 1, f"the first document is still the page: {loads.host_failures}"
+    lose(page, loads)
+    _wait_for_commits(page, loads, 2)
+    # The page that takes its place has parsed: its tips.js has run, and
+    # the guard no longer counts it.
+    page.wait_for_load_state("domcontentloaded")
+    _wait_tips(page, shown=True)
+    # Tips opened by a document that is being replaced are shown to nobody too.
+    assert "tips sent as the document goes show: false" in loads.said, loads.said
+    # Loaded again, the page that showed them opens none: not once the daemon's tips have
+    # reached it and the lock, asked for after them, was granted (its own check has run).
+    page.add_init_script(_NOTE_TIPS_DATA_JS)
+    page.reload()
+    page.wait_for_function("window.__tipsData === true", timeout=30000)
+    page.evaluate(_NOTE_TIPS_LOCK_GRANT_JS)
+    page.wait_for_function("window.__tipsDone || window.__tipsLockError", timeout=10000)
+    assert page.evaluate("window.__tipsLockError") is None
+    assert page.locator(_TIPS).count() == 0, "the version shown opens once"
+
+
+@pytest.mark.parametrize("lose", [_fail_the_script, _stall_a_minute], ids=["failed", "stalled"])
+def test_tips_open_again_in_the_page_that_replaces_one_that_lost_a_script(browser, harness, lose):
+    """A page one of whose scripts fails, or does not arrive for a
+    minute, while it loads is loaded again by itself
+    (``media/assetLoadGuard.js``).  The tips of a new version that the
+    document it gives up had opened were shown to nobody: they open in
+    the page that replaces it."""
+    with _tips_due():
+        _run_unless_network_churn(
+            browser, harness, _FirstDocumentWaits("voice.js"),
+            functools.partial(_check_tips_open_again, lose),
+        )
 
 
 def test_tips_squeezed_by_a_short_window_scroll_as_one(browser, harness):

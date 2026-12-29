@@ -436,7 +436,7 @@ def test_the_menu_holds_the_row_buttons_and_a_reply_waits_for_it_to_close(
     page = _open_schedule(browser, schedule, 1400, 900, phone=False)
     try:
         page.evaluate(_COUNT_PICTURES_JS)
-        # The menu drops down in the content pane. Open it below the
+        # The menu drops down in the side panel. Open it below the
         # row whose menu will replace it, leaving that button exposed.
         _row(page, "b").locator(".sidebar-item-more").click()
         expect(_row(page, "b").locator(".sidebar-item-actions > button").first).to_be_focused()
@@ -661,7 +661,8 @@ def test_on_a_phone_each_app_control_takes_a_fingers_press(
     browser: Browser, remote_url: str
 ) -> None:
     """On a finger's page a press reaches each control over 44px each
-    way: the launcher tiles; in Schedule the example, a row's
+    way: the launcher tiles and the back button of an open app, which
+    brings them back; in Schedule the example, a row's
     two buttons side by side and its link; in Connectors the search
     field, the buttons of an app's window of accounts, the two buttons
     of the question a trash asks and the button of an account's task
@@ -676,7 +677,11 @@ def test_on_a_phone_each_app_control_takes_a_fingers_press(
             _row(page, "a"), ".sched-fold", ".sidebar-item-more", ".sched-last-chat"
         ) == {}
 
-        page.tap('.phone-nav-btn[data-screen="info"]')
+        # Schedule stands in the place of the tiles, in the side panel's
+        # card: its back button brings them back there.
+        assert _small_press_boxes(page, "#meta-app-back") == {}
+        page.tap("#meta-app-back")
+        expect(page.locator("#schedule-app-btn")).to_be_visible()
         expect(page.locator("#meta-panel.open")).to_be_in_viewport(ratio=1)
         assert _small_press_boxes(
             page, "#connectors-app-btn", "#schedule-app-btn", "#spend-app-btn",

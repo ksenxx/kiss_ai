@@ -21,6 +21,8 @@ from typing import Any
 
 import pytest
 
+from kiss.agents.seas.git_extract_knowledge import git_knowledge_index as knowledge_index
+from kiss.agents.seas.git_extract_knowledge.git_knowledge_store import KnowledgeStore
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.sorcar_agent import (
     SorcarAgent,
@@ -264,6 +266,15 @@ def _git_repo(path: Path) -> None:
     git(path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init")
 
 
+def _index_folder(folder: Path) -> None:
+    """Index the plain folder *folder* as ``/git_extract_knowledge`` does."""
+    source = knowledge_index.resolve_source(str(folder))
+    assert source.kind == "folder"
+    store = KnowledgeStore(source.memory_dir / knowledge_index.STORE_NAME)
+    with knowledge_index.index_lock(store):
+        knowledge_index.index_source(source, store)
+
+
 def _record_memory(
     agent: SorcarAgent, seen: list[tuple[Any, str]], messages: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -321,6 +332,44 @@ class TestRepoMemoryDomains:
         bare = tmp_path / "bare.git"
         git(tmp_path, "init", "-q", "--bare", str(bare))
         assert _repo_memory_domains(str(bare)) == {}
+
+    def test_a_plain_folder_attaches_the_memory_of_the_nearest_indexed_folder(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Outside a repository, the folder ``/git_extract_knowledge`` indexed that is the
+        work dir or the nearest above it names the memory; a repository inside such a
+        folder keeps its own."""
+        home = _home(monkeypatch, tmp_path)
+        outer = tmp_path / "Field Notes"
+        inner = outer / "2026" / "trip"
+        inner.mkdir(parents=True)
+        (inner / "day1.md").write_text("# Day 1\n")
+        assert _repo_memory_domains(str(inner)) == {}
+
+        _index_folder(outer)
+        expected = {"field-notes": f"memory of the folder {outer.resolve()}"}
+        assert _repo_memory_domains(str(outer)) == expected
+        assert _repo_memory_domains(str(inner / "not" / "yet")) == expected
+        assert _repo_memory_domains(str(tmp_path)) == {}
+
+        _index_folder(inner)
+        assert _repo_memory_domains(str(inner)) == {
+            "trip": f"memory of the folder {inner.resolve()}"
+        }
+        assert _repo_memory_domains(str(outer / "2026")) == expected
+
+        repo = outer / "code"
+        _git_repo(repo)
+        assert _repo_memory_domains(str(repo)) == {
+            "code": f"memory of the repository {repo.resolve()}"
+        }
+
+        # An entry that names no folder memory attaches none: the root of the file
+        # system, a name that no memory can have.
+        (home / "knowledge" / "folders.json").write_text(
+            json.dumps({"/": "everything", str(inner.resolve()): "Not A Name"})
+        )
+        assert _repo_memory_domains(str(inner)) == {}
 
     def test_submodules_and_separate_git_dirs_are_named_after_their_checkout(
         self, tmp_path: Path

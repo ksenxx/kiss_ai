@@ -14,6 +14,12 @@ temperature 0 repeats the identical refusal, so a byte-identical
 retry could never recover.  ``transcribe_pcm`` now appends
 :data:`RETRY_EXTRA_TAIL_SECONDS` of silence on the retry.
 
+The same test failed again on 2026-12-28: the first attempt was
+answered "Please provide the audio that you would like transcribed.",
+which was not taken for a refusal (only "transcribe" after the request
+for the audio was), so it was not retried and came back as the words
+that were said (:data:`LATER_REFUSALS`).
+
 The tests drive the real ``transcribe_pcm`` against the scripted local
 chat-completions server of the agent tests, which records every request
 body and scripts its replies (refusal first, transcript second); the
@@ -36,7 +42,11 @@ from kiss.server.speech import (
 from kiss.tests.agents.sorcar.local_model_server import serve, text_body
 from kiss.tests.conftest import refused_port
 from kiss.tests.server.conftest import environ
-from kiss.tests.server.test_voice_dual_check import _attached_wav_pcm, _tone_pcm
+from kiss.tests.server.test_voice_dual_check import (
+    _attached_wav_pcm,
+    _second_transcripts_ended,
+    _tone_pcm,
+)
 
 _GEMINI_URL = "GOOGLE_GEMINI_BASE_URL"
 
@@ -44,6 +54,13 @@ REFUSAL = (
     "Please provide the audio, and I will transcribe and translate it "
     "accordingly."
 )
+LATER_REFUSALS = (
+    "Please provide the audio, and I will transcribe it exactly as spoken.",
+    "Please provide the audio that you would like transcribed.",
+    "I'm sorry, but I can't identify the language or transcribe the audio without hearing it. "
+    "Please provide the audio, and I'll be able to assist you.",
+)
+"""What gpt-audio answered spoken commands with on 2026-12-28, asked for no translation."""
 TRANSCRIPT = "en\nOpen the readme file."
 SPEECH = _tone_pcm(1.0, 20000)
 """A second of a loud tone: sound that counts as speech."""
@@ -79,17 +96,26 @@ class TestRetryVariesAudio(unittest.TestCase):
                 KISS_VOICE_AUDIO_TIMEOUT="20",
             ),
         ):
-            return transcribe_pcm(pcm, **kwargs), requests
+            result = transcribe_pcm(pcm, **kwargs)
+            _second_transcripts_ended()
+            return result, requests
 
     def test_refused_first_attempt_is_retried_with_longer_audio(self) -> None:
-        """The retry carries the utterance plus a second of silence, and wins."""
-        result, requests = self._transcribe([REFUSAL, TRANSCRIPT], SPEECH + _silence(2.0))
-        self.assertEqual(result, {"text": "Open the readme file.", "language": "en"})
-        self.assertEqual(len(requests), 2)
-        first = _attached_pcm(requests[0])
-        second = _attached_pcm(requests[1])
-        self.assertEqual(first, SPEECH + _silence(TRAILING_SILENCE_KEEP_SECONDS))
-        self.assertEqual(second, first + _silence(RETRY_EXTRA_TAIL_SECONDS))
+        """The retry carries the utterance plus a second of silence, and wins.
+
+        However the refusal is worded.
+        """
+        for refusal in (REFUSAL, *LATER_REFUSALS):
+            with self.subTest(refusal=refusal):
+                result, requests = self._transcribe(
+                    [refusal, TRANSCRIPT], SPEECH + _silence(2.0),
+                )
+                self.assertEqual(result, {"text": "Open the readme file.", "language": "en"})
+                self.assertEqual(len(requests), 2)
+                first = _attached_pcm(requests[0])
+                second = _attached_pcm(requests[1])
+                self.assertEqual(first, SPEECH + _silence(TRAILING_SILENCE_KEEP_SECONDS))
+                self.assertEqual(second, first + _silence(RETRY_EXTRA_TAIL_SECONDS))
 
     def test_two_refusals_report_no_speech(self) -> None:
         """Both attempts refused: no hallucinated command is forwarded."""
@@ -115,12 +141,14 @@ class TestRetryVariesAudio(unittest.TestCase):
         )
         self.assertEqual(result, {"text": f"{said}\nClose the door.", "language": "hi"})
         self.assertEqual(len(requests), 1)
-        # After the wake word too: the word is cut, the command stays Hindi.
+        # After the wake word too: the word is cut, the command stays Hindi.  Its
+        # two requests are the transcript and the second transcript, asked for at
+        # the same time: neither is asked for again.
         result, requests = self._transcribe(
-            [f"hi\nHey Sorcar, {said}", REFUSAL], SPEECH, expect_wake_prefix=True,
+            [f"hi\nHey Sorcar, {said}"], SPEECH, expect_wake_prefix=True,
         )
         self.assertEqual(result, {"text": said, "language": "hi"})
-        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(requests), 2)
 
     def test_labeled_reply_lines_lose_their_labels(self) -> None:
         """gpt-audio's "The language tag is: hi" reply about Hindi parses as

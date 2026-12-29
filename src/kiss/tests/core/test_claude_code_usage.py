@@ -24,9 +24,12 @@ Run::
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import json
 import os
 import signal
+import stat
 import threading
 from pathlib import Path
 from typing import Any
@@ -40,6 +43,7 @@ from kiss.core.processes import pid_alive
 from kiss.server.commands import _CommandsMixin
 from kiss.tests.conftest import install_cli_script, posix_only
 from kiss.tests.core.test_claude_code_subscription import _FakeServer
+from kiss.tests.server.pause import Pause
 
 pytestmark = posix_only("the fake claude is a POSIX script")
 
@@ -133,6 +137,25 @@ class _FakeClaude:
         """What the fake recorded when it was asked (argv, pid, request, env)."""
         record: dict[str, Any] = json.loads(self.record_path.read_text())
         return record
+
+
+def _started_by(family: list[threading.Thread], frame_locals: dict[str, Any]) -> bool:
+    """Note in *family* the thread that one of *family* starts; a *matching* that holds none."""
+    if threading.current_thread() in family:
+        family.append(frame_locals["self"])
+    return False
+
+
+def _pipes() -> set[tuple[int, int]]:
+    """The pipes this process has open: of each its descriptor and the number of the pipe."""
+    pipes = set()
+    for name in os.listdir("/dev/fd"):
+        # The descriptor of the listing itself is closed by now: it has no status.
+        with contextlib.suppress(OSError):
+            status = os.fstat(int(name))
+            if stat.S_ISFIFO(status.st_mode):
+                pipes.add((int(name), status.st_ino))
+    return pipes
 
 
 @pytest.fixture
@@ -320,10 +343,18 @@ def test_a_cli_without_an_answer_is_ended_at_the_timeout(
     which a process the CLI started in a session of its own (the kill does
     not reach it) keeps open: no thread and no descriptor is left waiting
     for that process to end.
+
+    What the call left is what the call made: a thread that it started,
+    itself or through one it started, and a pipe that was not open before.
+    The threads and the descriptors of the whole process say something
+    else in a process that ran other tests first: a request thread of an
+    earlier test's loopback server ends during the call, with its socket,
+    and the SDLC app's watch replaces its timer thread every second.
     """
     fake_claude.answers(holder=True, babbles=babbles)
-    before = threading.active_count(), len(os.listdir("/dev/fd"))
-    report = claude_usage(timeout=1.0)
+    pipes, family = _pipes(), [threading.current_thread()]
+    with Pause(threading.Thread.start.__code__, functools.partial(_started_by, family)):
+        report = claude_usage(timeout=1.0)
     asked = fake_claude.asked()
     try:
         assert report == {
@@ -331,9 +362,43 @@ def test_a_cli_without_an_answer_is_ended_at_the_timeout(
         }
         assert not pid_alive(asked["pid"])
         assert pid_alive(asked["holder"])
-        assert (threading.active_count(), len(os.listdir("/dev/fd"))) == before
+        assert not [thread for thread in family[1:] if thread.is_alive()]
+        assert _pipes() <= pipes
     finally:
         os.kill(asked["holder"], signal.SIGKILL)
+
+
+def test_a_thread_and_a_pipe_that_a_call_leaves_are_seen() -> None:
+    """The watch of the test above sees what a call leaves: it cannot pass on nothing.
+
+    A call that starts a thread which starts another, and opens a pipe: both
+    threads are of the family and alive while they wait, and the two ends
+    of the pipe are new while they are open.
+    """
+    release, started = threading.Event(), threading.Event()
+    inner = threading.Thread(target=release.wait, daemon=True)
+
+    def reads() -> None:
+        inner.start()
+        started.set()
+        release.wait()
+
+    outer = threading.Thread(target=reads, daemon=True)
+    pipes, family = _pipes(), [threading.current_thread()]
+    with Pause(threading.Thread.start.__code__, functools.partial(_started_by, family)):
+        outer.start()
+        ends = os.pipe()
+        started.wait(30)
+    try:
+        assert [thread for thread in family[1:] if thread.is_alive()] == [outer, inner]
+        assert set(ends) <= {descriptor for descriptor, _ in _pipes() - pipes}
+    finally:
+        release.set()
+        for end in ends:
+            os.close(end)
+        outer.join()
+        if started.is_set():
+            inner.join()
 
 
 def test_without_the_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

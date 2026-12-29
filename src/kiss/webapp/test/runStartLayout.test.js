@@ -109,7 +109,8 @@ function arrangement(win) {
 
 /**
  * The user's own arrangement of the side panel, which no task start
- * replaces: Apps folded, Recommendations still open.
+ * replaces: Recommendations folded, to the one line of their card,
+ * under the Apps, which have no fold button and never fold.
  *
  * @returns {Object<string, boolean>} The arrangement, for
  *   assertLeftAlone.
@@ -118,12 +119,12 @@ function arrangeAsUser(win) {
   const doc = win.document;
   const drawer = doc.getElementById('meta-panel').hasAttribute('inert');
   if (drawer) click(win, doc.getElementById('meta-drawer-btn'));
-  click(win, doc.querySelector('#meta-launcher-section .meta-section-toggle'));
+  click(win, doc.querySelector('#meta-recommendations .meta-section-toggle'));
   if (drawer) click(win, doc.getElementById('meta-drawer-btn'));
   const arranged = arrangement(win);
   assert.deepStrictEqual(arranged, {
-    'meta-launcher-section': true,
-    'meta-recommendations': false,
+    'meta-launcher-section': false,
+    'meta-recommendations': true,
   });
   return arranged;
 }

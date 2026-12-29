@@ -12,8 +12,9 @@ visualizer:
 * native inputs and buttons inherit the body typeface instead of the
   browser's Arial;
 * the settings dialog's fields are body-sized and its section toggles
-  (API Keys, Custom Models) are set like a section header of the
-  right panel;
+  (API Keys, Custom Models) are set like a panel's header
+  (``.sidebar-hdr``; no section of the right panel has one, so the
+  probe adds a bare one there to read);
 * the history panel's collapsible chat headers are not bold;
 * checkboxes take the accent, and ``color-scheme`` follows the theme so
   select popups and scrollbars are drawn dark on dark;
@@ -84,9 +85,11 @@ _PROBE_JS = """
   header.className = 'history-chat-header';
   header.textContent = 'chat';
   document.getElementById('sidebar').appendChild(header);
-  const panelHeader = document.querySelector('#meta-panel .sidebar-hdr');
+  const panelHeader = document.createElement('div');
+  panelHeader.className = 'sidebar-hdr';
+  document.getElementById('meta-panel').appendChild(panelHeader);
   const subpanel = document.querySelector('.config-subpanel-toggle');
-  return {
+  const seen = {
     bodyFont: cs(body).fontFamily,
     searchFont: cs(document.getElementById('history-search')).fontFamily,
     closeFont: cs(document.getElementById('sidebar-close')).fontFamily,
@@ -103,6 +106,8 @@ _PROBE_JS = """
     linkColor: cs(document.querySelector('a') || body).color,
     scheme: cs(body).colorScheme,
   };
+  panelHeader.remove();
+  return seen;
 }
 """
 
@@ -216,8 +221,8 @@ _CUT_RINGS_JS = """
 
 def test_remote_page_controls_share_typeface_scale_and_scheme(tmp_path: Path) -> None:
     """Served remote page: inherited typeface, body-sized settings
-    fields, section toggles set like a section header of the right
-    panel, non-bold chat headers, accent checkboxes, dark/light colour
+    fields, section toggles set like a panel's header, non-bold chat
+    headers, accent checkboxes, dark/light colour
     scheme, one keyboard-focus ring, one colour for the hint of every
     field, and no send-button glow."""
     link = re.search(r"--theme-textLink-foreground: (#[0-9a-f]{6});", _LIGHT_THEME_CSS)

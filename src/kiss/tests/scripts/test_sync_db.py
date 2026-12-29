@@ -1789,7 +1789,7 @@ def test_edit_delta_sees_the_source_columns_and_a_quoted_path(tmp_path: Path) ->
     assert done.returncode == 0, done.stderr
     assert done.stdout.count(str(temp)) == 1, done.stdout
     tables = "'deleted_chats', 'deleted_tasks', 'event_tasks', 'events', 'sqlite_sequence'"
-    assert f"[{tables}, 'task_history']" in done.stdout
+    assert f"[{tables}, 'task_history', 'task_totals']" in done.stdout
     assert event_keys(target) == [("a", 1)]
 
 
@@ -2831,19 +2831,31 @@ def phase(env: dict[str, str], name: str, database: Path, *args: str, data: byte
     return done.stdout
 
 
-def sync_machines(source: tuple[dict[str, str], Path], target: tuple[dict[str, str], Path]) -> dict:
+def sync_machines(
+    source: tuple[dict[str, str], Path],
+    target: tuple[dict[str, str], Path],
+    commit: str = "commit",
+    full: bool = False,
+) -> dict:
     """Sync *source* into *target* as two machines do: each phase runs where its database is.
 
     Args:
         source: The environment of the source's machine and its history.
         target: The same of the target.
+        commit: ``rollback`` for a dry run.
+        full: Ship every row of the source, as ``--full`` does.
 
     Returns:
         The statistics of the merge.
     """
-    manifest = phase(target[0], sync_db.PHASE_MANIFEST, target[1])
+    if full:
+        empty = io.BytesIO()
+        sync_db.write_json_gz({}, empty)
+        manifest = empty.getvalue()
+    else:
+        manifest = phase(target[0], sync_db.PHASE_MANIFEST, target[1])
     delta = phase(source[0], sync_db.PHASE_EXTRACT, source[1], data=manifest)
-    stats: dict = json.loads(phase(target[0], sync_db.PHASE_MERGE, target[1], "commit", data=delta))
+    stats: dict = json.loads(phase(target[0], sync_db.PHASE_MERGE, target[1], commit, data=delta))
     return stats
 
 
@@ -2871,6 +2883,108 @@ def test_two_machines_keep_both_office_spend_rows_of_a_day(tmp_path: Path) -> No
     # onto the copy of the other machine's row.
     book(alpha_env, 60, 0.75)
     assert rows(alpha[1], spend) == [("", 2.0, 160, 2), ("beta", 2.5, 200, 1)]
+
+
+def say_split(history: Path, ran_on: str, said: str, more: str = "") -> None:
+    """Write what the row that ran on *ran_on* says of its cost by model, and *more* columns."""
+    conn = sqlite3.connect(history)
+    conn.execute(
+        f"UPDATE task_history SET model_costs = ?{more} WHERE machine = ?", (said, ran_on)
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_a_charge_made_after_a_row_travelled_reaches_its_copy(tmp_path: Path) -> None:
+    """What a machine charges a finished row after a sync is on the other machine after the next.
+
+    The office's row of a day grows with every call, and a side call that
+    ends after its task is charged to the task's finished row.  Until
+    2026-12-28 a sync left a row it had copied once as it was, so the other
+    machine showed the sum of the first sync for good.  Only a copy is
+    raised, and never lowered: what another machine says of a row that ran
+    here changes nothing.
+    """
+    alpha_env, beta_env = machine(tmp_path, "alpha"), machine(tmp_path, "beta")
+    alpha = (alpha_env, book(alpha_env, 100, 1.25))
+    beta = (beta_env, book(beta_env, 200, 2.5))
+    spend = "SELECT machine, cost, tokens, steps, model_costs FROM task_history ORDER BY machine"
+    say_split(alpha[1], "", "of 1.25")
+    sync_machines(alpha, beta)
+    sync_machines(beta, alpha)
+    first = rows(beta[1], spend)[1]
+    book(alpha_env, 60, 0.75)
+    say_split(alpha[1], "", "of 2")
+    own = rows(alpha[1], spend)[0]
+    assert first == ("alpha", 1.25, 100, 1, "of 1.25") and own == ("", 2.0, 160, 2, "of 2")
+
+    # A dry run counts the copy and leaves it.
+    assert sync_machines(alpha, beta, commit="rollback")["copies_raised"] == 1
+    assert rows(beta[1], spend)[1] == first
+
+    done = sync_machines(alpha, beta)
+
+    assert (done["tasks_inserted"], done["copies_raised"]) == (0, 1)
+    assert rows(beta[1], spend)[0][:4] == ("", 2.5, 200, 1)
+    assert rows(beta[1], spend)[1] == ("alpha", *own[1:])
+    assert sync_machines(alpha, beta)["copies_raised"] == 0
+
+    # beta's copy says more of the cost and less of the tokens than alpha's
+    # row: the tokens are raised, the cost and the split of that cost stay.
+    say_split(beta[1], "alpha", "of 9", ", cost = 9, tokens = 7")
+    assert sync_machines(alpha, beta)["copies_raised"] == 1
+    assert rows(beta[1], spend)[1] == ("alpha", 9.0, 160, 2, "of 9")
+    # Every row of beta travels to alpha, the copy of alpha's row too: alpha's row is alpha's.
+    assert sync_machines(beta, alpha, full=True)["copies_raised"] == 0
+    assert rows(alpha[1], spend)[0] == own
+
+
+def test_a_copy_is_raised_by_the_row_of_the_same_task_only(tmp_path: Path) -> None:
+    """A copy takes what the source's row of the same task and machine says, and no other row's.
+
+    Both databases hold copies of rows that ran on a third machine.  Under
+    one id they are one task where they began at the same moment on the
+    same machine; a row that ran on this machine is not a copy, whether
+    it names no machine or, in a database that was copied whole, this
+    one.  Nor is a copy raised that the target's daemon charges itself:
+    it holds the record of a sub-agent of "charged" on another machine,
+    whose growth it adds to that row and to the one above it, and would
+    add again.
+    """
+    source, target = tmp_path / "src.db", tmp_path / "dst.db"
+    for path, spent in ((source, 5), (target, 4)):
+        conn = make_db(path)
+        conn.execute("ALTER TABLE task_history ADD COLUMN machine TEXT DEFAULT ''")
+        for task_id in ("same", "elsewhere", "reused", "own", "named", "above"):
+            add_task(conn, task_id, steps=spent)
+        add_task(conn, "charged", steps=spent, parent_task_id="above")
+        conn.execute(
+            "UPDATE task_history SET machine = 'gamma', cost = steps, tokens = steps * 100"
+        )
+        conn.execute(
+            "UPDATE task_history SET machine = ? WHERE id = 'named'", (sync_db.host_name(),)
+        )
+        conn.close()
+    conn = sqlite3.connect(target, isolation_level=None)
+    conn.execute("UPDATE task_history SET machine = 'delta' WHERE id = 'elsewhere'")
+    conn.execute("UPDATE task_history SET timestamp = 2000 WHERE id = 'reused'")
+    conn.execute("UPDATE task_history SET machine = '' WHERE id = 'own'")
+    conn.execute("CREATE TABLE remote_subtasks (task_id TEXT PRIMARY KEY, parent_task_id TEXT)")
+    conn.execute("INSERT INTO remote_subtasks VALUES ('sub-agent', 'charged')")
+    conn.close()
+    costs = "SELECT id, cost, tokens, steps FROM task_history ORDER BY id"
+    before = rows(target, costs)
+
+    dry = sync(str(source), str(target), "--dry-run")
+
+    assert "raise 1 task row(s) to what the task cost since" in dry.stdout, dry.stderr
+    assert rows(target, costs) == before
+    done = sync(str(source), str(target))
+    assert "1 task row(s) raised to what the task cost since" in done.stdout, done.stderr
+    assert rows(target, costs) == [*before[:6], ("same", 5.0, 500, 5)]
+    again = sync(str(source), str(target), "--full")
+    assert again.returncode == 0 and "row(s) raised" not in again.stdout, again.stderr
+    assert rows(target, costs)[:6] == before[:6]
 
 
 # --------------------------------------------------------------------------

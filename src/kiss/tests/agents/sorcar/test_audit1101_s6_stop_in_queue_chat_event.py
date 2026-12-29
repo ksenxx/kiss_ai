@@ -33,6 +33,16 @@ raised on the back-edge of a loop written inside the ``try`` would
 escape the ``except KeyboardInterrupt`` and kill the producer; raised
 in ``spin``, it reaches the producer at its covered call.
 
+For each Stop the injecting thread takes the interpreter from the
+flat-out producer several times, and gets it one switch interval after
+it asks.  At the usual 5 ms the producer queued some 140,000 events
+meanwhile, all of which the writer had to persist before the next Stop:
+where a disk takes 80,000 a second (the Windows machine of the test
+runs, alone) the 250 Stops needed 460 s, against the 240 s the child is
+given.  The child therefore hands the interpreter over every 0.5 ms
+(``_SWITCH_S``): a Stop finds about a thousand events queued, and lands,
+as before, at whichever check point the producer has reached.
+
 The injections run in a child interpreter with its own KISS home: a
 writer they wedge cannot be drained, and every drain of the process (the
 tests' database reset, the exit hook) would wait for it for good.  A
@@ -59,6 +69,7 @@ from kiss.server.task_runner import inject_keyboard_interrupt
 from kiss.tests.persistence_helpers import queued_events
 
 _INJECTIONS = 250
+_SWITCH_S = 0.0005
 
 
 def test_injected_stops_inside_queue_chat_event_never_wedge_the_writer(tmp_path: Path) -> None:
@@ -77,6 +88,7 @@ def run_injections() -> None:
     faulthandler.dump_traceback_later(240, exit=True)
     gc.collect()
     gc.disable()
+    sys.setswitchinterval(_SWITCH_S)
     try:
         _inject_stops()
     except BaseException:

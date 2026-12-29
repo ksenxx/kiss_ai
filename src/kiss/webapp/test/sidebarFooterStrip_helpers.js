@@ -30,31 +30,46 @@ const STRIP_BUTTONS = [
   'font-step -1',
   'font-step 1',
 ];
-// The tiles of the Apps tab (#meta-launcher) and the rows over the
-// Chats list, in document order.
+// The tiles of the Apps grid (#meta-launcher) of a release, as the
+// grid shows them: the free apps by the name under the icon, then the
+// features of the enterprise version by name.  Each by its id, that
+// name and, for a feature of the enterprise version, the name the
+// notice calls it by.
 const APP_TILES = [
-  'terminal-btn',
-  'browser-btn',
-  'documents-btn',
-  'presentations-btn',
-  'spreadsheets-btn',
-  'meetings-btn',
-  'drive-btn',
+  ['browser-btn', 'Browser', undefined],
+  ['connectors-app-btn', 'Connectors', undefined],
+  ['explorer-app-btn', 'Explorer', undefined],
+  ['extensions-app-btn', 'Extensions', undefined],
+  ['machines-app-btn', 'Machines', undefined],
+  ['plugins-app-btn', 'Plugins', undefined],
+  ['schedule-app-btn', 'Schedule', undefined],
+  ['skills-app-btn', 'Skills', undefined],
+  ['source-control-app-btn', 'Source Control', undefined],
+  ['spend-app-btn', 'Spend', undefined],
+  ['terminal-btn', 'Terminal', undefined],
+  ['simpleapp-btn', 'Baby TV', 'Baby TV'],
+  ['calendar-btn', 'Calendar', 'KISS Calendar'],
+  ['chat-btn', 'Chat', 'KISS Chat'],
+  ['connect-btn', 'Connect', 'KISS Connect'],
+  ['documents-btn', 'Documents', 'KISS Documents'],
+  ['drive-btn', 'Drive', 'KISS Drive'],
+  ['meetings-btn', 'Meetings', 'KISS Meetings'],
+  ['presentations-btn', 'Presentations', 'KISS Presentations'],
+  ['sdlc-btn', 'SDLC', 'SDLC'],
+  ['spreadsheets-btn', 'Spreadsheets', 'KISS Spreadsheets'],
+];
+// The seven of them that are apps of KISS Office, which each says in
+// `data-suite`, as the grid shows them.
+const OFFICE_TILES = [
   'calendar-btn',
   'chat-btn',
+  'documents-btn',
+  'drive-btn',
+  'meetings-btn',
+  'presentations-btn',
+  'spreadsheets-btn',
 ];
-// The apps added after the server's tiles in both editions: id and label.
-const CONTENT_APP_TILES = [
-  ['explorer-app-btn', 'Explorer'],
-  ['source-control-app-btn', 'Source Control'],
-  ['machines-app-btn', 'Machines'],
-  ['skills-app-btn', 'Skills'],
-  ['extensions-app-btn', 'Extensions'],
-  ['plugins-app-btn', 'Plugins'],
-  ['connectors-app-btn', 'Connectors'],
-  ['schedule-app-btn', 'Schedule'],
-  ['spend-app-btn', 'Spend'],
-];
+// The rows over the Chats list, in document order.
 const CHATS_ROWS = ['new-chat-row', 'projects-row', 'settings-row'];
 
 // The pages made so far, for a suite's runner to close.
@@ -112,7 +127,7 @@ function buttonName(btn) {
 module.exports = {
   STRIP_BUTTONS,
   APP_TILES,
-  CONTENT_APP_TILES,
+  OFFICE_TILES,
   CHATS_ROWS,
   windows,
   makeStripPage,

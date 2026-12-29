@@ -23,6 +23,7 @@ import copy
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import socket
 import stat
@@ -49,7 +50,7 @@ from kiss.agents.third_party_agents.overleaf.overleaf_sea import (
     _normalize_cookie,
 )
 from kiss.core.file_lock import lock_exclusive, unlock
-from kiss.core.processes import pid_alive
+from kiss.core.processes import pid_alive, pin_process, unpin_process
 from kiss.core.stop_signal import set_thread_stop_event
 from kiss.tests.agents.seas.conftest import hermetic_git_env
 from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools, wait_until
@@ -1311,6 +1312,23 @@ def _exited(pid: int) -> bool:
     return not pid_alive(pid)
 
 
+_SLEEPER = """\
+import os, sys, time
+
+new = sys.argv[1] + ".new"  # the pid file appears whole
+with open(new, "w") as out:
+    out.write(str(os.getpid()))
+os.replace(new, sys.argv[1])
+time.sleep(300)
+"""
+"""What the commit hook starts: it writes its own pid to the file named, then sleeps.
+
+The pid is the one its OS knows it by.  The ``$!`` of the hook's shell is not: the ``sh`` of
+Git for Windows deals MSYS pids, and a test that probed one as a Windows pid asked about an
+unrelated process, which runs or not as the machine's load has it.
+"""
+
+
 def test_git_sync_of_a_task_stopped_already_starts_no_git(backend, git_env, tmp_path: Path) -> None:
     """The sync of a task that was stopped already stages and commits nothing."""
     b, _ = backend
@@ -1348,10 +1366,13 @@ def test_git_sync_holds_its_work_tree_and_ends_with_the_task(
     _run_git("worktree", "add", "-b", "side", str(linked), cwd=work)
     # A commit hook that never ends by itself: the sync that reaches it holds its work tree.
     pid_file = tmp_path / "hook.pid"
+    script = tmp_path / "sleeper.py"
+    script.write_text(_SLEEPER)
     hook = work / ".git" / "hooks" / "pre-commit"
     hook.parent.mkdir(exist_ok=True)  # a git installed without templates makes no hooks folder
-    new = f"'{pid_file}.new'"  # the pid file appears whole
-    hook.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > {new}\nmv {new} '{pid_file}'\nwait\n")
+    sleeper_argv = (sys.executable, script, pid_file)
+    command = " ".join(shlex.quote(Path(part).as_posix()) for part in sleeper_argv)
+    hook.write_text(f"#!/bin/sh\n{command} &\nwait\n", newline="\n")
     hook.chmod(0o755)
     # A folder inside a clone and a linked worktree have no ``.git`` directory of their own.
     for held, again in ((work, work / "sub"), (linked, linked)):
@@ -1378,11 +1399,19 @@ def test_git_sync_holds_its_work_tree_and_ends_with_the_task(
             assert not waiter.is_alive()
             assert "another sync is still running" in second[0]["error"]
             sleeper = int(pid_file.read_text())
-            stops[0].set()
-            holder.join(15.0)
-            assert not holder.is_alive()
-            assert first[0]["ok"] is False and "task was stopped" in first[0]["error"]
-            assert wait_until(partial(_exited, sleeper))  # the hook's child went with git
+            # Windows gives the number of a process that has ended to the next one, unless a
+            # handle on it is open: held from here, the number names the sleeper to the end.
+            pin = pin_process(sleeper)
+            try:
+                assert pid_alive(sleeper)  # the hook's child runs
+                stops[0].set()
+                holder.join(15.0)
+                assert not holder.is_alive()
+                assert first[0]["ok"] is False and "task was stopped" in first[0]["error"]
+                assert wait_until(partial(_exited, sleeper))  # the hook's child went with git
+            finally:
+                if pin is not None:
+                    unpin_process(pin)
             pid_file.unlink()
         finally:  # a Stop ends git and the hook's sleeper on every way out
             for stop in stops:

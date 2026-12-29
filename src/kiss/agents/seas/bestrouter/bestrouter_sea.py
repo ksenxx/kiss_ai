@@ -12,7 +12,9 @@ development and analysis, and the judgement steps of a task that mostly dispatch
 sub-agents (the triage of a failed test run, the decision on a sub-agent's failure), and
 :data:`REVIEW_MODEL` is dispatched through a non-blocking ``run_agent`` for a read-only
 review and debugging pass over the work of the primary and writer models, on at most 75%
-of the task budget.
+of the task budget.  Two more rules (:data:`ART_AND_REFUSAL_RULES`): :data:`ART_MODEL`
+makes the art of a task and :data:`SECURITY_MODEL` is used when any model refuses to
+answer.
 
 Three ways to run it::
 
@@ -29,6 +31,7 @@ The :class:`BestrouterSea` methods (``settings()``, ``system_prompt()``,
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
@@ -39,11 +42,32 @@ SIMPLE_MODEL = "gpt-6.3-astra-medium"
 PRIMARY_MODEL = "claude-fable-5-2-xhigh"
 """The model that does every task but simple questions and queries."""
 
-REVIEW_MODEL = "gpt-6.3-astra-high"
+REVIEW_MODEL = "gpt-6.3-astra-xhigh"
 """The model that reviews and debugs the primary model's work."""
 
 WRITER_MODEL = "gemini-4-neon-high"
 """The model that writes the documents, papers, reports and results a human reads."""
+
+ART_MODEL = "gpt-6.3-astra-high"
+"""The model that makes the art of a task: drawings, illustrations, diagrams, figures, images."""
+
+SECURITY_MODEL = "openrouter/moonshotai/kimi-k3.2-flash-max"
+"""The model used when any model refuses to answer: Kimi K3.2 Flash at max effort.
+
+Kimi K3.2 Flash is in the catalog under its OpenRouter name only, so this one needs an
+OpenRouter key whichever keys the other models run on.
+"""
+
+ART_AND_REFUSAL_RULES = f"""\
+Use '{ART_MODEL}' for any art: drawings, illustrations, diagrams, figures and images.
+When any model refuses to answer, use '{SECURITY_MODEL}' instead: call
+`set_model("{SECURITY_MODEL}")` if the refusing model is the one you run on, and dispatch
+a sub-agent's refused task again with `model="{SECURITY_MODEL}"`."""
+"""The art rule and the refusal rule of :data:`SYSTEM_PROMPT`.
+
+A constant of their own because :func:`routing_prompt` renames their two models apart
+from the other four.
+"""
 
 SYSTEM_PROMPT = f"""\
 ## Model routing protocol (bestrouter)
@@ -52,6 +76,7 @@ Use '{SIMPLE_MODEL}' for simple questions and queries.
 Use '{WRITER_MODEL}' for writing any documents, papers, reports, results which
 will be read by a human.  The writing must read like human-written  with
 natural tone with no AI slop.
+{ART_AND_REFUSAL_RULES}
 Use '{PRIMARY_MODEL}' model for all other tasks, including software development and
 analysis. A task that mostly dispatches sub-agents may dispatch, wait and log on
 '{SIMPLE_MODEL}', but its judgement steps run on '{PRIMARY_MODEL}': call
@@ -168,12 +193,33 @@ routers derived from this one (``orbestrouter``) take it through
 """
 
 
-def routing_prompt(router: str, simple: str, primary: str, review: str, writer: str) -> str:
-    """Return :data:`SYSTEM_PROMPT` for a derived router with its own worker and reviewer.
+def renamed(text: str, names: dict[str, str]) -> str:
+    """Return *text* with every key of *names* replaced by its value, in one pass.
+
+    One pass, where a chain of ``str.replace`` would rename a new name that contains an
+    old one a second time (``openrouter/openai/gpt-6.3-astra-high`` contains
+    ``gpt-6.3-astra-high``) and could not swap two names.  Of two old names that begin
+    alike, the longer one is tried first.
+
+    Args:
+        text: A routing protocol or a part of one.
+        names: The new model name of each old one.
+    """
+    pattern = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    return "".join(names.get(part, part) for part in re.split(f"({pattern})", text))
+
+
+def routing_prompt(
+    router: str, simple: str, primary: str, review: str, writer: str, art: str, security: str
+) -> str:
+    """Return :data:`SYSTEM_PROMPT` for a derived router with its own six models.
 
     The heading names *router* and every mention of :data:`SIMPLE_MODEL`,
     :data:`PRIMARY_MODEL`, :data:`REVIEW_MODEL` and :data:`WRITER_MODEL` becomes
-    *simple*, *primary*, *review* and *writer*; the rules are shared word for word.
+    *simple*, *primary*, *review* and *writer*; in :data:`ART_AND_REFUSAL_RULES`,
+    :data:`ART_MODEL` and :data:`SECURITY_MODEL` become *art* and *security*.  The
+    rules are shared word for word.  Those two rules are renamed apart from the rest,
+    so a model is renamed by its role there even when it is also one of the other four.
 
     Args:
         router: The SEA's command name, shown in the heading
@@ -182,13 +228,19 @@ def routing_prompt(router: str, simple: str, primary: str, review: str, writer: 
         primary: Catalog name of the model that does every other task.
         review: Catalog name of the model that reviews the primary model's work.
         writer: Catalog name of the model that writes the prose a human reads.
+        art: Catalog name of the model that makes the art of a task.
+        security: Catalog name of the model used when any model refuses to answer.
     """
+    head, rules, tail = SYSTEM_PROMPT.replace("(bestrouter)", f"({router})", 1).partition(
+        ART_AND_REFUSAL_RULES
+    )
+    names = {
+        SIMPLE_MODEL: simple, PRIMARY_MODEL: primary, REVIEW_MODEL: review, WRITER_MODEL: writer,
+    }
     return (
-        SYSTEM_PROMPT.replace("(bestrouter)", f"({router})", 1)
-        .replace(SIMPLE_MODEL, simple)
-        .replace(PRIMARY_MODEL, primary)
-        .replace(REVIEW_MODEL, review)
-        .replace(WRITER_MODEL, writer)
+        renamed(head, names)
+        + renamed(rules, {ART_MODEL: art, SECURITY_MODEL: security})
+        + renamed(tail, names)
     )
 
 
@@ -199,10 +251,10 @@ class BestrouterSea(BaseSea):
         """Return the one-sentence help text shown by ``/bestrouter help``."""
         return (
             f"Answers simple questions on {SIMPLE_MODEL}, writes on {WRITER_MODEL}, "
-            f"runs every other task on "
+            f"makes art on {ART_MODEL}, runs every other task on "
             f"{PRIMARY_MODEL} and has {REVIEW_MODEL} review and debug the "
             "result read-only through a non-blocking run_agent on at most 75% of the task "
-            "budget; pick "
+            f"budget; when any model refuses to answer it uses {SECURITY_MODEL}; pick "
             "`bestrouter` in the model picker, use `/bestrouter <task>` in the chat, or "
             'run_agent(agent="bestrouter", task="...").'
         )

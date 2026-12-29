@@ -7,7 +7,13 @@
 # Deploy *this* KISS Sorcar checkout to a remote Linux machine and publish its
 # web app (``kiss-web``) so it is reachable from any machine in the world.
 #
-# Usage:  ./rsorcar user@ip-address
+# Usage:  ./rsorcar user@ip-address              (a developer's machine)
+#         ./rsorcar --customer user@ip-address   (a customer's machine)
+#
+# Without an option the remote becomes a developer's machine, a second home
+# of this checkout and of what this machine knows: the flow below.  With
+# --customer it becomes a customer's machine, which gets the app and nothing
+# else: see "A customer's machine" after the flow.
 #
 # Flow:
 #   1. Check SSH connectivity to user@ip-address.
@@ -239,7 +245,45 @@
 #      the browser.  Nothing is installed on this machine: a deploy changes
 #      the remote only.
 #
-# Environment overrides:
+# A customer's machine (--customer):
+#   What a fresh VM is for someone who installs KISS Sorcar from a download,
+#   with the enterprise apps: the app, and nothing of this machine's.
+#   After an ssh check and the room check of step 1c (for
+#   SORCAR_DISK_HEADROOM_GB alone: no task database travels),
+#   the Linux installer of this checkout is built (scripts/build-linux-run.sh:
+#   the files install.sh installs, as they are in the working tree, with the
+#   private package, which no download carries: it has the enterprise apps,
+#   and lets a user who is signed in at the KISS tunnel server in without the
+#   machine's password), sent to the remote and run there from the home
+#   directory.  It needs no root, no git and no Python on the remote: it
+#   unpacks the sources into ~/.kiss/kiss_pkg and runs their install.sh,
+#   which downloads uv, Python, the packages and Chromium, installs the app
+#   compiled into ~/.kiss/kiss, starts kiss-web (the user's systemd service,
+#   where the machine has a service manager for the user), sets a
+#   remote-access password of the machine's own and deletes the sources.
+#   No other step of the flow runs: the remote gets no checkout and no git
+#   identity, no ssh key and no forwarded agent (whatever ~/.ssh/config
+#   says), no API keys, no task history, memory or notes and no GitHub
+#   credentials.  Later versions come from here too (/kssync, or this
+#   command again): the public release that the Update
+#   button installs has no private package, so the web app refuses it.
+#   A remote that has a developer's install is refused before anything is
+#   sent to it: one with the mark install.sh --dev leaves
+#   (~/.kiss/.dev-install), or an installed app with the private package
+#   whose SEAs are Python scripts, as a developer's install from before that
+#   mark has them.  (One made from the public repository before the mark
+#   existed is taken for a customer's, and is replaced by one.)
+#   The web app of a new machine has no Internet tunnel until someone signs
+#   in under its Settings ("Access my machine from the Internet"), and the
+#   addresses the installer names are those of the remote's own network.  So
+#   the deploy ends with the ssh command that brings the remote's web app to
+#   a port of this machine, where a browser opens it as on the remote
+#   itself.  On a remote that has a public URL, the deploy checks that URL
+#   from this machine and opens it.
+#
+# Environment overrides (--customer reads SORCAR_NO_BROWSER,
+# SORCAR_DISK_HEADROOM_GB and SORCAR_SKIP_DISK_CHECK and none of the others:
+# a customer's kiss-web listens on its default port):
 #   SORCAR_REMOTE_DIR   name of the remote folder (default: project name)
 #   SORCAR_WEB_PORT     port kiss-web listens on remotely (default: 8787)
 #   SORCAR_PASSWORD     web app password (default: this machine's own web app
@@ -294,22 +338,56 @@ shquote() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
+# Wait for the public URL $1 to answer this machine.  One that does not is a
+# warning: the remote publishes the URL before Cloudflare serves it everywhere.
+verify_public_url() {
+    local code=""
+    step "Verifying $1 from this machine ..."
+    for _ in $(seq 1 30); do
+        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$1/" || true)"
+        [[ "$code" == "200" ]] && return 0
+        sleep 2
+    done
+    warn "The public URL answered HTTP $code — Cloudflare may still be propagating."
+}
+
+# Open the URL $1 in this machine's browser, unless SORCAR_NO_BROWSER=1.
+open_in_browser() {
+    [[ "${SORCAR_NO_BROWSER:-}" != "1" ]] || return 0
+    case "$(uname -s)" in
+        Darwin) open "$1" >/dev/null 2>&1 || true ;;
+        Linux)  command -v xdg-open >/dev/null 2>&1 && (xdg-open "$1" >/dev/null 2>&1 &) || true ;;
+    esac
+}
+
 # ---------------------------------------------------------------------------
 # 1. Arguments and local pre-flight checks
 # ---------------------------------------------------------------------------
 usage() {
-    awk '/^# Usage:/{p=1} p&&/^#/{sub(/^# ?/,""); print} p&&!/^#/{exit}' "$0"
+    # The two lines of "Usage:" at the top of this file, up to the bare "#".
+    awk '/^# Usage:/{p=1} p&&/^#$/{exit} p{sub(/^# ?/,""); print}' "$0"
 }
 
-TARGET="${1:-}"
-case "$TARGET" in
-    ""|-h|--help) usage; [[ -n "$TARGET" ]] && exit 0 || exit 1 ;;
-esac
+TARGET=""
+CUSTOMER=""        # 1 with --customer: a customer's machine, not a developer's
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help) usage; exit 0 ;;
+        --customer) CUSTOMER=1 ;;
+        -*) die "Unknown option '$arg' (./rsorcar --help lists them)." ;;
+        *)  [[ -z "$TARGET" ]] || die "One user@ip-address at a time, got '$TARGET' and '$arg'."
+            TARGET="$arg" ;;
+    esac
+done
+[[ -n "$TARGET" ]] || { usage; exit 1; }
 [[ "$TARGET" == *"@"* ]] || warn "'$TARGET' has no 'user@' part; using the SSH default user."
 
-WEB_PORT="${SORCAR_WEB_PORT:-8787}"
-[[ "$WEB_PORT" =~ ^[0-9]+$ ]] && ((WEB_PORT >= 1 && WEB_PORT <= 65535)) \
-    || die "SORCAR_WEB_PORT must be a port number, got '$WEB_PORT'."
+DISK_HEADROOM_GB="${SORCAR_DISK_HEADROOM_GB:-3}"
+[[ "$DISK_HEADROOM_GB" =~ ^[0-9]+$ ]] \
+    || die "SORCAR_DISK_HEADROOM_GB must be a whole number of gigabytes, got '$DISK_HEADROOM_GB'."
+# Decimal whatever its leading zeros: bash takes "08" for an octal number, and
+# gives up on the command that computes with it.
+DISK_HEADROOM_GB=$((10#$DISK_HEADROOM_GB))
 
 for tool in git ssh scp tar curl; do
     command -v "$tool" &>/dev/null || die "$tool is not installed."
@@ -318,7 +396,8 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ -f "$SCRIPT_DIR/install.sh" ]] || die "No install.sh next to $0 — is this a KISS Sorcar checkout?"
 [[ -f "$SCRIPT_DIR/scripts/sync-repo.sh" ]] || die "No scripts/sync-repo.sh next to $0 — step 3 needs it."
-for helper in scripts/install-ssh-identity.sh scripts/install-remote-prereqs.sh \
+for helper in scripts/build-linux-run.sh \
+              scripts/install-ssh-identity.sh scripts/install-remote-prereqs.sh \
               scripts/check-remote-disk-space.sh scripts/move-home-to-disk.sh \
               scripts/wait-for-public-url.sh scripts/count-api-keys.sh \
               scripts/install-api-keys.sh scripts/sync-task-db.sh \
@@ -337,6 +416,117 @@ for helper in scripts/install-ssh-identity.sh scripts/install-remote-prereqs.sh 
               src/kiss/scripts/remote_config.py; do
     [[ -f "$SCRIPT_DIR/$helper" ]] || die "No $helper next to $0 — the deploy needs it."
 done
+
+# ---------------------------------------------------------------------------
+# A customer's machine (--customer)
+#
+# The remote gets what somebody who downloads KISS Sorcar gets, the private
+# package (the enterprise apps and the sign-in), and nothing of this
+# machine's: no step of the deploy below runs, none of its settings is
+# read, and every ssh command here turns agent forwarding off (-a), whatever
+# ~/.ssh/config says.  A remote that has a developer's install is refused by
+# the first of them, before anything is sent: it has the mark install.sh --dev
+# leaves (~/.kiss/.dev-install), or, from before that mark, the private package
+# in an app whose SEAs are Python scripts: a customer's install has them
+# compiled.  (A developer's install made from the public repository before the
+# mark existed has neither sign, and is taken for a customer's.)
+#
+# The installer is built here, from the working tree (scripts/build-linux-run.sh,
+# whose --enterprise adds the private package), rather than downloaded on the
+# remote: the remote then runs this checkout, and needs neither git nor
+# Python to get it.  It travels on the standard input of the one ssh command
+# that runs it, into a directory of its own on the remote (it reads its
+# archive from its own file, and must replace nothing there), which that
+# command removes however the install ends; an installer that arrived cut
+# short refuses to run.  It runs from the remote's home directory, which
+# becomes the directory the web app works in, and with no install mode:
+# install.sh then makes a customer's install.
+#
+# A new machine has no Internet tunnel (kiss-web opens one once somebody has
+# signed in under its Settings), so its web app answers on the remote and on
+# the remote's own network only.  An ssh tunnel brings it here; the local
+# port suggested for it is the first one, from the remote's on, that nothing
+# listens on here (this machine's own kiss-web usually has the remote's), and
+# is left to the user (PORT) when there is none.
+# Both addresses are read from the file kiss-web publishes them in,
+# ~/.kiss/remote-url.json: "tunnel" is the public URL and "loopback" the one
+# on the remote itself, http://127.0.0.1:<port>.
+# ---------------------------------------------------------------------------
+deploy_customer() {
+    local status=0 urls public_url remote_port local_port port_note=""
+    local tunnel_re='"tunnel":[[:space:]]*"([^"]+)"'
+    local loopback_re='"loopback":[[:space:]]*"[^"]*:([0-9]+)/?"'
+
+    step "Checking SSH connectivity to $TARGET ..."
+    ssh -a -o ConnectTimeout=15 "$TARGET" \
+        '[ ! -e "$HOME/.kiss/.dev-install" ] || exit 3; cd "$HOME/.kiss/kiss" 2>/dev/null || exit 0;' \
+        '[ ! -e singularity ] || [ ! -e src/kiss/agents/seas/__init__.py ] || exit 3' \
+        || status=$?
+    case "$status" in
+        0) ;;
+        3) die "$TARGET has a developer's install, which --customer does not replace ('./rsorcar $TARGET' updates it)." ;;
+        *) die "Cannot SSH into $TARGET. Check the address and your SSH keys." ;;
+    esac
+    info "SSH OK — installing this checkout on $TARGET as on a customer's machine"
+
+    if [[ "${SORCAR_SKIP_DISK_CHECK:-}" != "1" ]]; then
+        step "Checking that $TARGET has room for the install ($((DISK_HEADROOM_GB * 1024)) MiB) ..."
+        ssh -a "$TARGET" "NEED_BYTES=$((DISK_HEADROOM_GB * 1024 * 1024 * 1024)) TARGET=$(shquote "$TARGET") bash -s" \
+            < "$SCRIPT_DIR/scripts/check-remote-disk-space.sh" \
+            || die "$TARGET does not have room for the install (see above)."
+    fi
+
+    step "Building the Linux installer of this checkout ..."
+    TMP_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+    bash "$SCRIPT_DIR/scripts/build-linux-run.sh" --enterprise -o "$TMP_DIR/KISS-Sorcar-Linux.run" >/dev/null \
+        || die "Could not build the Linux installer of this checkout (see above)."
+
+    step "Sending the installer to $TARGET and running it there ..."
+    ssh -a "$TARGET" 'dir="$(mktemp -d "${TMPDIR:-/tmp}/kiss-installer.XXXXXX")"' \
+            '&& cat > "$dir/KISS-Sorcar-Linux.run" && cd "$HOME"' \
+            '&& bash "$dir/KISS-Sorcar-Linux.run" --non-interactive; status=$?; rm -rf "$dir"; exit "$status"' \
+        < "$TMP_DIR/KISS-Sorcar-Linux.run" \
+        || die "The install on $TARGET did not finish (see above; its log there is ~/.kiss/install.log)."
+
+    urls="$(ssh -a "$TARGET" 'cat "$HOME/.kiss/remote-url.json" 2>/dev/null || true')" \
+        || die "Could not read the addresses of the web app from $TARGET."
+    if [[ "$urls" =~ $tunnel_re ]]; then
+        public_url="${BASH_REMATCH[1]}"
+        verify_public_url "$public_url"
+        info "The web app of $TARGET is at $public_url (its password is in the box above)."
+        open_in_browser "$public_url"
+    elif [[ "$urls" =~ $loopback_re ]]; then
+        remote_port="${BASH_REMATCH[1]}"
+        local_port=$((10#$remote_port))
+        while ((local_port <= 65535)) && (exec 3<>"/dev/tcp/127.0.0.1/$local_port") 2>/dev/null; do
+            local_port=$((local_port + 1))
+        done
+        if ((local_port > 65535)); then
+            local_port=PORT
+            port_note=" (PORT: any port that is free on this machine)"
+        fi
+        info "The web app of $TARGET has no Internet tunnel yet. To open it on this machine, run"
+        echo "            ssh -N -L $local_port:127.0.0.1:$remote_port $TARGET"
+        echo "        and, while that runs, open http://127.0.0.1:$local_port in a browser$port_note. Signing in there under"
+        echo "        Settings > \"Access my machine from the Internet\" gives the machine a public URL."
+    else
+        die "The web app of $TARGET has published no address (see above; its log there is ~/.kiss/kiss-web-stderr.log)."
+    fi
+    info "Done."
+    exit 0
+}
+
+[[ -z "$CUSTOMER" ]] || deploy_customer
+# deploy_customer does not return.  bash gives up on a command it cannot expand
+# (a number it cannot read, say), and bash 3.2 then goes on with the next
+# command of the script: that is this one, and never a step of the deploy
+# below, which would hand a customer's machine this machine's keys and history.
+[[ -z "$CUSTOMER" ]] || die "The install on $TARGET as a customer's machine was cut short (see above)."
+
+WEB_PORT="${SORCAR_WEB_PORT:-8787}"
+[[ "$WEB_PORT" =~ ^[0-9]+$ ]] && ((WEB_PORT >= 1 && WEB_PORT <= 65535)) \
+    || die "SORCAR_WEB_PORT must be a port number, got '$WEB_PORT'."
 
 # When run from a git worktree (".kiss-worktrees/kiss_wt-1785-29b4"), the
 # interesting repository is the main one it belongs to: its name is the remote
@@ -360,6 +550,7 @@ esac
 step "Checking SSH connectivity to $TARGET ..."
 ssh -o ConnectTimeout=15 "$TARGET" 'echo ok' >/dev/null \
     || die "Cannot SSH into $TARGET. Check the address and your SSH keys."
+
 REMOTE_HOME="$(ssh "$TARGET" 'printf %s "$HOME"')"
 [[ -n "$REMOTE_HOME" && "$REMOTE_HOME" != "/" ]] || die "Could not read \$HOME on $TARGET."
 REMOTE_DIR="$REMOTE_HOME/$PROJECT"
@@ -441,9 +632,6 @@ fi
 # (scripts/move-home-to-disk.sh).  It also removes the scratch file an
 # interrupted upload leaves in ~/.kiss, which is what filled the disk here.
 # ---------------------------------------------------------------------------
-DISK_HEADROOM_GB="${SORCAR_DISK_HEADROOM_GB:-3}"
-[[ "$DISK_HEADROOM_GB" =~ ^[0-9]+$ ]] \
-    || die "SORCAR_DISK_HEADROOM_GB must be a whole number of gigabytes, got '$DISK_HEADROOM_GB'."
 LOCAL_DB="${KISS_HOME:-$HOME/.kiss}/history.db"
 DB_BYTES=0
 # A database the web app has split in two keeps its events in events.db
@@ -1224,14 +1412,7 @@ PUBLIC_URL="$(ssh "$TARGET" 'python3 -c "import json;print(json.load(open(\"$HOM
 PASSWORD="$(ssh "$TARGET" 'python3 -c "import json;print(json.load(open(\"$HOME/.kiss/config.json\")).get(\"remote_password\",\"\"))"')"
 [[ -n "$PUBLIC_URL" ]] || die "Could not read the public URL from $TARGET."
 
-step "Verifying $PUBLIC_URL from this machine ..."
-for _ in $(seq 1 30); do
-    HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$PUBLIC_URL/" || true)"
-    [[ "$HTTP_CODE" == "200" ]] && break
-    sleep 2
-done
-[[ "$HTTP_CODE" == "200" ]] \
-    || warn "The public URL answered HTTP $HTTP_CODE — Cloudflare may still be propagating."
+verify_public_url "$PUBLIC_URL"
 
 GIT_STATE="$(ssh "$TARGET" "cd $(shquote "$REMOTE_DIR") && git log -1 --format='%h %s' && git status --porcelain | wc -l" 2>/dev/null | tr '\n' ' ' || true)"
 
@@ -1247,11 +1428,6 @@ echo "  │             commits as $GIT_NAME <$GIT_EMAIL>, pushes as $GITHUB_USE
 echo "  └──────────────────────────────────────────────────────────────"
 echo ""
 
-if [[ "${SORCAR_NO_BROWSER:-}" != "1" ]]; then
-    case "$(uname -s)" in
-        Darwin) open "$PUBLIC_URL" >/dev/null 2>&1 || true ;;
-        Linux)  command -v xdg-open >/dev/null 2>&1 && (xdg-open "$PUBLIC_URL" >/dev/null 2>&1 &) || true ;;
-    esac
-fi
+open_in_browser "$PUBLIC_URL"
 
 info "Done."

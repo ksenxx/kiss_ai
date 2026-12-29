@@ -45,20 +45,26 @@ _VARIANTS = pytest.mark.parametrize(
 
 
 def test_both_models_are_openrouter_twins_of_the_bestrouter_models() -> None:
-    """Fable 5.2 works, Astra 6.3 (max effort) reviews, Neon (xhigh effort) writes, all as
-    priced ``openrouter/`` catalog entries; the bestrouter runs its own two at xhigh and high
-    effort."""
+    """Fable 5.2 works, Astra 6.3 (max effort) reviews and makes the art, Neon (xhigh effort)
+    writes and Kimi K3.2 Flash (max effort) takes what a model refuses, all as priced
+    ``openrouter/`` catalog entries; the bestrouter runs its own worker and reviewer at xhigh
+    effort and shares the model for refusals."""
     assert orbestrouter_sea.SIMPLE_MODEL == "openrouter/anthropic/claude-opus-5.6-high"
     assert orbestrouter_sea.PRIMARY_MODEL == "openrouter/anthropic/claude-fable-5.2-max"
     assert orbestrouter_sea.REVIEW_MODEL == "openrouter/openai/gpt-6.3-astra-max"
     assert orbestrouter_sea.WRITER_MODEL == "openrouter/google/gemini-4-neon-xhigh"
+    assert orbestrouter_sea.ART_MODEL == "openrouter/openai/gpt-6.3-astra-max"
+    assert orbestrouter_sea.SECURITY_MODEL == "openrouter/moonshotai/kimi-k3.2-flash-max"
+    assert orbestrouter_sea.SECURITY_MODEL == bestrouter_sea.SECURITY_MODEL
     assert bestrouter_sea.PRIMARY_MODEL == "claude-fable-5-2-xhigh"
-    assert bestrouter_sea.REVIEW_MODEL == "gpt-6.3-astra-high"
+    assert bestrouter_sea.REVIEW_MODEL == "gpt-6.3-astra-xhigh"
     for model in (
         orbestrouter_sea.SIMPLE_MODEL,
         orbestrouter_sea.PRIMARY_MODEL,
         orbestrouter_sea.REVIEW_MODEL,
         orbestrouter_sea.WRITER_MODEL,
+        orbestrouter_sea.ART_MODEL,
+        orbestrouter_sea.SECURITY_MODEL,
     ):
         assert model in MODEL_INFO, model
         assert MODEL_INFO[model].input_price_per_1M > 0, model
@@ -80,12 +86,21 @@ def test_sea_methods_follow_the_contract_and_name_the_models_literally() -> None
         orbestrouter_sea.PRIMARY_MODEL,
         orbestrouter_sea.REVIEW_MODEL,
         orbestrouter_sea.WRITER_MODEL,
+        orbestrouter_sea.ART_MODEL,
+        orbestrouter_sea.SECURITY_MODEL,
     )
     flat = " ".join(protocol.split())
     for phrase in (
         "Use 'openrouter/anthropic/claude-opus-5.6-high' for simple questions and queries.",
         "Use 'openrouter/google/gemini-4-neon-xhigh' for writing any documents, papers, "
         "reports, results which will be read by a human.",
+        # The art model is the reviewer.
+        "Use 'openrouter/openai/gpt-6.3-astra-max' for any art: drawings, illustrations, "
+        "diagrams, figures and images.",
+        "When any model refuses to answer, use 'openrouter/moonshotai/kimi-k3.2-flash-max' "
+        "instead: call `set_model(\"openrouter/moonshotai/kimi-k3.2-flash-max\")` if the "
+        "refusing model is the one you run on, and dispatch a sub-agent's refused task again "
+        "with `model=\"openrouter/moonshotai/kimi-k3.2-flash-max\"`.",
         "Use 'openrouter/anthropic/claude-fable-5.2-max' model for all other tasks, "
         "including software development and analysis.",
         "Call `set_model(\"openrouter/google/gemini-4-neon-xhigh\")` before you write the "
@@ -114,6 +129,8 @@ def test_sea_methods_follow_the_contract_and_name_the_models_literally() -> None
     assert orbestrouter_sea.PRIMARY_MODEL in description
     assert orbestrouter_sea.REVIEW_MODEL in description
     assert f", writes on {orbestrouter_sea.WRITER_MODEL}, " in description
+    assert f", makes art on {orbestrouter_sea.ART_MODEL}, " in description
+    assert f" it uses {orbestrouter_sea.SECURITY_MODEL} " in description
     assert "/orbestrouter <task>" in description
     assert_no_removed_getters(orbestrouter_sea)
 
@@ -147,6 +164,8 @@ def test_agent_run_carries_the_protocol_in_its_system_prompt(
     system = system_message(request)
     assert system.startswith("<identity>")
     assert system.count(module.SYSTEM_PROMPT) == 1
+    assert f"Use '{module.ART_MODEL}' for any art: " in system
+    assert f"use '{module.SECURITY_MODEL}' instead: " in system
     # The protocol follows the default prompt; only the run's settings blocks come after it.
     assert system.index(module.SYSTEM_PROMPT) > system.index("</identity>")
     after = system.split(module.SYSTEM_PROMPT, 1)[1]

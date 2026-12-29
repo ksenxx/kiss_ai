@@ -167,6 +167,13 @@ DEFAULTS: dict[str, Any] = {
     # hashed embedder (kiss.core.memoryfield.index.default_embedder).
     "use_memory": True,
     "memory_dir": "",
+    # Second stage of a memory search, on by default: a cross-encoder
+    # hosted by OpenRouter reorders the best hits
+    # (kiss.core.memoryfield.rerank.default_reranker; about $0.0003 and
+    # 0.3 s a search).  Without an OPENROUTER_API_KEY a search is the
+    # first stage alone.  The KISS_MEMORY_RERANK environment variable
+    # overrides the stored toggle for one process.
+    "memory_rerank": True,
     # Context compaction (kiss.core.context_compaction), on by default:
     # every agent of the daemon replaces old, large tool outputs in its
     # conversation with short stubs once the context grows large.  The

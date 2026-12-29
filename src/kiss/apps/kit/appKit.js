@@ -4,23 +4,29 @@
 // add your name here
 //
 // The kit of the apps of the Apps panel (window.KissApps).  An app is
-// a window that opens in a tab of the content pane when its icon in
-// the right sidebar's Apps panel (#meta-launcher) is pressed.  The
+// a window that takes the place of the Apps grid in the right
+// sidebar when its icon in the grid (#meta-launcher) is pressed, and
+// gives the place back at a press on the panel's back button.  The
 // script of each app (src/kiss/apps/<app>/) gives define() what the
 // app is: its id, its name, the colour of its icon, the drawing on
 // the icon, the tools of its bar and the markup of its window.
-// define() builds both at once, the icon at the end of the Apps grid
-// and the window in the page's dock (#app-dock), which holds the
-// windows that are in no tab; main.js moves a window into its tab
-// when the app opens and back into the dock when the tab closes, and
-// fills it with the data of the chat's machine by the ids of its
-// elements.  The scripts load before main.js, so every element of an
-// app is on the page when main.js looks it up.
+// define() builds both at once, the icon in the Apps grid and the
+// window, out of sight (`hidden`), in the part of the Apps panel
+// that shows the open app (#meta-app-host); main.js shows the window
+// of the app that opens and hides the others, and fills each with
+// the data of the chat's machine by the ids of its elements.  The
+// scripts load before main.js, so every element of an app is on the
+// page when main.js looks it up.
+//
+// The grid shows the free apps first (the page's Terminal and
+// Browser and the apps of this kit, each marked `data-free`), then
+// the apps of the enterprise version, each group by the name under
+// the icon (arrange()).
 //
 // A window is a bar (the app's icon, its name, an optional line under
 // the name and the tools) over the app's own markup:
 //
-//   <section class="kapp kapp-tint-<tint>" id="<id>-app" data-app="<id>">
+//   <section class="kapp kapp-tint-<tint>" id="<id>-app" data-app="<id>" hidden>
 //     <header class="kapp-bar">
 //       <span class="kapp-bar-icon"><svg/></span>
 //       <div class="kapp-heading"><h2 class="kapp-title">Name</h2>sub</div>
@@ -31,15 +37,14 @@
 //
 // and an icon is a button of the grid:
 //
-//   <button class="launcher-tile kapp-tile" id="<id>-app-btn" data-app="<id>">
+//   <button class="launcher-tile kapp-tile" id="<id>-app-btn" data-app="<id>" data-free>
 //     <svg/><span class="launcher-tile-name">Name</span>
 //     <span class="kapp-badge" hidden></span>
 //   </button>
 (function () {
   'use strict';
 
-  // The apps in the order they were defined, which is the order of
-  // their icons.
+  // The apps in the order they were defined.
   const apps = [];
 
   /**
@@ -76,7 +81,7 @@
   }
 
   /**
-   * The window of an app, as it stands in the dock.
+   * The window of an app, out of sight until the app opens.
    *
    * @param {Object} spec What define() was given.
    * @returns {HTMLElement} The window.
@@ -91,7 +96,7 @@
         spec.id +
         '" aria-label="' +
         spec.name +
-        '">' +
+        '" hidden>' +
         '<header class="kapp-bar">' +
         '<span class="kapp-bar-icon">' +
         iconSvg(spec.icon, 18) +
@@ -126,7 +131,7 @@
         spec.id +
         '-app-btn" data-app="' +
         spec.id +
-        '" data-tooltip="' +
+        '" data-free data-tooltip="' +
         spec.about +
         '" aria-label="Open ' +
         spec.name +
@@ -140,8 +145,53 @@
   }
 
   /**
-   * Add an app: its icon at the end of the Apps grid, its window in
-   * the dock.
+   * Whether the icon *a* stands before the icon *b* in the Apps
+   * grid: a free app's before one of the enterprise version, and
+   * within either group the one whose name comes first in the
+   * alphabet, whatever the case of the names.
+   *
+   * @param {HTMLElement} a An icon of the grid.
+   * @param {HTMLElement} b Another one.
+   * @returns {number} Negative when *a* comes first, positive when
+   *     *b* does, 0 when either may.
+   */
+  function compareTiles(a, b) {
+    const groups = Number('free' in b.dataset) - Number('free' in a.dataset);
+    return (
+      groups ||
+      tileName(a).localeCompare(tileName(b), 'en', {sensitivity: 'base'})
+    );
+  }
+
+  /**
+   * The name the icon *tile* shows in the Apps grid: the line under
+   * its drawing, or, for an icon that is its name alone (one the
+   * server wrote for another view of the daemon may be), its text.
+   *
+   * @param {HTMLElement} tile An icon of the grid.
+   * @returns {string} The name.
+   */
+  function tileName(tile) {
+    return (tile.querySelector('.launcher-tile-name') || tile).textContent;
+  }
+
+  /**
+   * Put the icons of the Apps grid in their order (compareTiles):
+   * the free apps by name, then those of the enterprise version by
+   * name.
+   */
+  function arrange() {
+    const grid = document.getElementById('meta-launcher');
+    grid.append(
+      ...Array.from(grid.querySelectorAll(':scope > .launcher-tile')).sort(
+        compareTiles,
+      ),
+    );
+  }
+
+  /**
+   * Add an app: its icon in its place in the Apps grid (arrange),
+   * its window where the Apps panel shows the open app.
    *
    * @param {{id: string, name: string, about: string, tint: string,
    *     icon: string, body: string, title?: string, tools?: string,
@@ -165,9 +215,10 @@
       window: buildWindow(spec),
       tile: buildTile(spec),
     };
-    document.getElementById('app-dock').appendChild(app.window);
+    document.getElementById('meta-app-host').appendChild(app.window);
     document.getElementById('meta-launcher').appendChild(app.tile);
     apps.push(app);
+    arrange();
   }
 
   /**
@@ -185,7 +236,7 @@
   }
 
   /**
-   * Every app, in the order of their icons.
+   * Every app, in the order they were defined.
    *
    * @returns {Object[]} The apps, as get() returns them.
    */

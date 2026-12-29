@@ -210,6 +210,8 @@ _hearing: list[tuple[str, str]] = []
 """The connection and the office tab of every utterance that is being written down."""
 _chats_lock = threading.Lock()
 """Held to read and to change ``_chats`` and ``_hearing``."""
+_late_lock = threading.Lock()
+"""Held to note the key of a charge that came after its call (:func:`_account_late`)."""
 
 
 def _bad(message: str) -> RefusalError:
@@ -719,6 +721,37 @@ def account_guest_agent(asker: str, agent: KISSAgent, asked: str) -> None:
         _account(ctx.user, model_name, tokens, cost, asker)
 
 
+def _account_late(
+    user: str, model_name: str, charged: set[str],
+    cost: float, tokens: int, key: str, _ran: str,
+) -> None:
+    """Add what a chat's call of *model_name* is found to have cost after the call ended.
+
+    The late charge of the chat model's helper record (``Model.end_helper_usage``).  OpenRouter
+    bills a stream that the client left or lost (a cancel, the time limit, a cut connection)
+    for its whole prompt, and says so seconds later in its record of the generation: the
+    adapter reads the record on a thread of its own and credits it here.  The record may
+    credit a key twice, and the spend takes it once, as the one call it is: a call whose
+    stream reported no usage is booked by nothing else (:func:`_ask`).  It goes to the row
+    of the day the record came, as every charge goes to the row of the day it is booked
+    (:func:`_account`): seconds after its call, on the next day for a call cut at midnight.
+
+    Args:
+        user: Whom the chat is billed to.
+        model_name: The model the chat asked.
+        charged: The keys of this call's credits that were added, this one's from now on.
+        cost: What the provider billed for the call, in USD.
+        tokens: The tokens it counted.
+        key: The key of the credit (the generation's id).
+        _ran: The adapter's name of the model that *model_name* runs on.
+    """
+    with _late_lock:
+        if key in charged:
+            return
+        charged.add(key)
+    _account(user, model_name, tokens, cost)
+
+
 def _call_out(call: dict[str, Any], index: int) -> dict[str, Any]:
     """Return a tool call the model made, in the shape of a chat message's ``tool_calls``."""
     arguments = call.get("arguments")
@@ -737,9 +770,11 @@ def _ask(request: _Request, config: dict[str, Any], relay: _Relay, user: str) ->
 
     The call streams, so that the thread's stop event ends it (the model layer's stream
     watchdog).  Whatever the call is known to have cost is added to the user's spend, also
-    when it raised.  A reply the output cap cut short is returned with the text it holds and
-    ``finish: "length"``, whether the adapter returned it or raised it; any other failure is
-    raised as the model layer raised it.
+    when it raised; what a stream that reported no usage cost (it was left or lost, or lost
+    its last chunk) is known seconds later and added then (:func:`_account_late`), so a
+    reply without usage is not booked here.  A reply the output cap cut short is returned
+    with the text it holds and ``finish: "length"``, whether the adapter returned it or
+    raised it; any other failure is raised as the model layer raised it.
 
     Args:
         request: The checked request.
@@ -758,6 +793,7 @@ def _ask(request: _Request, config: dict[str, Any], relay: _Relay, user: str) ->
             built.model_config["tool_choice"] = {"type": "auto"}
     built.initialize("")
     built.conversation = request.messages
+    built.end_helper_usage(functools.partial(_account_late, user, request.model, set()))
     calls: list[dict[str, Any]] = []
     error: BaseException | None = None
     try:
@@ -770,7 +806,8 @@ def _ask(request: _Request, config: dict[str, Any], relay: _Relay, user: str) ->
     usage, cost = _NO_USAGE, 0.0
     if response is not None:
         usage, cost = _usage(built, response)
-        _account(user, request.model, usage["total_tokens"], cost)
+        if usage["total_tokens"] or cost:
+            _account(user, request.model, usage["total_tokens"], cost)
     logger.debug("KISS Office chat on %s: %s tokens, $%.6f", request.model, usage, cost)
     if error is not None and not text:
         raise error

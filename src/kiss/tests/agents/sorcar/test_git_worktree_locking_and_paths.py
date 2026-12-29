@@ -57,6 +57,7 @@ from kiss.agents.sorcar.git_worktree import (
     _git,
     _git_common_dir,
     _locked_index,
+    _open_file,
     repo_lock,
 )
 from kiss.agents.sorcar.merge_conflict_resolver import resolve_merge_conflict
@@ -609,6 +610,19 @@ class AppendInfoLineCrossProcessTest(unittest.TestCase):
         self.assertEqual(
             (info / "exclude").read_text(), "*.log\n.kiss-worktrees/\n",
         )
+
+    def test_a_file_whose_folder_is_not_there_is_refused_at_the_last_try(self) -> None:
+        """An open that may make its file is tried again, a few times and no more.
+
+        macOS says "no such file" to one of two processes that make a file
+        of an open folder at once (the test of the two processes above), so
+        such an open is tried again.  Where the folder itself is not there
+        every try says so, and the last one is raised.
+        """
+        missing = self.tmp / "gone" / "attributes"
+        with self.assertRaises(FileNotFoundError):
+            _open_file(None, str(missing), os.O_RDWR | os.O_CREAT | os.O_APPEND)
+        self.assertFalse(missing.parent.exists())
 
 
 class GitOutputParsingTest(unittest.TestCase):

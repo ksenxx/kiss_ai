@@ -6,10 +6,11 @@
 /* The look of the apps of the Apps panel (appKit.js): the home screen
    of the right sidebar, where each app is a rounded square of its own
    colour with a white drawing on it over its name, as on a phone, and
-   the window an app opens in a tab of the content pane: a bar of the
-   app's icon, its name and its tools over the app's own view, in the
-   tokens of main.css (the chat's colours, type, radii and motion), so
-   an app looks like the chat beside it in either theme. */
+   the window an app opens in that section, in the place of the
+   icons: a bar of the app's icon, its name and its tools over the
+   app's own view, under the back button that brings the icons back,
+   in the tokens of main.css (the chat's colours, type, radii and
+   motion), so an app looks like the panel it is in, in either theme. */
 
 /* The kit's tokens: the hues of the icons, which are the same in
    either theme as an app's colour on a phone is, the white of the
@@ -79,8 +80,15 @@
 #meta-launcher {
   grid-template-columns: repeat(auto-fill, minmax(min(4.5rem, 100%), 1fr));
   gap: var(--space-2) var(--space-1);
-  padding-block: var(--space-1) var(--space-2);
 }
+
+/* The two bodies of the Apps section, the grid of icons and the one
+   that holds the windows, keep the same room over and under what
+   they show.  A body's share of the panel's height is counted
+   without that room (main.js, applyMetaSectionLayout), so the line
+   to Recommendations stays where it is when an app opens. */
+#meta-launcher,
+#meta-panel #meta-app-host { padding-block: var(--space-1) var(--space-2); }
 
 #meta-launcher .launcher-tile {
   position: relative;
@@ -153,20 +161,6 @@
     0 0 0 4px var(--ring-focus);
 }
 
-/* An app that is open in a tab has a dot under its name, as a dock
-   marks a running app. */
-#meta-launcher .kapp-tile.kapp-open::after {
-  content: '';
-  position: absolute;
-  bottom: -2px;
-  left: 50%;
-  width: 4px;
-  height: 4px;
-  margin-left: -2px;
-  border-radius: 50%;
-  background: var(--dim);
-}
-
 /* A count on the icon's top right corner (KissApps.setBadge), red as
    a phone draws the number of what is new. */
 .kapp-badge {
@@ -189,24 +183,123 @@
 
 .kapp-badge[hidden] { display: none; }
 
-/* ---- The window of an app, in its tab ------------------------------ */
+/* ---- The window of an app, in the Apps section --------------------- */
 
-/* The view of an app's tab holds its window, which fills it. */
-#content-tab-area .kapp-tab-view { background: var(--bg); }
+/* The way back from an app to the icons, at the start of the
+   section's first row while an app is open (main.js, openApp and
+   closeApp): the one filled button of the panel, in the brand's
+   colours as the "New" button of the Chats list is, so it is the
+   first thing seen over the app.  It is as wide as its arrow and
+   name where the row has the room, and no narrower than the button
+   after it (main.css, #meta-collapse-btn): a row too narrow for that
+   beside it takes a further line (main.css, .meta-section-top). */
+#meta-app-back {
+  flex: 1 1 var(--expand-btn-size);
+  display: flex;
+  min-width: var(--expand-btn-size);
+  max-width: max-content;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: var(--grad-brand);
+  box-shadow: var(--shadow-sm);
+  color: var(--on-brand);
+  font: inherit;
+  font-size: var(--fs-base);
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    transform var(--dur-fast) var(--ease),
+    box-shadow var(--dur-base) var(--ease);
+}
+
+#meta-app-back[hidden] { display: none; }
+
+/* The face of the back button: the arrow and the name.  A docked
+   panel may be narrower than its first row.  There the button gives
+   way to the buttons at the row's end, down to a button's width,
+   and where the name has no room beside the arrow it goes
+   under it, on a line the face does not show: the arrow's box is as
+   tall as the face, so the first line is all the face has room for.
+   The face cuts the name off and not the button, whose box for a
+   finger reaches past its edges (main.css, Touch targets).  The
+   room at the button's ends is the margins of the two, not a
+   padding, so the arrow stands in the middle of a button that is
+   narrower than the two. */
+.meta-app-back-face {
+  flex: 1 1 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  height: 28px;
+  overflow: hidden;
+}
+
+.meta-app-back-face > svg {
+  flex: none;
+  height: 100%;
+  margin-inline: var(--space-2) var(--space-1);
+}
+
+.meta-app-back-name { margin-right: var(--space-3); }
+
+@media (hover: hover) {
+  #meta-app-back:hover { box-shadow: var(--glow-accent); }
+}
+
+#meta-app-back:active { transform: var(--press); }
+
+#meta-app-back:focus-visible {
+  outline: 2px solid var(--ring-focus);
+  outline-offset: 2px;
+}
+
+/* The body of the Apps section that holds the windows (the other is
+   the grid of icons): the open window fills it, from one edge of the
+   panel to the other, and scrolls what it shows itself, so the body
+   neither scrolls nor keeps a scrollbar's room.  The ids outrank the
+   paddings of a section's body (main.css, #meta-panel
+   .meta-section-body). */
+#meta-panel #meta-app-host {
+  display: flex;
+  flex-direction: column;
+  padding-inline: 0;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+}
+
+#meta-panel #meta-app-host[hidden] { display: none; }
+
+/* A window under 600px tall (a phone on its side) has no height for
+   an app and the Recommendations under it: while an app is open it
+   has the panel to itself, whatever height the section was dragged
+   to, and the back button brings the Recommendations back with the
+   icons. */
+@media (height < 600px) {
+  #meta-panel:has(#meta-app-host:not([hidden])) > :is(#meta-recommendations, .meta-section-resizer) { display: none; }
+
+  #meta-panel #meta-app-host { flex: 1 1 0 !important; }
+}
 
 .kapp {
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg);
   color: var(--fg);
   font-size: var(--fs-base);
   animation: kapp-in var(--dur-base) var(--ease) both;
 }
 
-/* A window that comes into its tab slides up into place as it fades
-   in: quick, so the app is there by the time the finger lifts. */
+/* Every app's window stands in the body; the open one shows. */
+.kapp[hidden] { display: none; }
+
+/* A window that comes in slides up into place as it fades in: quick,
+   so the app is there by the time the finger lifts. */
 @keyframes kapp-in {
   from {
     opacity: 0;
@@ -214,21 +307,16 @@
   }
 }
 
-#app-dock { display: none; }
-
 /* The bar: the app's icon and name at the start, its tools at the
-   end, on the side panels' colour under a hairline, as tall as the
-   bar of the chat's header. */
+   end, in the panel's column over a hairline. */
 .kapp-bar {
   flex: none;
   display: flex;
   align-items: center;
-  gap: var(--space-2-5);
-  min-height: 48px;
-  padding: var(--space-1-5) var(--space-3) var(--space-1-5) var(--space-4);
+  gap: var(--space-2);
+  min-height: 40px;
+  padding: var(--space-1) var(--meta-pad-x);
   border-bottom: 1px solid var(--border-soft);
-  background: color-mix(in srgb, var(--bg2) 88%, transparent);
-  backdrop-filter: saturate(1.4) blur(12px);
 }
 
 .kapp-bar-icon {
@@ -337,14 +425,11 @@
   }
 }
 
-/* The app's own view under the bar, in the column the chat's text
-   keeps: its fixed rows (a search row, a status line) stay and its
-   scroller (.kapp-scroll) takes the rest. */
+/* The app's own view under the bar, in the panel's column (the
+   panel's --meta-pad-x, as its rows' fills follow the panel's
+   --meta-bleed): its fixed rows (a search row, a status line) stay
+   and its scroller (.kapp-scroll) takes the rest. */
 .kapp-main {
-  --meta-pad-x: var(--space-4);
-  --meta-bleed: calc(var(--meta-pad-x) / 2);
-  --meta-gutter: 0px;
-
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
@@ -367,9 +452,22 @@
   flex: 1 1 auto;
   min-height: 0;
   margin-inline: calc(-1 * var(--meta-pad-x));
-  padding: 0 var(--meta-pad-x) var(--space-4);
+  padding: 0 max(0px, calc(var(--meta-pad-x) - var(--meta-gutter))) var(--space-4) var(--meta-pad-x);
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+/* Where the pointer is a mouse the scroller keeps its scrollbar's
+   room at all times, counted into its end padding (the panel's
+   --meta-gutter), as a section's body does: what it shows is as wide
+   whether or not it overflows.  Not where the bar's width is the
+   browser's: the panel counts no gutter there (main.css). */
+@media (hover: hover) and (pointer: fine) {
+  .kapp-scroll { scrollbar-gutter: stable; }
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .kapp-scroll { scrollbar-gutter: auto; }
 }
 
 /* The search row of an app (Skills, Extensions, Plugins, Connectors)
@@ -378,14 +476,3 @@
 .kapp-search { margin-bottom: var(--space-2); }
 
 .kapp-main .meta-info-status:not(:empty) { margin-bottom: var(--space-1-5); }
-
-/* The tab of an app in a strip: its drawing on its colour, small. */
-.content-tab-icon.kapp-tab-icon {
-  display: inline-grid;
-  place-items: center;
-  width: 14px;
-  height: 14px;
-  border-radius: 24%;
-  background: var(--kapp-hue);
-  color: var(--kapp-glyph);
-}

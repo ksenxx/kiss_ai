@@ -24,8 +24,9 @@ Only the standard library plus PyYAML (already a project dependency) is used.
 
 import os
 import re
+import stat
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -82,6 +83,18 @@ CODE_SET_KEYS = frozenset({"task", "writer", "verified"})
 # a page by writing it.  Any other writer is a maintenance job, which
 # rewrites pages without verifying their facts.
 AGENT = "agent"
+
+# The ``writer`` of a generated page: one that ``/git_extract_knowledge`` derives from a
+# file, a directory or a month of a source and writes again when the source changes.
+# A source has thousands of them, so a search can leave them out or take them alone
+# (``VectorIndex.search(generated=...)``) and a task is shown them apart from the pages
+# that agents wrote (``MemoryTools.recall``).
+KNOWLEDGE = "knowledge"
+
+
+def is_generated(frontmatter: dict[str, Any]) -> bool:
+    """Whether *frontmatter* is that of a generated page (:data:`KNOWLEDGE`)."""
+    return frontmatter.get("writer") == KNOWLEDGE
 
 
 class PageChangedError(Exception):
@@ -383,11 +396,22 @@ class MemoryDir:
         ``.md``, and the dot in ``notes.sync-conflict-1.md`` is in no page
         name.  A page deleted during the scan is left out.
         """
-        stats: dict[str, os.stat_result] = {}
+        return dict(self.iter_page_stats())
+
+    def iter_page_stats(self) -> Generator[tuple[str, os.stat_result]]:
+        """Yield the name and ``lstat`` result of every page, in directory order.
+
+        What :meth:`page_stats` maps, one page at a time, so that a
+        caller can go through a directory of millions of pages without
+        holding them all (:meth:`VectorIndex.sync
+        <kiss.core.memoryfield.index.VectorIndex.sync>` takes them in
+        blocks).  The directory stays open until the iterator is
+        exhausted or closed.
+        """
         try:
             entries = os.scandir(self.root)
         except (FileNotFoundError, NotADirectoryError):
-            return stats
+            return
         with entries:
             for entry in entries:
                 stem = entry.name[:-3]
@@ -398,10 +422,28 @@ class MemoryDir:
                 ):
                     continue
                 try:
-                    stats[stem] = entry.stat(follow_symlinks=False)
+                    yield stem, entry.stat(follow_symlinks=False)
                 except FileNotFoundError:
                     continue  # deleted since the directory was listed
-        return stats
+
+    def page_stat(self, name: str) -> os.stat_result | None:
+        """Return the ``lstat`` result of page *name*, ``None`` when there is no such page.
+
+        The entry :meth:`page_stats` holds for *name*, without listing
+        the directory: ``None`` for a name that is no page name, for a
+        missing file and for anything that is not a regular file (a
+        directory, a symlink).
+
+        Args:
+            name: Page name (without ``.md``).
+        """
+        if not is_valid_page_name(name):
+            return None
+        try:
+            st = os.lstat(self.root / f"{name}.md")
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return st if stat.S_ISREG(st.st_mode) else None
 
     def page_names(self) -> list[str]:
         """Return the sorted names of every page in the directory.

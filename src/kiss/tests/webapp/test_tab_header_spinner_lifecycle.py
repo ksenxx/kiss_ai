@@ -78,7 +78,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from playwright.sync_api import Browser, BrowserContext, Page
+from playwright.sync_api import Browser, BrowserContext, Page, expect
 
 from kiss.tests.webapp.test_history_failed_red_cross import (
     PAGE_MS,
@@ -279,6 +279,32 @@ def _is_status_on(tab_id: str, frame: dict[str, Any]) -> bool:
         frame.get("type") == "status"
         and frame.get("tabId") == tab_id
         and frame.get("running") is True
+    )
+
+
+def _names_task_of(tab_id: str, frame: dict[str, Any]) -> bool:
+    """Whether *frame* is the ``task_settings`` of a task of the tab *tab_id*.
+
+    A daemon sends it once the task is on record (``ChatSorcarAgent.run``
+    publishes it after the task's row is allocated); its first
+    ``status running:true`` of the tab comes before, while the run is
+    still being set up.
+    """
+    return frame.get("type") == "task_settings" and frame.get("tabId") == tab_id
+
+
+def _listed_as_running(page: Page, title: str) -> None:
+    """Return once the CHATS list of *page* marks the chat titled *title* as running.
+
+    A chat's mark is that of its last task, the one a click on the chat
+    opens (``updateHistoryGroupLastTask`` in ``main.js``): the list then
+    names the task that runs as the chat's last.  The list is one the
+    daemon has been asked for with that task on record, so the page has
+    ``PAGE_MS``; a phone keeps it in its closed drawer.
+    """
+    chat = page.locator("#history-list .history-chat-header", has_text=title)
+    expect(chat.locator(".history-chat-status.sidebar-item-running")).to_have_count(
+        1, timeout=PAGE_MS,
     )
 
 
@@ -521,6 +547,15 @@ def test_tab_already_in_the_background_spins_from_its_status(
     The task is started in the chat from the daemon's other window, which shows that chat
     since a first task ran in it; that first task has ended well, and its helper's tab
     keeps the strip displayed.  A stop is pressed in the other window too.
+
+    A click on the chat in the CHATS list opens the chat's last task as the list knows it,
+    and a task that the tab does not show is replayed into it, its verdict with it.  The
+    daemon's first ``status running:true`` comes before the task is on record, and a phone
+    asks for the list only as its drawer opens: a list asked for that early ends in the
+    FIRST task, whose tick the click made after the terminal event, with the line stopped,
+    would put in the place of the second task's verdict.  The chat is therefore picked
+    once the daemon has named the task (``task_settings``), and the line stops once the
+    list marks the chat as running.
     """
     model_url, model = held_runs
     home = _home_with_commands(tmp_path)
@@ -545,12 +580,14 @@ def test_tab_already_in_the_background_spins_from_its_status(
         assert not _running(page, viewer_id)
         _assert_idle(_header(page, viewer_id))
 
+        _passed_frame(page, line, functools.partial(_names_task_of, worker_id))
         show_chat(page, _TASKS[how], worker_id)
         _assert_spinning(_shown_header(page, worker_id))
         viewer_id = open_new_chat(page)
         assert _running(page, worker_id)
         _assert_idle(_header(page, viewer_id))
 
+        _listed_as_running(page, _TASKS[how])
         line.stop_behind(functools.partial(_is_terminal, worker_id))
         _end(how, model, home, other)
         _terminal_event(page, line, worker_id, how)

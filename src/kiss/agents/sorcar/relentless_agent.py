@@ -2121,7 +2121,7 @@ class RelentlessAgent(Base):
                 executor :class:`KISSAgent` (see
                 :meth:`kiss.core.kiss_agent.KISSAgent.run`): called after
                 every model reply with an :class:`~kiss.core.llm_reply.LLMReply`
-                (text, tool calls, token usage); ``ALLOW`` goes on,
+                (text, tool calls, token usage, model); ``ALLOW`` goes on,
                 ``end_run(result)`` ends the run.  Defaults to None (no hook).
             compaction: Whether the run's sessions compact their context
                 (see :meth:`kiss.core.kiss_agent.KISSAgent.run`): every

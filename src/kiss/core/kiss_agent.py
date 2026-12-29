@@ -1308,7 +1308,8 @@ class KISSAgent(Base):
                 every billed model call of the agentic loop with an
                 :class:`~kiss.core.llm_reply.LLMReply` (the reply's text,
                 its tool calls, its token usage and cost, the agent's
-                totals), before any tool call of the reply runs; a tool
+                totals, the model that produced it), before any tool
+                call of the reply runs; a tool
                 Codex ran natively during the turn has run already. It
                 returns a :class:`~kiss.core.tool_verdict.Verdict`:
                 ``ALLOW`` lets the reply be acted on, any other verdict
@@ -2226,6 +2227,7 @@ class KISSAgent(Base):
                     self.step_count,
                     self.budget_used,
                     self.total_tokens_used,
+                    self.model_name,
                 )
             )
             if ended is None and not verdict.allowed:

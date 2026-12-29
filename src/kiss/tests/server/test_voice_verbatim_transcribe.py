@@ -7,7 +7,8 @@
 ``transcribe_pcm`` asks the speech-to-text for the words as they were
 said, never for a translation, with the product's name spelled as it
 is; of a recording that begins with the wake word it asks for that word
-in Latin letters instead.  ``raise_failure`` raises when
+in Latin letters instead, and beside that for a second transcript as
+of any other recording.  ``raise_failure`` raises when
 the model does not answer, so that a caller that keeps a record of what
 was said can tell silence from a provider that is down.
 
@@ -27,7 +28,11 @@ import pytest
 from kiss.core import config as config_module
 from kiss.server import speech
 from kiss.tests.agents.sorcar.local_model_server import ScriptedHandler, serve, text_body
-from kiss.tests.server.test_voice_dual_check import _tone_pcm
+from kiss.tests.server.test_voice_dual_check import (
+    _asked,
+    _second_transcripts_ended,
+    _tone_pcm,
+)
 
 NO_WORDS: dict[str, Any] = {"text": "", "language": None}
 """What ``transcribe_pcm`` returns for sound that holds no words."""
@@ -58,13 +63,6 @@ def tone() -> bytes:
     return _tone_pcm(1.0, 20000)
 
 
-def asked(request: dict[str, Any]) -> str:
-    """Return what the model was asked to do with the sound of *request*."""
-    sound, words = next(m for m in request["messages"] if m["role"] == "user")["content"]
-    assert sound["type"] == "input_audio"
-    return str(words["text"])
-
-
 @pytest.fixture
 def requests(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, Any]]]:
     """Serve a model that hears French, as the transcription model; yield what it is asked."""
@@ -85,12 +83,17 @@ def test_the_words_are_asked_for_as_they_were_said(requests: list[dict[str, Any]
         "text": "Nous livrons vendredi.", "language": "fr",
     }
     # French that does not begin with the wake word is no command.
-    assert speech.transcribe_pcm(tone(), expect_wake_prefix=True) == NO_WORDS
-    as_said, after_the_wake_word = (asked(request) for request in requests)
+    heard = speech.transcribe_pcm(tone(), expect_wake_prefix=True)
+    _second_transcripts_ended()
+    assert heard == NO_WORDS
+    as_said, *after_the_wake_word = (_asked(request) for request in requests)
     assert as_said == speech.TRANSCRIPTION_USER_PROMPT + speech.PRODUCT_NAME_PROMPT
     assert "Never translate" in as_said and speech.WAKE_PHRASE not in as_said
-    assert after_the_wake_word == speech.TRANSCRIPTION_USER_PROMPT + speech.WAKE_WORD_PROMPT
-    assert speech.WAKE_PHRASE in after_the_wake_word
+    told_of_it = speech.TRANSCRIPTION_USER_PROMPT + speech.WAKE_WORD_PROMPT
+    assert speech.WAKE_PHRASE in told_of_it
+    # The recording's second transcript is asked for as the words above were; it
+    # is not made when the recording is decided before its turn has come.
+    assert sorted(after_the_wake_word) in ([told_of_it], sorted([as_said, told_of_it]))
 
 
 def test_a_model_that_does_not_answer_is_raised_to_the_caller_that_asks(

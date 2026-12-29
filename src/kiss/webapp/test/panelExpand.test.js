@@ -7,9 +7,10 @@
 // on a small page of their own: a drawer that is slid away with two
 // panels in it, a panel beside it that takes the place of the right
 // sidebar while it fills the window (as the chat view does), and two
-// sub panels of that sidebar, one with a tab strip, for the rules the
-// file follows the app with.  The real page's panels are in
-// test/panelExpandPage.test.js.
+// sub panels of that sidebar, one with a tab strip under its search
+// row and one that is a card in the sidebar and has a search row only
+// while it fills the window, for the rules the file follows the app
+// with.  The real page's panels are in test/panelExpandPage.test.js.
 //
 // jsdom lays nothing out, so the tests check what the file does (the
 // classes, the button, the events, the scroll offsets and the focus);
@@ -47,11 +48,14 @@ const PAGE = `<!DOCTYPE html>
   </div>
   <div id="other" aria-label="Other"><input id="other-input"></div>
   <div id="meta-panel">
-    <section class="meta-section" id="machines">
-      <div class="meta-section-hdr"><button class="meta-section-toggle"><span> Machines </span></button></div>
+    <section class="meta-section" id="machines" aria-label="Machines">
+      <div class="meta-section-top" id="machines-row" hidden><input></div>
+      <div class="meta-section-body">
+        <div class="recommendation-tools"><button type="button" id="machines-fold">Fold</button></div>
+      </div>
     </section>
     <section class="meta-section" id="named" aria-label="Skills">
-      <div class="meta-section-hdr"><button class="meta-section-toggle"><span>Other words</span></button></div>
+      <div class="meta-section-top" id="named-row"><input></div>
       <div id="tabs" role="tablist">
         <button type="button" role="tab" aria-controls="pane-one">One</button>
         <button type="button" role="tab" aria-controls="pane-two">Two</button>
@@ -59,7 +63,7 @@ const PAGE = `<!DOCTYPE html>
       </div>
       <div id="pane-one" role="tabpanel">
         <p id="in-one">One</p>
-        <div class="meta-section-hdr" id="inner-row"></div>
+        <div class="meta-section-top" id="inner-row"></div>
       </div>
       <div id="pane-two" role="tabpanel" hidden>Two</div>
     </section>
@@ -663,20 +667,53 @@ async function testWatchFollowsThePage() {
 }
 
 // The app's own rules: a sub panel of the right sidebar is named by
-// its label, or by the words of its header, and has its button in
-// its own header row, not in a row of that class further in.
+// its label and has its button at the end of the row of its search
+// box, after the box, not in a row of that class further in.  One
+// that is a card in the sidebar (the Recommendations) has it in the
+// group of buttons over the card's corner, after the button that
+// folds the card, and at the end of its search row while it fills the
+// window: the button is in its other row, with the keyboard it had,
+// as soon as the panel has taken the window or given it back.
 function testAppRulesNameTheSidebarPanels() {
-  const {doc} = makePage();
-  const machines = doc.querySelector(
-    '#machines .meta-section-hdr',
-  ).lastElementChild;
-  const named = doc.querySelector(
-    '#named > .meta-section-hdr',
-  ).lastElementChild;
-  assert.strictEqual(machines.getAttribute('aria-label'), 'Expand Machines');
+  const {doc, PE} = makePage();
+  const named = doc.getElementById('named-row').lastElementChild;
   assert.strictEqual(named.getAttribute('aria-label'), 'Expand Skills');
   assert.strictEqual(doc.getElementById('inner-row').childElementCount, 0);
+  assert.strictEqual(named.previousElementSibling.tagName, 'INPUT');
   assert.strictEqual(doc.querySelectorAll('#named .kiss-expand-btn').length, 1);
+
+  const machines = doc.getElementById('machines');
+  const row = doc.getElementById('machines-row');
+  const tools = machines.querySelector('.recommendation-tools');
+  const button = machines.querySelector('.kiss-expand-btn');
+  /**
+   * Where the button is: the class of its row, what stands before it
+   * there (its id, else its tag) and whether the button ends the row.
+   */
+  const place = () => [
+    button.parentElement.className,
+    button.previousElementSibling.id || button.previousElementSibling.tagName,
+    button === button.parentElement.lastElementChild,
+  ];
+  assert.strictEqual(button.getAttribute('aria-label'), 'Expand Machines');
+  assert.deepStrictEqual(place(), ['recommendation-tools', 'machines-fold', true]);
+  // The page shows the search row when it hears that the panel has
+  // the window, as main.js does.
+  doc.addEventListener('kiss-panel-expand', e => {
+    row.hidden = !e.detail.expanded;
+  });
+  button.focus();
+  button.click();
+  assert.strictEqual(PE.expanded(), machines);
+  assert.deepStrictEqual(place(), ['meta-section-top', 'INPUT', true]);
+  assert.strictEqual(tools.childElementCount, 1, 'the fold button stays');
+  assert.strictEqual(doc.activeElement, button, 'the keyboard is moved along');
+  button.click();
+  assert.strictEqual(PE.expanded(), null);
+  assert.deepStrictEqual(place(), ['recommendation-tools', 'machines-fold', true]);
+  assert.strictEqual(row.childElementCount, 1, 'the search row has its box');
+  assert.strictEqual(doc.activeElement, button);
+  assert.strictEqual(machines.querySelectorAll('.kiss-expand-btn').length, 1);
 }
 
 async function runTests() {

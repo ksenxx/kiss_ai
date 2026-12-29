@@ -317,12 +317,12 @@ function explorerPage(before) {
 }
 
 /** A drop in the chat leaves Explorer open without opening a file tab. */
-function assertOnlyExplorerTab(win) {
-  const view = byId(win, 'explorer-app').closest('.kapp-tab-view');
-  assert.deepStrictEqual(
-    all(win, '.chat-tab.content-tab').map(tab => tab.dataset.tabId),
-    [view.dataset.tabId],
-    'Explorer is the only content tab',
+function assertNoTabOpens(win) {
+  assert.ok(!byId(win, 'explorer-app').hidden, 'Explorer stays open');
+  assert.strictEqual(
+    all(win, '.chat-tab.content-tab').length,
+    0,
+    'no tab opens',
   );
 }
 
@@ -729,7 +729,7 @@ async function main() {
     assert.deepStrictEqual(chips(win), [
       {name: 'b.png', title: WD + '/b.png', pending: false, error: false},
     ]);
-    assertOnlyExplorerTab(win);
+    assertNoTabOpens(win);
     typeInto(win, inp, 'crop this picture');
     click(win, byId(win, 'send-btn'));
     await waitFor(() => ofType(posted, 'submit').length, 'the message is sent');
@@ -815,7 +815,7 @@ async function main() {
       pending: false,
       error: false,
     });
-    assertOnlyExplorerTab(win);
+    assertNoTabOpens(win);
     assert.deepStrictEqual(errors, []);
   });
 

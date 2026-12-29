@@ -83,6 +83,12 @@ pytestmark = posix_only("the tunnel clients of these tests are shell scripts")
 
 PASSWORD = "Correct-Horse-Battery-1"
 
+NOT_SAVED = (
+    "The free Cloudflare tunnel was not turned on: the remote password could not "
+    "be saved, or was changed meanwhile. Check the password and try again."
+)
+"""What a daemon says of the free tunnel chosen for another remote password than the stored one."""
+
 RELAY_CLIENT = """\
 echo "$$" >> "$0.pids"
 printf '%s\\n' "$@" > "$0.args"
@@ -1012,6 +1018,85 @@ def test_set_mode_needs_a_sign_in_and_the_named_tunnel_its_token(
     assert set_mode(named, "env-tok", "env.test") == ""
 
 
+def test_the_free_tunnel_takes_the_password_alone_once_its_owner_says_so(
+    kiss_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Signed out, one mode can be chosen: the free tunnel, on the remote password alone."""
+    set_mode, password_only = tunnel_backends.set_mode, tunnel_backends.password_only
+    said = "tunnel_password_only"
+
+    def told() -> tuple[bool, bool]:
+        """What the daemon's gate and the Settings sheet are told of the choice."""
+        return password_only(), tunnel_backends.settings_status()["passwordOnly"]
+
+    assert told() == (False, False) and said not in load_config()
+    # The free tunnel alone is to be had so: no other mode is stored for the asking.
+    for mode in ("cloudflare-named", "tailscale", "kiss-relay"):
+        assert set_mode(mode, "CF-1", password_only=True) == (
+            "Only the free Cloudflare tunnel runs without a sign-in."
+        ), mode
+    assert told() == (False, False) and "tunnel_provider" not in load_config()
+    assert set_mode("cloudflare", password_only=True) == ""
+    assert (load_config()["tunnel_provider"], load_config()[said]) == ("cloudflare", True)
+    assert told() == (True, True)
+    # The choice can be repeated, and is no sign-in: every other mode still takes one.
+    assert set_mode("cloudflare") == set_mode("cloudflare", password_only=True) == ""
+    for mode in ("cloudflare-named", "kiss-relay"):
+        assert set_mode(mode, "CF-1") == "Sign in first.", mode
+    assert told() == (True, True)
+    # A mode that the environment names is not replaced, so the choice is not in force.
+    monkeypatch.setenv("KISS_TUNNEL_PROVIDER", "kiss-relay")
+    assert told() == (False, False)
+    assert set_mode("cloudflare", password_only=True) == (
+        "The KISS_TUNNEL_PROVIDER environment variable sets the tunneling mode."
+    )
+    monkeypatch.delenv("KISS_TUNNEL_PROVIDER")
+
+    # Signed in, the account is what publishes the machine: the sheet is told of no choice.
+    sign_in(kiss_home)
+    assert told() == (True, False)
+    # Another mode is stored: the choice is gone, and does not come back with the free tunnel.
+    assert set_mode("cloudflare-named", "CF-1") == "" and load_config()[said] is False
+    assert set_mode("cloudflare") == "" and told() == (False, False)
+    # A sign-out takes the choice back with the sign-in.
+    assert set_mode("cloudflare", password_only=True) == "" and password_only()
+    tunnel_backends.logout()
+    assert told() == (False, False) and load_config()[said] is False
+    assert set_mode("cloudflare") == "Sign in first."
+    # The free tunnel that the environment names is the owner's to choose all the same.
+    monkeypatch.setenv("KISS_TUNNEL_PROVIDER", "cloudflare")
+    assert set_mode("cloudflare", password_only=True) == "" and told() == (True, True)
+
+
+def test_the_free_tunnel_is_chosen_for_the_remote_password_that_is_stored(kiss_home: Path) -> None:
+    """The choice names the remote password the machine is to be reached with: it takes no other.
+
+    The Settings sheet saves the password in its box and then asks for the
+    tunnel.  A save that failed (the settings could not be written, a
+    registered machine did not answer in time) leaves the password stored
+    before, or none: turned on all the same, the tunnel was reached with
+    that one while the sheet showed the one typed.
+    """
+    set_mode, password_only = tunnel_backends.set_mode, tunnel_backends.password_only
+    said, not_saved = "tunnel_password_only", NOT_SAVED
+    for stored in ("pw-old", ""):
+        save_config({"remote_password": stored})
+        assert set_mode("cloudflare", password_only=True, remote_password="pw-new") == not_saved
+        assert not password_only() and said not in load_config(), stored
+        assert "tunnel_provider" not in load_config(), stored
+    save_config({"remote_password": "pw-new"})
+    assert set_mode("cloudflare", password_only=True, remote_password="pw-new") == ""
+    assert password_only() and load_config()[said] is True
+    # The choice stands until it is taken back: a later one for a password that is not the
+    # stored one changes nothing of it.
+    assert set_mode("cloudflare", password_only=True, remote_password="pw-other") == not_saved
+    assert password_only()
+    # A mode picked from the list names no password, and none is asked of it.
+    sign_in(kiss_home)
+    assert set_mode("cloudflare", remote_password="pw-other") == ""
+    assert set_mode("cloudflare-named", "CF-1", remote_password="pw-other") == ""
+
+
 def test_sign_in_asks_for_this_machines_name_and_keeps_the_mode(
     bin_dir: Path, kiss_home: Path
 ) -> None:
@@ -1680,7 +1765,9 @@ class TestServerWithRelayTunnel(IsolatedAsyncioTestCase):
         await self._tick_until(lambda: _advertised(self.url_file) is None)
         self.assertFalse(pid_alive(_pids(self.client)[0]))
         self.assertIn("nobody is signed in (Settings > \"Access my machine", self.caplog.text)
-        self.assertIn("Okta); stopping the kiss-relay tunnel", self.caplog.text)
+        self.assertIn(
+            "with the remote password); stopping the kiss-relay tunnel", self.caplog.text
+        )
         await self.server._check_and_restart_tunnel()  # nor does a later tick start one
         self.assertEqual(len(_pids(self.client)), 1)
         sign_in(web_server.machine_home())  # signed in again, the next tick starts the tunnel
@@ -1906,6 +1993,15 @@ time.sleep(300)
 """A ``cloudflared`` whose tunnel is up at once: a quick one as :data:`QUICK_URL`, a named
 one (``run --token``) as registered.  It records its arguments in ``cloudflared.args``."""
 
+EVERY_RUN = """\
+import sys
+from pathlib import Path
+with Path(sys.argv[0]).with_name("cloudflared.runs").open("a") as runs:
+    runs.write(" ".join(sys.argv[1:]) + "\\n")
+"""
+"""What a ``cloudflared`` does first to keep every run, not the last: a line of
+``cloudflared.runs`` with the run's arguments."""
+
 SLOW_TUNNEL = """\
 import sys, time
 from pathlib import Path
@@ -2011,7 +2107,7 @@ async def _remote_urls(ws: Any, url: str) -> list[dict[str, Any]]:
 
 
 async def _ask_for_switch(
-    ws: Any, url: str, command: str, /, **fields: str
+    ws: Any, url: str, command: str, /, **fields: Any
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Send *command*, which replaces the tunnel; return its reply and the ``remote_url`` frames.
 
@@ -2086,7 +2182,12 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         save_config({"remote_password": PASSWORD})
 
     def _server(self, use_tunnel: bool = True) -> RemoteAccessServer:
-        """A server on the settings as they are, not started yet; stopped when the test ends."""
+        """A server on the settings as they are, not started yet; stopped when the test ends.
+
+        Built as ``kiss-web`` builds its own: with the named tunnel and
+        the provider that the settings name at that moment.
+        """
+        token, url = web_server._resolve_tunnel_settings()
         self.server = self.SERVER(
             host="127.0.0.1",
             port=0,  # the bound port is recorded at the start: none is given up before it
@@ -2096,6 +2197,8 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
             local_endpoint_file=self.tmp_path / "local-endpoint.json",
             ntfy_base_url=unroutable_base_url(),
             scheduler=False,
+            tunnel_token=token,
+            tunnel_url=url,
             tunnel_backend=web_server._configured_tunnel_backend(),
         )
         self.addAsyncCleanup(self.server.stop_async)
@@ -2245,13 +2348,110 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         await self.server._check_and_restart_tunnel()
         self.assertIsNotNone(cloudflared.poll(), "cloudflared was left running")
         self.assertIsNone(_advertised(self.url_file))
-        self.assertIn("Okta); terminating the live cloudflared tunnel", self.caplog.text)
+        self.assertIn(
+            "with the remote password); terminating the live cloudflared tunnel", self.caplog.text
+        )
         status = await _ask(page, "getTunnelStatus")
         self.assertEqual((status["url"], status["signInRequired"]), ("", True))
         await self.server._check_and_restart_tunnel()  # nor does a later tick start one
         self.assertIsNone(self.server._tunnel_proc)
         sign_in(self.home)
         await self.server._check_and_restart_tunnel()
+        self.assertEqual(_advertised(self.url_file), QUICK_URL)
+
+    async def test_free_tunnel_runs_on_the_password_alone_once_its_owner_chooses_it(self) -> None:
+        """Signed out, the owner's choice starts the free tunnel; taking it back stops it."""
+
+        async def tick() -> None:
+            """A watchdog tick, once the check that a command asked for has ended.
+
+            The daemon runs one check at a time; a tick made by hand must not overlap it.
+            """
+            asked = self.server._tunnel_check_task
+            if asked is not None:
+                await asked
+            await self.server._check_and_restart_tunnel()
+
+        page = await self._start()
+        status = await _ask(page, "getTunnelStatus")
+        self.assertEqual(
+            (status["url"], status["signInRequired"], status["passwordOnly"]), ("", True, False)
+        )
+        self.assertIsNone(self.server._tunnel_proc)
+        # The choice, as the sheet's button makes it: it names the free tunnel.
+        status, _ = await _ask_for_switch(
+            page, QUICK_URL, "setTunnelMode", mode="cloudflare", passwordOnly=True
+        )
+        self.assertEqual(
+            (status["mode"], status.get("error"), status["signInRequired"], status["passwordOnly"]),
+            ("cloudflare", None, True, True),
+        )
+        self.assertEqual(_advertised(self.url_file), QUICK_URL)
+        cloudflared = self.server._tunnel_proc
+        assert cloudflared is not None
+        await tick()  # it leaves the tunnel running
+        self.assertIsNone(cloudflared.poll())
+        status = await _ask(page, "getTunnelStatus")
+        self.assertEqual((status["url"], status["account"]), (QUICK_URL, ""))
+        # No other mode is to be had without a sign-in, and a refusal changes nothing.
+        status = await _ask(page, "setTunnelMode", mode="tailscale")
+        self.assertEqual((status["error"], status["passwordOnly"]), ("Sign in first.", True))
+        status = await _ask(page, "setTunnelMode", mode="kiss-relay", passwordOnly=True)
+        self.assertEqual(
+            status["error"], "Only the free Cloudflare tunnel runs without a sign-in."
+        )
+        # Not a true ``passwordOnly``: the mode is asked for as by anybody who is signed out.
+        status = await _ask(page, "setTunnelMode", mode="kiss-relay", passwordOnly="yes")
+        self.assertEqual(status["error"], "Sign in first.")
+        self.assertIsNone(cloudflared.poll())
+        self.assertEqual(_advertised(self.url_file), QUICK_URL)
+
+        # "Stop", the sheet's sign-out: the choice is taken back, and the tunnel with it.
+        # Nobody was signed in, so the machine keeps the owner it had, none: no page is
+        # told of another, and the answer is all there is (not ``_signed_out``).
+        status = await _ask(page, "tunnelLogout")
+        self.assertEqual(
+            (status["url"], status["signInRequired"], status["passwordOnly"]), ("", True, False)
+        )
+        self.assertNotIn("error", status)
+        await asyncio.to_thread(_wait_until, lambda: _advertised(self.url_file) is None)
+        self.assertIsNotNone(await asyncio.to_thread(cloudflared.wait, 10))
+        self.assertEqual(load_config()["remote_password"], PASSWORD)
+        await tick()  # nor does a later one start a tunnel
+        self.assertIsNone(self.server._tunnel_proc)
+
+        # The sheet's button names the password in its box, which it saved first.  A save
+        # that failed left another one stored: the tunnel is not turned on to be reached
+        # with that one, and is with the one that is stored.
+        chosen = {"mode": "cloudflare", "passwordOnly": True}
+        status = await _ask(page, "setTunnelMode", **chosen, remotePassword="typed, not saved")
+        self.assertEqual(status["error"], NOT_SAVED)
+        self.assertEqual((status["url"], status["passwordOnly"]), ("", False))
+        self.assertIs(load_config()["tunnel_password_only"], False)
+        await tick()
+        self.assertIsNone(self.server._tunnel_proc)
+        status, _ = await _ask_for_switch(
+            page, QUICK_URL, "setTunnelMode", **chosen, remotePassword=PASSWORD
+        )
+        self.assertEqual((status.get("error"), status["passwordOnly"]), (None, True))
+        self.assertEqual(_advertised(self.url_file), QUICK_URL)
+        cloudflared = self.server._tunnel_proc
+        assert cloudflared is not None
+        status = await _ask(page, "tunnelLogout")
+        self.assertEqual((status["url"], status["passwordOnly"]), ("", False))
+        await asyncio.to_thread(_wait_until, lambda: _advertised(self.url_file) is None)
+        self.assertIsNotNone(await asyncio.to_thread(cloudflared.wait, 10))
+        await tick()
+        self.assertIsNone(self.server._tunnel_proc)
+
+        # Without a remote password the choice runs no tunnel, and does once there is one.
+        save_config({"remote_password": ""})
+        status = await _ask(page, "setTunnelMode", mode="cloudflare", passwordOnly=True)
+        self.assertEqual((status.get("error"), status["passwordOnly"]), (None, True))
+        await tick()
+        self.assertIsNone(self.server._tunnel_proc)
+        save_config({"remote_password": PASSWORD})
+        await tick()
         self.assertEqual(_advertised(self.url_file), QUICK_URL)
 
     async def test_sign_in_starts_the_tunnel_and_sign_out_stops_it(self) -> None:
@@ -2268,7 +2468,9 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         self.assertIsNotNone(await asyncio.to_thread(orphan.wait, 10))
         self.assertIn(
             'nobody is signed in (Settings > "Access my machine from the Internet" signs in'
-            " with Google or Okta); refusing to start the tunnel",
+            " with Google or Okta, or turns the free Cloudflare tunnel on with the remote"
+            " password); refusing to start the tunnel.  The machine is reachable on this"
+            " network only until one or the other is done.",
             self.caplog.text,
         )
         status = await _ask(page, "setTunnelMode", mode="tailscale")
@@ -2600,6 +2802,54 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         status = await _ask(await self._page(), "getTunnelStatus")
         self.assertEqual((status["login"], status["loginError"]), ("", ""))
 
+    async def test_browser_turns_the_free_tunnel_on_with_the_password_and_stops_it(self) -> None:
+        """Chromium on the sheet of a machine nobody is signed in on: the ask, the tunnel, Stop."""
+        await self._server().start_async()
+        ask, use, running = "#tunnel-ask-note", "#tunnel-free-use", "#tunnel-free-on"
+        sign_ins = ("#tunnel-login-google", "#tunnel-login-okta")
+        async with sign_in_card_page.open_page(f"http://127.0.0.1:{self.server.port}/") as page:
+            await page.click("#settings-row")
+            # The sheet asks for a sign-in or for the free tunnel, with the machine's
+            # password in its box, and offers no mode to nobody.
+            await expect(page.locator(ask)).to_contain_text(
+                "Sign in to the KISS tunnel server with Google or Okta, or set the remote password"
+            )
+            for button in (*sign_ins, use):
+                await expect(page.locator(button)).to_be_visible()
+            await expect(page.locator("#cfg-remote-password")).to_have_value(PASSWORD)
+            for absent in ("#cfg-tunnel-mode", running, "#tunnel-sign-in-note"):
+                await expect(page.locator(absent)).to_be_hidden()
+            self.assertIsNone(_advertised(self.url_file))
+
+            # The button turns the free tunnel on: the sheet says what the machine is
+            # reached with, and the sign-in stays on offer.  (The address of a quick
+            # tunnel changes with every start: the sheet names the page it is posted
+            # on, with or without a tunnel, so the daemon is asked for the address.)
+            await page.click(use)
+            await expect(page.locator(running)).to_have_text(
+                "Free Cloudflare tunnel, reached with the remote password"
+            )
+            for button in (*sign_ins, "#tunnel-free-stop"):
+                await expect(page.locator(button)).to_be_visible()
+            for absent in (ask, use, "#cfg-tunnel-mode"):
+                await expect(page.locator(absent)).to_be_hidden()
+            await asyncio.to_thread(
+                _wait_until, lambda: _advertised(self.url_file) == QUICK_URL
+            )
+            self.assertIs(load_config()["tunnel_password_only"], True)
+
+            # Stop takes the choice back: the tunnel goes, and the sheet asks again.
+            await page.click("#tunnel-free-stop")
+            await expect(page.locator(ask)).to_be_visible()
+            await expect(page.locator(use)).to_be_enabled()
+            await expect(page.locator(running)).to_be_hidden()
+            await asyncio.to_thread(_wait_until, lambda: _advertised(self.url_file) is None)
+        self.assertIs(load_config()["tunnel_password_only"], False)
+        status = await _ask(await self._page(), "getTunnelStatus")
+        self.assertEqual(
+            (status["url"], status["signInRequired"], status["passwordOnly"]), ("", True, False)
+        )
+
     async def test_client_of_a_sign_in_comes_from_the_server_in_force_alone(self) -> None:
         """A page's server address is where the client signs in, never where it is fetched from.
 
@@ -2711,6 +2961,45 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         status = await _ask(page, "tunnelLogout")
         self.assertTrue(status["error"].startswith("Could not sign out: "), status)
         self.assertEqual((status["account"], status["url"]), ("jane@example.test", QUICK_URL))
+
+    async def test_free_tunnel_is_not_turned_on_for_a_password_that_could_not_be_saved(
+        self,
+    ) -> None:
+        """The two commands of the sheet's button, when the daemon cannot make the first.
+
+        The button saves the remote password in its box and asks for the free tunnel, to
+        be reached with it.  The settings could not be written for a moment (a lock held
+        too long, a full disk), and can be again when the tunnel is asked for: the
+        password stored before is the one in force, and the tunnel is not turned on to
+        be reached with that one while the sheet shows the one typed.  The same two
+        commands turn it on once the save is made.
+        """
+        if is_root():
+            self.skipTest("root writes to a directory without write permission")
+        page = await self._start()
+        save = {"type": "saveConfig", "config": {"remote_password": "typed-in-the-box"}}
+        chosen = {"mode": "cloudflare", "passwordOnly": True, "remotePassword": "typed-in-the-box"}
+        self.home.chmod(0o500)
+        self.addCleanup(self.home.chmod, 0o700)
+        await page.send(json.dumps(save))
+        refused = await _frame(page, "error")
+        self.assertTrue(refused["text"].startswith("Could not save the settings: "), refused)
+        self.home.chmod(0o700)
+        status = await _ask(page, "setTunnelMode", **chosen)
+        self.assertEqual(status["error"], NOT_SAVED)
+        self.assertEqual((status["url"], status["passwordOnly"]), ("", False))
+        self.assertEqual(load_config()["remote_password"], PASSWORD)
+        self.assertNotIn("tunnel_password_only", load_config())
+        await self.server._check_and_restart_tunnel()
+        self.assertIsNone(self.server._tunnel_proc)
+        self.assertIsNone(_advertised(self.url_file))
+
+        await page.send(json.dumps(save))
+        stored = await _frame(page, "configData")
+        self.assertEqual(stored["config"]["remote_password"], "typed-in-the-box")
+        status, _ = await _ask_for_switch(page, QUICK_URL, "setTunnelMode", **chosen)
+        self.assertEqual((status.get("error"), status["passwordOnly"]), (None, True))
+        self.assertEqual(_advertised(self.url_file), QUICK_URL)
 
     async def test_mode_picked_during_a_tunnel_check_is_switched_to_as_it_ends(self) -> None:
         """A switch asked for while the watchdog restarts the tunnel follows in that check."""
@@ -2835,6 +3124,43 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
             [(reply["generation"], reply["error"]) for reply in refused], [(1, locked), (2, locked)]
         )
 
+    async def test_stop_sent_right_after_the_free_tunnel_was_chosen_is_the_one_kept(self) -> None:
+        """A "Stop" that follows the choice of the free tunnel waits for it: no tunnel runs on.
+
+        The choice is held (a :class:`Pause` hook) as it starts, and
+        the page stops the tunnel: the stop waits for the choice, while
+        a status asked meanwhile is answered.  Queued apart from the
+        mode picks, the stop was taken first, and the choice held was
+        stored after it: the tunnel its owner had stopped ran on, for
+        anybody who knew the remote password.
+        """
+        page = await self._start()
+        choice = {"type": "setTunnelMode", "mode": "cloudflare", "passwordOnly": True}
+        replies: list[dict[str, Any]] = []
+        with Pause(self.SERVER._set_tunnel_mode.__code__, any_call) as chosen:
+            await page.send(json.dumps({**choice, "generation": 1}))
+            self.assertTrue(await asyncio.to_thread(chosen.paused.wait, 30))
+            await page.send(json.dumps({"type": "tunnelLogout", "generation": 2}))
+            await page.send(json.dumps({"type": "getTunnelStatus", "generation": 3}))
+            while not replies or replies[-1]["generation"] != 3:
+                replies.append(await _frame(page, "tunnelStatus"))
+            chosen.release()
+            while len(replies) < 3:
+                replies.append(await _frame(page, "tunnelStatus"))
+        self.assertEqual(
+            [(reply["generation"], reply["passwordOnly"]) for reply in replies],
+            [(3, False), (1, True), (2, False)],
+        )
+        asked = self.server._tunnel_check_task  # the check the choice and the stop asked for
+        if asked is not None:
+            await asked
+        await self.server._check_and_restart_tunnel()  # nor does a later tick start a tunnel
+        self.assertIsNone(self.server._tunnel_proc)
+        self.assertIsNone(_advertised(self.url_file))
+        self.assertIs(load_config()["tunnel_password_only"], False)
+        status = await _ask(page, "getTunnelStatus")
+        self.assertEqual((status["url"], status["passwordOnly"]), ("", False))
+
     async def test_mode_picked_while_the_first_tunnel_starts_is_the_one_advertised(self) -> None:
         """The tunnel a starting daemon brought up after another mode was picked is told nobody."""
         sign_in(self.home)
@@ -2849,6 +3175,119 @@ class TestTunnelSettings(IsolatedAsyncioTestCase):
         self.assertNotIn("https://slow.trycloudflare.com", [frame["url"] for frame in await told])
         await starting
         self.assertEqual(_advertised(self.url_file), FUNNEL_URL)
+
+    async def _waits_for_a_password(self) -> tuple[asyncio.Task[None], Any]:
+        """Start a server that is set up for a tunnel of the user's own and has no password.
+
+        Nobody is signed in.  Every ``cloudflared`` it runs from here
+        on is a line of ``cloudflared.runs`` (:data:`EVERY_RUN`).
+
+        Returns:
+            The start, which waits for a remote password, and a page of the server.
+        """
+        save_config({
+            "remote_password": "", "tunnel_token": "CF-TOKEN-1",
+            "tunnel_url": "https://mybox.example.test",
+        })
+        install_fake_cloudflared(self.bin_dir, EVERY_RUN + QUICK_TUNNEL)
+        starting = asyncio.create_task(self._server().start_async())
+        self.assertEqual(self.server.tunnel_token, "CF-TOKEN-1")
+        # Written once the server listens, right before it waits for the password.
+        endpoint = self.tmp_path / "local-endpoint.json"
+        await asyncio.to_thread(_wait_until, endpoint.exists)
+        return starting, await self._page()
+
+    async def _tunnels_run(self) -> list[bool]:
+        """Wait for the tunnel check that was asked for; return the tunnels that were run.
+
+        One entry for each ``cloudflared`` in the order they were
+        started: whether it ran the user's own tunnel (``--token``), not
+        the free one, which is up by now.
+        """
+        check = self.server._tunnel_check_task
+        if check is not None:
+            await check
+        self.assertEqual(_advertised(self.url_file), QUICK_URL)
+        runs = (self.bin_dir / "cloudflared.runs").read_text().splitlines()
+        return ["--token" in run.split() for run in runs]
+
+    async def test_free_tunnel_chosen_while_a_starting_daemon_waits_is_the_one_it_starts(
+        self,
+    ) -> None:
+        """The first tunnel of a daemon is the one the settings name when it starts it.
+
+        The daemon waits for a remote password.  Meanwhile its owner
+        turns the free tunnel on with the remote password, and types
+        one.  The daemon had read the token of the user's own tunnel
+        when it was built, and ran that tunnel first, for nobody, until
+        the switch that the choice asked for replaced it.
+        """
+        starting, page = await self._waits_for_a_password()
+        status = await _ask(page, "setTunnelMode", mode="cloudflare", passwordOnly=True)
+        self.assertEqual(
+            (status["mode"], status["passwordOnly"], status.get("error")),
+            ("cloudflare", True, None),
+        )
+        self.assertFalse(starting.done(), "the start did not wait for a remote password")
+        save_config({"remote_password": PASSWORD})
+        await starting
+        self.assertEqual(await self._tunnels_run(), [False])
+        self.assertIsNone(self.server.tunnel_token)
+
+    async def test_free_tunnel_chosen_as_a_starting_daemon_gets_its_password_runs_alone(
+        self,
+    ) -> None:
+        """Nor is the user's own tunnel run for nobody when the choice is not yet followed up.
+
+        The choice is stored, and the thread that stored it is held (a
+        :class:`Pause` hook) before it asks for the switch.  The
+        password comes now: the daemon finds the choice of the free
+        tunnel in the settings, which is what lets it run a tunnel
+        for nobody, and holds the token of another one.  It started
+        that one.
+        """
+        starting, page = await self._waits_for_a_password()
+        choice = {"type": "setTunnelMode", "mode": "cloudflare", "passwordOnly": True}
+        with Pause(self.SERVER._switch_tunnel_from_thread.__code__, any_call) as asking:
+            await page.send(json.dumps(choice))
+            self.assertTrue(await asyncio.to_thread(asking.paused.wait, 30))
+            self.assertIs(load_config()["tunnel_password_only"], True)
+            self.assertFalse(self.server._tunnel_switch_wanted)
+            save_config({"remote_password": PASSWORD})
+            await asyncio.to_thread(_wait_until, lambda: self.server._tunnel_proc is not None)
+            asking.release()
+        status = await _frame(page, "tunnelStatus")
+        self.assertEqual((status["passwordOnly"], status.get("error")), (True, None))
+        await starting
+        self.assertNotIn(True, await self._tunnels_run())
+
+    async def test_free_tunnel_chosen_is_the_only_one_a_check_starts_before_its_switch(
+        self,
+    ) -> None:
+        """Nor does the watchdog of a running daemon start the user's own tunnel for nobody.
+
+        The daemon holds the token of that tunnel and runs none: nobody
+        is signed in.  The choice of the free tunnel is stored, and the
+        thread that stored it is held (a :class:`Pause` hook) before it
+        asks for the switch.  A tick of the watchdog comes in between:
+        the choice it found in the settings let it start the tunnel it
+        held, which is not the free one.
+        """
+        save_config({"tunnel_token": "CF-TOKEN-1", "tunnel_url": "https://mybox.example.test"})
+        install_fake_cloudflared(self.bin_dir, EVERY_RUN + QUICK_TUNNEL)
+        page = await self._start()
+        self.assertEqual(self.server.tunnel_token, "CF-TOKEN-1")
+        choice = {"type": "setTunnelMode", "mode": "cloudflare", "passwordOnly": True}
+        with Pause(self.SERVER._switch_tunnel_from_thread.__code__, any_call) as asking:
+            await page.send(json.dumps(choice))
+            self.assertTrue(await asyncio.to_thread(asking.paused.wait, 30))
+            self.assertIs(load_config()["tunnel_password_only"], True)
+            await self.server._check_and_restart_tunnel()
+            self.assertIsNone(self.server._tunnel_proc)
+            asking.release()
+        status = await _frame(page, "tunnelStatus")
+        self.assertEqual((status["passwordOnly"], status.get("error")), (True, None))
+        self.assertEqual(await self._tunnels_run(), [False])
 
     async def test_sign_in_while_the_first_tunnel_start_waits_for_one(self) -> None:
         """The client a starting daemon runs waits for a sign-in: the sheet's one ends the wait."""

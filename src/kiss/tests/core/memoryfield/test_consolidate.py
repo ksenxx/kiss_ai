@@ -223,6 +223,12 @@ def test_families_are_connected_groups_and_say_why_one_is_left_alone(tmp_path: P
     assert consolidate.families(index)[1].skip == (
         "holds a page a merge wrote (pg-a), which is not merged again")
 
+    # Nor is a page that /git_extract_knowledge generated: it is written again from its source.
+    memory.write("pg-b", PG + "Owner is the platform team since March.",
+                 extra={"writer": "knowledge"})
+    assert consolidate.families(index)[1].skip == (
+        "holds a generated knowledge page (pg-b), which its generator maintains")
+
     # A member deleted while the families are read: the pair that is left is no family.
     tools.memory_delete("pg-b")
     tools.memory_delete("big-b")

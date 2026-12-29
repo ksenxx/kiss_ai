@@ -408,10 +408,10 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("connectOpen", guest=True, store=True),
     ApiCommand("connectSync", guest=True, store=True),
     # What the sender has at Google, copied into the sender's KISS Drive with the sender's
-    # sign-in of KISS Connect, and the documents the page made of the copies
-    # (``singularity.connect.google_sync``).
+    # sign-in of KISS Connect, and what the page did with the files that the syncs stored for
+    # it to make documents of (``singularity.connect.google_sync``).
     ApiCommand("googleSync", required=("app",), guest=True, store=True),
-    ApiCommand("googleSyncNote", required=("app", "natives"), guest=True, store=True),
+    ApiCommand("googleSyncNote", required=("app",), guest=True, store=True),
     # A chat the office's page asks one of the sender's models, or what was said to the page for
     # the sender's speech-to-text to write down (``kiss.server.office_ai``): a guest's runs on
     # the models the guest may use, with the keys in the guest's store, and is the guest's spend.
@@ -890,13 +890,22 @@ def _enrolment_reply(
     return backend._admit_enrolment(request, machine_channel.encoded(key))
 
 
-def _introduced(key: str, cards: object) -> dict[str, Any]:
+def _introduced(key: str, cards: object, spread: object) -> dict[str, Any]:
     """Register the machines of *cards* for the linked machine with the key *key*.
+
+    The card of *key* itself, when *cards* has one, is that machine's
+    own word of where it is dialled: the link proved the key, so the
+    address registered for the machine is replaced by it
+    (``sender`` of :func:`~kiss.agents.sorcar.machines.register_cards`).
 
     Args:
         key: The key the sender's link was admitted with; empty for a
             sender that is no linked machine, which is refused.
         cards: The ``cards`` of its ``machineIntroduce`` command.
+        spread: The ``spread`` of the command: the keys of the
+            machines registered here that are owed the cards as well
+            (:func:`~kiss.agents.sorcar.machines.register_cards`);
+            an empty list for a command that names none.
 
     Returns:
         The ``machineIntroduced`` reply (:meth:`ServerApi.machine_introduce`).
@@ -907,7 +916,17 @@ def _introduced(key: str, cards: object) -> dict[str, Any]:
             raise machines.MachineError(_LINKS_ONLY)
         if not isinstance(cards, list) or len(cards) > machines.MAX_CARDS:
             raise machines.MachineError("an introduction is a list of not too many cards")
-        reply["added"] = machines.register_cards(cards)
+        if (
+            not isinstance(spread, list) or len(spread) > machines.MAX_CARDS
+            or not all(isinstance(told, str) for told in spread)
+        ):
+            raise machines.MachineError("the machines to tell are a list of not too many keys")
+        own = next(
+            (card for card in cards if isinstance(card, dict) and card.get("key") == key), None,
+        )
+        if own is not None:
+            cards = [card for card in cards if card is not own]
+        reply["added"] = machines.register_cards(cards, sender=own, tell=spread)
     except machines.MachineError as exc:
         reply["error"] = str(exc)
     return reply
@@ -1194,7 +1213,10 @@ class ServerBackend(Protocol):
 
     def _tunnel_status(self) -> dict[str, Any]: ...
 
-    def _set_tunnel_mode(self, mode: str, token: str = "", url: str = "") -> dict[str, Any]: ...
+    def _set_tunnel_mode(
+        self, mode: str, token: str = "", url: str = "", password_only: bool = False,
+        remote_password: str | None = None,
+    ) -> dict[str, Any]: ...
 
     def _start_tunnel_login(self, provider: str, server: str, name: str) -> dict[str, Any]: ...
 
@@ -1389,7 +1411,10 @@ class ServerApi:
         self._list_generations: dict[tuple[str, str, str], int] = {}
         # The latest tunneling mode picked per (connection, machine;
         # empty for this daemon; see ``set_tunnel_mode``): the next
-        # one with the same key is stored after it.
+        # one with the same key is stored after it.  A sign-out from
+        # the tunnel server is one of them (``tunnel_logout``): it
+        # takes back the choice a mode pick may make, so it waits for
+        # the picks before it and the picks after it wait for it.
         self._pending_modes: dict[tuple[str, str], asyncio.Task[None]] = {}
         # The latest cancel of, or sign-out from, the tunnel server per
         # (connection, machine; empty for this daemon; see
@@ -1970,11 +1995,20 @@ class ServerApi:
                 # the "left" said after it.
                 key = (cmd["connId"], machine, f"taskVisible:{cmd.get('tabId', '')}")
                 self._spawn_after(self._pending_reads, key, forwarded)
-            elif name in ("cancelTunnelLogin", "tunnelLogout"):
+            elif name == "cancelTunnelLogin":
                 # In the background, one after another per connection
                 # and machine, and ahead of the sign-in asked next
                 # (``start_tunnel_login``).
                 self._spawn_after(self._pending_logins, (cmd["connId"], machine), forwarded)
+            elif name == "tunnelLogout":
+                # As a cancel, and in its turn among the tunneling modes
+                # picked for the machine too, as on this daemon
+                # (``tunnel_logout``): sent ahead of a pick made before
+                # it, the machine would take that pick up last.
+                self._spawn_after(
+                    self._pending_logins, (cmd["connId"], machine), forwarded,
+                    also=self._pending_modes,
+                )
             elif name == "startTunnelLogin":
                 self._spawn_behind(self._pending_logins, (cmd["connId"], machine), forwarded)
             elif name in self.own_actions or (name == "getTaskUpdate" and cmd.get("refresh")):
@@ -2120,7 +2154,7 @@ class ServerApi:
 
     def _spawn_after(
         self, pending: dict[K, asyncio.Task[None]], key: K, reply: Coroutine[Any, Any, None],
-        newest_only: bool = False,
+        newest_only: bool = False, also: dict[K, asyncio.Task[None]] | None = None,
     ) -> asyncio.Task[None] | None:
         """Run *reply* in the background once the task *pending* holds under *key* is done.
 
@@ -2140,19 +2174,25 @@ class ServerApi:
                 its predecessor is done, a newer reply queued under
                 *key*: of the replies waiting together only the last
                 is sent.
+            also: A second queue *reply* takes its turn in, under the
+                same key: it waits for the latest task of both, and
+                the next reply of either waits for it.
 
         Returns:
             The task *reply* runs in, None when nothing was spawned.
         """
-        task = self._spawn_behind(pending, key, reply, pending if newest_only else None)
+        task = self._spawn_behind(pending, key, reply, pending if newest_only else None, also)
         if task is not None:
-            pending[key] = task
-            task.add_done_callback(functools.partial(self._forget_pending, pending, key))
+            for queue in (pending, also):
+                if queue is not None:
+                    queue[key] = task
+                    task.add_done_callback(functools.partial(self._forget_pending, queue, key))
         return task
 
     def _spawn_behind(
         self, pending: dict[K, asyncio.Task[None]], key: K, reply: Coroutine[Any, Any, None],
         superseding: dict[K, asyncio.Task[None]] | None = None,
+        also: dict[K, asyncio.Task[None]] | None = None,
     ) -> asyncio.Task[None] | None:
         """Run *reply* in the background once the task *pending* holds under *key* is done.
 
@@ -2167,6 +2207,8 @@ class ServerApi:
             key: The key whose task *reply* waits for.
             reply: The coroutine that sends the reply.
             superseding: See :meth:`_after`.
+            also: A second queue whose task under *key* *reply* waits
+                for as well.
 
         Returns:
             The task, or ``None`` once the server is shutting down.
@@ -2174,7 +2216,8 @@ class ServerApi:
         if self._closing:
             reply.close()
             return None
-        task = self._spawn_reply(self._after(pending.get(key), reply, superseding, key))
+        previous = {queue[key] for queue in (pending, also) if queue is not None and key in queue}
+        task = self._spawn_reply(self._after(previous, reply, superseding, key))
         assert task is not None
         # Cancelled before *reply* started (at shutdown: before its
         # first step, or while still waiting on its predecessor), the
@@ -2201,17 +2244,17 @@ class ServerApi:
 
     @staticmethod
     async def _after(
-        previous: asyncio.Task[None] | None, reply: Coroutine[Any, Any, None],
+        previous: set[asyncio.Task[None]], reply: Coroutine[Any, Any, None],
         superseding: dict[K, asyncio.Task[None]] | None, key: K,
     ) -> None:
-        """Await *reply* once *previous* (if any) is done, however it ended.
+        """Await *reply* once every task of *previous* is done, however it ended.
 
         *reply* is skipped (``_close_reply`` closes it) when
         *superseding* is given and holds a newer task than this one
         under *key* by then.
         """
-        if previous is not None:
-            await asyncio.wait({previous})
+        if previous:
+            await asyncio.wait(previous)
         if superseding is not None and superseding.get(key) is not asyncio.current_task():
             return
         await reply
@@ -4256,19 +4299,55 @@ class ServerApi:
         machine's key admitted them), and the streams of registered
         machines that stand for the owner (excluding guest browsers).
 
+        A machine that added this one, and found that this one has
+        machines of its own, sends its card and the cards of its
+        machines with ``spread``, the keys of those machines of this
+        one (:func:`kiss.agents.sorcar.machines._join`): each of
+        them is owed the cards as well, its own apart.  They are
+        queued for it with the registration, and each one that
+        answers is told once the reply is sent
+        (:meth:`_reply_introduction`); one that does not keeps them
+        queued (:func:`kiss.agents.sorcar.machines.queued_introductions`).
+        The reply says that the cards were queued, not that the
+        machines have them.
+
         Args:
             cmd: The ``machineIntroduce`` command (``cards``: a list of
                 card objects requiring ``"key"`` with optional
                 ``"name"``, ``"url"``, and ``"cert"``; missing
                 ``"name"`` defaults to ``"machine"`` and missing
                 ``"url"`` or ``"cert"`` defaults to ``""``, see
-                :func:`~kiss.agents.sorcar.machines.checked_card`).
+                :func:`~kiss.agents.sorcar.machines.checked_card`;
+                optional ``spread``: the keys of the machines
+                registered here that are told the cards as well).
             ctx: The transport context of the current call.
         """
-        self._spawn_reply(self._reply_from_thread(
-            ctx.endpoint, "machineIntroduce", {"generation": request_generation(cmd)},
-            _introduced, ctx.conn_state.get("machineKey", ""), cmd["cards"],
+        self._spawn_reply(self._reply_introduction(
+            ctx.endpoint, cmd, ctx.conn_state.get("machineKey", ""),
         ))
+
+    async def _reply_introduction(self, endpoint: Any, cmd: dict[str, Any], key: str) -> None:
+        """Answer the ``machineIntroduce`` *cmd* that the link of *key* sent; tell the cards on.
+
+        The machines that a ``spread`` owes the cards are dialled
+        after the reply, which the sender waits for, and on a thread:
+        a machine that is down answers no dial for seconds
+        (:func:`kiss.agents.sorcar.machines.tell_owed`).  Not for a
+        sender that is no linked machine, which is refused.
+
+        Args:
+            endpoint: The sender's transport endpoint.
+            cmd: The command (:meth:`machine_introduce`).
+            key: The key the sender's link was admitted with; empty
+                for a sender that is no linked machine.
+        """
+        spread = cmd.get("spread", [])
+        await self._reply_from_thread(
+            endpoint, "machineIntroduce", {"generation": request_generation(cmd)},
+            _introduced, key, cmd["cards"], spread,
+        )
+        if key and spread:
+            await asyncio.to_thread(machines.tell_owed)
 
     async def machine_forget(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Remove the registered machine whose link sent the command: it removed this one.
@@ -4987,39 +5066,60 @@ class ServerApi:
         sender's later commands, and after the connection's earlier
         one: of two modes picked in quick succession the second is
         the one kept (each on a thread of its own, the first could be
-        stored last).
+        stored last).  A sign-out sent before it is such an earlier
+        change (:meth:`tunnel_logout`).
 
         Args:
             cmd: The ``setTunnelMode`` command (``mode``: the id of one
                 of the status's ``modes``; for the named Cloudflare
                 tunnel also ``token`` and ``url``, its token and its
-                public address, each optional once one is stored).
+                public address, each optional once one is stored; for
+                the free Cloudflare tunnel ``passwordOnly``, true when
+                its owner turns it on without a sign-in, to be reached
+                with the remote password alone, and then optionally
+                ``remotePassword``, the remote password it is turned
+                on for (the one in the sheet's box, which the sheet
+                saved just before when it was typed there): the choice
+                is refused when another one is stored, as after a save
+                that failed or a change made elsewhere).
             ctx: The transport context of the current call.
         """
+        remote_password = cmd.get("remotePassword")
         self._spawn_after(self._pending_modes, (cmd["connId"], ""), self._reply_from_thread(
             ctx.endpoint, "setTunnelMode", {"generation": request_generation(cmd)},
             self._backend._set_tunnel_mode,
             str_field(cmd, "mode"), str_field(cmd, "token"), str_field(cmd, "url"),
+            cmd.get("passwordOnly") is True,
+            remote_password if isinstance(remote_password, str) else None,
         ))
 
     async def tunnel_logout(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Sign the Settings sheet's user out of the tunnel server.
 
-        The machine then runs no tunnel until somebody signs in again
-        (:meth:`RemoteAccessServer._tunnel_logout
+        The sheet's "Stop" as well, of a free Cloudflare tunnel that
+        runs on the remote password alone: that choice is taken back
+        with the sign-in.  The machine then runs no tunnel until
+        somebody signs in again or its owner turns that tunnel on
+        again (:meth:`RemoteAccessServer._tunnel_logout
         <kiss.server.web_server.RemoteAccessServer._tunnel_logout>`);
         every page receives the ``remote_url`` event that withdraws
         the public address.  The direct reply is the ``tunnelStatus``
-        after the sign-out.
+        after the sign-out.  It takes its turn among the connection's
+        mode picks as well as among its cancels (:meth:`set_tunnel_mode`,
+        :meth:`cancel_tunnel_login`): a "Stop" that follows the choice
+        of that free tunnel is taken up after it, and is the one kept.
 
         Args:
             cmd: The ``tunnelLogout`` command (no fields are used).
             ctx: The transport context of the current call.
         """
-        self._spawn_after(self._pending_logins, (cmd["connId"], ""), self._reply_from_thread(
-            ctx.endpoint, "tunnelLogout", {"generation": request_generation(cmd)},
-            self._backend._tunnel_logout,
-        ))
+        self._spawn_after(
+            self._pending_logins, (cmd["connId"], ""), self._reply_from_thread(
+                ctx.endpoint, "tunnelLogout", {"generation": request_generation(cmd)},
+                self._backend._tunnel_logout,
+            ),
+            also=self._pending_modes,
+        )
 
     async def cancel_tunnel_login(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Abandon the sign-in to the tunnel server that waits for the Settings sheet's user.

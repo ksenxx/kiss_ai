@@ -9,8 +9,10 @@ frontier model does the work, a second one reviews it read-only through
 a non-blocking ``run_agent`` on at most 75% of the budget), with the Claude
 models taken through Claude Code and the reviewer through Codex:
 :data:`SIMPLE_MODEL` is Claude Opus 5.5 (medium effort) for simple questions,
-:data:`PRIMARY_MODEL` is Claude Fable 5.2 (max effort) and :data:`REVIEW_MODEL`
-is GPT-6 Astra (xhigh effort).
+:data:`PRIMARY_MODEL` is Claude Fable 5.2 (max effort), :data:`REVIEW_MODEL`
+is GPT-6 Astra (xhigh effort) and :data:`ART_MODEL` is GPT-6.3 Astra (xhigh effort).
+Neither command-line tool serves MiniMax M4, so :data:`SECURITY_MODEL`, the model for
+what another one refuses to answer, is an OpenRouter one and needs an OpenRouter key.
 
 Three ways to run it::
 
@@ -46,8 +48,29 @@ WRITER_MODEL = "cc/claude-opus-5-5-max"
 """The model that writes documents, papers, reports and results: Claude Opus 5.5 at max
 effort via Claude Code."""
 
+ART_MODEL = "codex/gpt-6.3-astra-xhigh"
+"""The model that makes the art of a task: GPT-6.3 Astra (xhigh) via Codex.
+
+The bestrouter's art model at the highest effort the Codex adapter takes (it has no
+``max``); an effort alias of the catalog's ``codex/gpt-6.3-astra``, like
+:data:`REVIEW_MODEL`.
+"""
+
+SECURITY_MODEL = "openrouter/minimax/minimax-m4"
+"""The model used when any model refuses to answer: MiniMax M4.
+
+It is in the catalog under its OpenRouter name only, so this one model needs an
+OpenRouter key where the others run on the two command-line tools.
+"""
+
 SYSTEM_PROMPT = routing_prompt(
-    "ccxbestrouter", SIMPLE_MODEL, PRIMARY_MODEL, REVIEW_MODEL, WRITER_MODEL
+    "ccxbestrouter",
+    SIMPLE_MODEL,
+    PRIMARY_MODEL,
+    REVIEW_MODEL,
+    WRITER_MODEL,
+    ART_MODEL,
+    SECURITY_MODEL,
 )
 """The routing protocol added to the system prompt of every run."""
 
@@ -59,11 +82,12 @@ class CcxbestrouterSea(BaseSea):
         """Return the one-sentence help text shown by ``/ccxbestrouter help``."""
         return (
             f"Answers simple questions on {SIMPLE_MODEL}, writes on {WRITER_MODEL}, "
-            "runs every other task on "
+            f"makes art on {ART_MODEL}, runs every other task on "
             f"{PRIMARY_MODEL} and has {REVIEW_MODEL} review and debug the "
             "result read-only through a non-blocking run_agent on at most 75% of the task "
-            "budget (the bestrouter on Claude Code and Codex models); pick `ccxbestrouter` "
-            "in the model picker, use `/ccxbestrouter <task>` in the chat, or "
+            f"budget; when any model refuses to answer it uses {SECURITY_MODEL}, which "
+            "needs an OpenRouter key (the bestrouter on Claude Code and Codex models); pick "
+            "`ccxbestrouter` in the model picker, use `/ccxbestrouter <task>` in the chat, or "
             'run_agent(agent="ccxbestrouter", task="...").'
         )
 

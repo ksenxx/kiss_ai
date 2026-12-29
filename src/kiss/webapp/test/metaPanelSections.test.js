@@ -3,8 +3,10 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// End-to-end tests of the Apps and Recommendations sections. They fold
-// independently and keep their layout through task starts and reconnects.
+// End-to-end tests of the Apps and Recommendations sections. The
+// Recommendations fold at the fold button in their card, to one line;
+// the Apps have none and never fold. Both keep their layout through
+// task starts and reconnects.
 // A new version restores the default shares. See metaPanelSectionsStack
 // for keyboard and pointer resizing and the initial accessibility checks.
 'use strict';
@@ -27,6 +29,7 @@ const {
   resizerAfter,
   sections,
   assertExpanded,
+  assertNeverFolds,
   bodyLayout,
   assertResizer,
   showTaskUpdate,
@@ -40,27 +43,36 @@ const VERSION = 'kiss-meta-sections-version';
 const APPS = 'meta-launcher-section';
 const RECS = 'meta-recommendations';
 
-/** Check the two chevrons, the saved choices and the divider between them. */
-function assertLayout(win, appsOpen, recsOpen) {
+/**
+ * Check the Apps, which never fold, the fold button of the
+ * Recommendations, its saved choice, the body, which a fold leaves on
+ * show, as tall as its one line, under Apps that take the rest of the
+ * column, and the divider between the two.  *appsFlag* is the fold an
+ * older page, whose Apps had a chevron, left in storage ('1'): this
+ * page stores none and does not obey that one.
+ */
+function assertLayout(win, recsOpen, appsFlag = null) {
   const [apps, recs] = sections(win);
-  assertExpanded(apps, appsOpen);
+  assertNeverFolds(apps);
   assertExpanded(recs, recsOpen);
   assert.strictEqual(
-    win.localStorage.getItem(COLLAPSED + APPS),
-    appsOpen ? null : '1',
+    bodyLayout(el(win, 'meta-recommendations-body')),
+    recsOpen ? 1 : 'folded',
   );
+  if (!recsOpen) assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), 3);
+  assert.strictEqual(win.localStorage.getItem(COLLAPSED + APPS), appsFlag);
   assert.strictEqual(
     win.localStorage.getItem(COLLAPSED + RECS),
     recsOpen ? null : '1',
   );
-  assertResizer(resizerAfter(apps), appsOpen && recsOpen ? 'handle' : 'static');
+  assertResizer(resizerAfter(apps), recsOpen ? 'handle' : 'static');
   assertResizer(resizerAfter(recs), 'hidden');
 }
 
-/** A version reset opens both sections and clears all fixed heights. */
+/** A version reset opens the Recommendations and clears all fixed heights. */
 function assertFreshLayout(win) {
   const [apps, recs] = sections(win);
-  assertExpanded(apps, true);
+  assertNeverFolds(apps);
   assertExpanded(recs, true);
   assertResizer(resizerAfter(apps), 'handle');
   assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), 3);
@@ -68,30 +80,25 @@ function assertFreshLayout(win) {
 }
 
 async function main() {
-  await test('each chevron folds and opens just its own section and persists that choice', () => {
+  await test('the fold button of the Recommendations folds and opens them and persists that choice; the Apps have none', () => {
     const {win} = makePage();
     const [apps, recs] = sections(win);
-    click(win, toggleOf(apps));
-    assertLayout(win, false, true);
-    click(win, toggleOf(apps));
-    assertLayout(win, true, true);
     click(win, toggleOf(recs));
-    assertLayout(win, true, false);
-    click(win, toggleOf(apps));
-    assertLayout(win, false, false);
-    // With both folded, the next click must not change the other one.
+    assertLayout(win, false);
+    // A press on the row that heads the Apps, their search box, folds
+    // nothing.
+    click(win, apps.firstElementChild);
+    assertLayout(win, false);
     click(win, toggleOf(recs));
-    assertLayout(win, false, true);
-    click(win, toggleOf(apps));
-    assertLayout(win, true, true);
+    assertLayout(win, true);
     assertFreshLayout(win);
   });
 
   await test('a task start leaves the sections, their separator and saved choices alone', () => {
     const {win} = makePage({storage: {[COLLAPSED + RECS]: '1'}});
-    assertLayout(win, true, false);
+    assertLayout(win, false);
     startOnChat(win, 'a1');
-    assertLayout(win, true, false);
+    assertLayout(win, false);
     // Opening the folded section during a run survives another running
     // status, a recommendation, the end of the run and the next start.
     click(win, toggleOf(el(win, RECS)));
@@ -102,7 +109,7 @@ async function main() {
       {running: true, startTs: 2},
     ]) {
       send(win, {type: 'status', tabId: 'a1', ...status});
-      assertLayout(win, true, true);
+      assertLayout(win, true);
     }
   });
 
@@ -129,7 +136,7 @@ async function main() {
     assertFreshLayout(win);
   });
 
-  await test('a third section shares the stack; hidden sections drop out', async () => {
+  await test('a third section shares the stack and folds on its own; hidden sections drop out', async () => {
     const {win} = makePage({extraSection: true});
     const [apps, recs, extra] = sections(win);
     assert.strictEqual(extra.id, 'meta-section-extra');
@@ -156,10 +163,28 @@ async function main() {
     assertResizer(resizerAfter(apps), 'handle');
     assertResizer(resizerAfter(recs), 'static');
     click(win, toggleOf(recs));
-    assertExpanded(apps, true);
+    assertNeverFolds(apps);
     assertExpanded(extra, true);
     assertResizer(resizerAfter(apps), 'handle');
     assertResizer(resizerAfter(recs), 'handle');
+
+    // Each fold button folds and opens just its own section and
+    // persists that choice: with both folded, a click on one leaves
+    // the other.
+    click(win, toggleOf(extra));
+    click(win, toggleOf(recs));
+    assertExpanded(recs, false);
+    assertExpanded(extra, false);
+    assertResizer(resizerAfter(apps), 'static');
+    click(win, toggleOf(recs));
+    assertExpanded(recs, true);
+    assertExpanded(extra, false);
+    assert.strictEqual(win.localStorage.getItem(COLLAPSED + RECS), null);
+    assert.strictEqual(win.localStorage.getItem(COLLAPSED + extra.id), '1');
+    click(win, toggleOf(extra));
+    assertExpanded(recs, true);
+    assertExpanded(extra, true);
+    assert.strictEqual(win.localStorage.getItem(COLLAPSED + extra.id), null);
 
     extra.hidden = true;
     await flushMicrotasks();
@@ -185,16 +210,17 @@ async function main() {
     send(win, {type: 'daemonStatus', connected: true});
     openChat(win);
     click(win, el(win, 'explorer-app-btn'));
-    assert.ok(el(win, 'content-pane').contains(el(win, 'explorer-app')));
-    assert.ok(!el(win, 'app-dock').contains(el(win, 'explorer-app')));
+    assert.ok(!el(win, 'explorer-app').hidden, 'the app shows');
+    assert.ok(el(win, 'meta-launcher').hidden, 'in the place of the grid');
+    assert.ok(el(win, 'meta-app-host').contains(el(win, 'explorer-app')));
   });
 
-  await test('orphan dividers and header-only sections do not interfere with the others', () => {
+  await test('orphan dividers and a section without a body do not interfere with the others', () => {
     const {win} = makePage({
       extraSection: true,
       preparePanel(panel) {
         // A leading separator has no section. Recommendations now has
-        // no separator; Extra has a header but no resizable body.
+        // no separator; Extra has a fold button but no resizable body.
         const recs = panel.querySelector('#meta-recommendations');
         panel.prepend(resizerAfter(recs));
         panel.querySelector('#meta-extra-body').remove();
@@ -232,12 +258,12 @@ async function main() {
     assertFreshLayout(win);
     click(win, toggleOf(recs));
     assertExpanded(recs, false);
-    assertExpanded(apps, true);
+    assertNeverFolds(apps);
     click(win, toggleOf(recs));
     assertFreshLayout(win);
   });
 
-  await test('the first load of a version opens both sections and forgets dragged heights', () => {
+  await test('the first load of a version opens the Recommendations, forgets dragged heights and the fold stored for the Apps', () => {
     const tips = {tips: [], show: false, version: '2026.10.1'};
     const {win} = makePage({
       tips,
@@ -250,19 +276,21 @@ async function main() {
       },
     });
     assertFreshLayout(win);
-    assertLayout(win, true, true);
+    assertLayout(win, true);
     assert.strictEqual(win.localStorage.getItem(VERSION), tips.version);
     assert.strictEqual(win.localStorage.getItem(HEIGHT + APPS), null);
     assert.strictEqual(win.localStorage.getItem(HEIGHT + RECS), null);
 
-    // Change the split and fold Apps. A reload on the same version
-    // must keep both choices, even when the new height is not visible.
+    // Change the split and fold the Recommendations. A reload on the
+    // same version must keep both choices, even when the new height is
+    // not visible: the Apps, the last open body, fill the column.
     key(win, resizerAfter(el(win, APPS)), 'ArrowDown');
-    click(win, toggleOf(el(win, APPS)));
+    click(win, toggleOf(el(win, RECS)));
     const storage = storageSnapshot(win);
     const reload = makePage({tips, storage}).win;
-    assertLayout(reload, false, true);
-    click(reload, toggleOf(el(reload, APPS)));
+    assertLayout(reload, false);
+    assert.strictEqual(bodyLayout(el(reload, 'meta-launcher')), 3);
+    click(reload, toggleOf(el(reload, RECS)));
     assert.strictEqual(bodyLayout(el(reload, 'meta-launcher')), '216px');
 
     const update = makePage({
@@ -270,37 +298,39 @@ async function main() {
       tips: {...tips, version: '2026.10.2'},
     }).win;
     assertFreshLayout(update);
-    assertLayout(update, true, true);
+    assertLayout(update, true);
     assert.strictEqual(update.localStorage.getItem(HEIGHT + APPS), null);
     assert.strictEqual(update.localStorage.getItem(VERSION), '2026.10.2');
   });
 
   await test('no version (an empty bootstrap version, or none at all): nothing is reset', () => {
+    // The fold an older page stored for the Apps, which had a chevron
+    // then, stays in storage too, and is not obeyed.
     const storage = {[COLLAPSED + APPS]: '1', [COLLAPSED + RECS]: '1'};
     for (const tips of [{tips: [], show: false, version: ''}, undefined]) {
       const {win} = makePage({storage, tips});
-      assertLayout(win, false, false);
+      assertLayout(win, false, '1');
       assert.strictEqual(win.localStorage.getItem(VERSION), null);
     }
   });
 
   await test('a page booted without a version learns it from tipsData and resets once', () => {
     const {win} = makePage({
-      storage: {[COLLAPSED + APPS]: '1', [HEIGHT + APPS]: '123'},
+      storage: {[COLLAPSED + RECS]: '1', [HEIGHT + APPS]: '123'},
       tips: {tips: [], show: false, version: ''},
     });
-    assertLayout(win, false, true);
+    assertLayout(win, false);
     const tips = {type: 'tipsData', tips: [], show: false};
     send(win, {...tips, version: '2026.10.1'});
     assertFreshLayout(win);
     assert.strictEqual(win.localStorage.getItem(VERSION), '2026.10.1');
     assert.strictEqual(win.localStorage.getItem(HEIGHT + APPS), null);
     // A reconnect with the same version, or no version, keeps a fold.
-    click(win, toggleOf(el(win, APPS)));
+    click(win, toggleOf(el(win, RECS)));
     send(win, {...tips, version: '2026.10.1'});
-    assertLayout(win, false, true);
+    assertLayout(win, false);
     send(win, tips);
-    assertLayout(win, false, true);
+    assertLayout(win, false);
   });
 
   await test('opaque origin (no localStorage): the version is remembered on this page', () => {
@@ -309,10 +339,10 @@ async function main() {
       tips: {tips: [], show: false, version: '2026.10.1'},
     });
     assertFreshLayout(win);
-    click(win, toggleOf(el(win, APPS)));
-    assertExpanded(el(win, APPS), false);
+    click(win, toggleOf(el(win, RECS)));
+    assertExpanded(el(win, RECS), false);
     send(win, {type: 'tipsData', tips: [], show: false, version: '2026.10.1'});
-    assertExpanded(el(win, APPS), false);
+    assertExpanded(el(win, RECS), false);
     send(win, {type: 'tipsData', tips: [], show: false, version: '2026.10.2'});
     assertFreshLayout(win);
   });
@@ -338,7 +368,7 @@ async function main() {
     );
     // Layout changes re-measure too.
     panel.style.setProperty('--meta-body-share', '99px');
-    click(win, toggleOf(el(win, APPS)));
+    click(win, toggleOf(el(win, RECS)));
     assert.strictEqual(
       panel.style.getPropertyValue('--meta-body-share'),
       '0.00px',
@@ -346,13 +376,13 @@ async function main() {
   });
 
   await test('a column cut off at the bottom gives its bodies that much less', () => {
-    // The sections are `display: contents`: their headers and bodies
+    // The sections are `display: contents`: their rows and bodies
     // are the column's items, so the measure looks into them.  One
     // body 400px tall ends 100px under a 300px panel; in a taller panel
     // nothing is cut.
     const win = makePage().win;
     const panel = el(win, 'meta-panel');
-    const section = el(win, APPS);
+    const section = el(win, RECS);
     section.style.display = 'contents';
     const body = section.querySelector('.meta-section-body');
     let panelBottom = 1000;

@@ -146,7 +146,7 @@ def _listens(proc: subprocess.Popen[bytes], ports: list[int]) -> bool:
     """Whether *proc* itself listens on every one of *ports*."""
     try:
         held = psutil.Process(proc.pid).net_connections("tcp")
-    except psutil.NoSuchProcess:
+    except (psutil.NoSuchProcess, psutil.AccessDenied):  # ended; denied while not waited for
         return False
     mine = {one.laddr.port for one in held if one.status == psutil.CONN_LISTEN}
     return set(ports) <= mine
@@ -456,12 +456,20 @@ def _office_app(page, name: str):
     return inside
 
 
-def _switch(inside, name: str) -> None:
-    """Press the app *name* in the switcher of the office *inside* a frame.  Meetings is there
-    once the page around the frame has answered the office's hello."""
+def _apps_menu(inside):
+    """Open the switcher of the office *inside* a frame and give its menu.  The frame of this
+    page is less than 1240px wide, where the switcher is the one button "Apps".  Calendar,
+    Chat and Meetings are on offer once the page around the frame has answered the office's
+    hello."""
     apps = inside.get_by_role("navigation", name="Apps")
-    apps.get_by_role("button", name="Meetings").wait_for(timeout=30000)
-    apps.get_by_role("button", name=name).click()
+    apps.locator("[data-app=meetings]:not([hidden])").wait_for(state="attached", timeout=30000)
+    apps.get_by_role("button", name="Apps", exact=True).click()
+    return inside.get_by_role("menu", name="Apps", exact=True)
+
+
+def _switch(inside, name: str) -> None:
+    """Choose the app *name* in the switcher of the office *inside* a frame."""
+    _apps_menu(inside).get_by_role("menuitem", name=name, exact=True).click()
 
 
 @the_tile_opens_the_office
@@ -535,14 +543,36 @@ def test_the_office_switcher_reuses_open_apps_without_creating_files(
         expect(presentations.get_by_label("Search presentations")).to_be_visible()
         assert "&new=" not in (frames.last.get_attribute("src") or "")
         assert frames.count() == 3
-        # Meetings is the page's own app: its tile is pressed.
+        # The switcher lists the apps of KISS Office in its own order (the grid of the page
+        # shows their tiles by name) and marks the one that the frame is.
+        listed = _apps_menu(presentations)
+        expect(listed.get_by_role("menuitem")).to_have_text([
+            "Documents", "Presentations", "Spreadsheets", "Drive", "Calendar", "Chat", "Meetings",
+        ])
+        expect(listed.locator("[aria-current=page]")).to_have_text("Presentations")
+        # The Drive is the whole office, in a tab of its own.
+        listed.get_by_role("menuitem", name="Drive", exact=True).click()
+        drive = page.frame_locator("iframe.office-frame[title='KISS Drive']")
+        expect(drive.locator(".brand-name")).to_have_text("KISS Office", timeout=30000)
+        assert "Drive" in page.locator("#content-tab-list .active").inner_text()
+        marked = drive.get_by_role("navigation", name="Apps").locator("[aria-current=page]")
+        expect(marked).to_have_attribute("aria-label", "Drive")
+        assert "&new=" not in (frames.last.get_attribute("src") or "")
+        assert frames.count() == 4
+        # Calendar, Chat and Meetings are the page's own apps: their tiles are pressed.
         page.evaluate("""() => {
-          window.meetings = 0;
-          document.getElementById('meetings-btn').addEventListener('click', () => meetings++);
+          window.pressed = [];
+          for (const app of ['calendar', 'chat', 'meetings']) {
+            const tile = document.getElementById(`${app}-btn`);
+            tile.addEventListener('click', () => pressed.push(app));
+          }
         }""")
-        _switch(presentations, "Meetings")
-        page.wait_for_function("window.meetings === 1")
-        assert frames.count() == 3
+        for count, name in enumerate(["Calendar", "Chat", "Meetings"], 1):
+            page.locator("#content-tab-list .chat-tab", has_text="Presentations").first.click()
+            _switch(presentations, name)
+            page.wait_for_function("(count) => pressed.length === count", arg=count)
+        assert page.evaluate("pressed") == ["calendar", "chat", "meetings"]
+        assert frames.count() == 4
     finally:
         context.close()
 

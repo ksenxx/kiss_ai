@@ -1145,14 +1145,14 @@ body.remote-chat.remote-mobile .sticky-task-toggle::after {
     display: none;
   }
 
-  /* Each of its screens fills the window already: the chats, the
+  /* Each of its screens fills the window already: the
      chat and the file shown in the chat's place have no button that
      makes them fill it, and the transcript keeps no room for one
      over its corner (main.css, the S6 block).  A panel that fills
      the window (one opened on a tablet held the other way) keeps its
      button, which closes it.  The strip of a file's tabs keeps clear
      of the pane's "x" alone. */
-  body.remote-chat.remote-mobile :is(.sidebar-expand-row, #app, #content-tab-bar) > .kiss-expand-btn[aria-expanded="false"] {
+  body.remote-chat.remote-mobile :is(#app, #content-tab-bar) > .kiss-expand-btn[aria-expanded="false"] {
     display: none;
   }
 
@@ -1502,12 +1502,11 @@ body.remote-chat.remote-mobile .sticky-task-toggle::after {
    on a computer (the block above sets `display`, and takes it back
    on a phone or tablet, which swipes the card away; main.css hides
    it elsewhere, and the desktop's docked panel has none).
-   It lies over the end of the first section's header bar (which
-   reaches --meta-bleed out of the panel's column, main.css), which
-   keeps what it holds clear of it, and is the bar's own height
-   (--meta-hdr-h from main.css) from the bar's top edge (the panel's
-   16px padding under --meta-top-gap): the header after a collapsed
-   first section lies below the button, clear of its taps. */
+   It lies over the end of the row that heads the panel's first
+   section (the search row of the Apps, .meta-section-top), which
+   keeps what it holds clear of it, and is the row's least height
+   (--meta-hdr-h from main.css) from the row's top edge (the panel's
+   16px padding under --meta-top-gap). */
 body.remote-chat #meta-close {
   position: absolute;
   top: calc(var(--space-4) + var(--meta-top-gap, 0px));
@@ -1530,7 +1529,7 @@ body.remote-chat #meta-close:hover {
   background: var(--hover-strong);
 }
 
-body.remote-chat:not(.remote-desktop, .remote-mobile) #meta-panel > .meta-section:first-of-type > .meta-section-hdr {
+body.remote-chat:not(.remote-desktop, .remote-mobile) #meta-panel > .meta-section:first-of-type > .meta-section-top {
   padding-right: var(--space-10);
 }
 
@@ -1572,12 +1571,6 @@ body.remote-chat.layout-crossing :is(#sidebar, #meta-panel, .pane-handle, .pane-
   body.remote-chat.remote-desktop #meta-drawer-btn,
   body.remote-chat.remote-desktop #sidebar-close {
     display: none;
-  }
-
-  /* With the x gone the panel's first row no longer keeps a strip
-     free for it (main.css .sidebar-expand-row). */
-  body.remote-chat.remote-desktop .sidebar-expand-row {
-    padding-right: 0;
   }
 
   body.remote-chat.remote-desktop #sidebar.open {
@@ -1622,11 +1615,12 @@ body.remote-chat.layout-crossing :is(#sidebar, #meta-panel, .pane-handle, .pane-
      through their ground, which the panel, the grip over it and the
      handle beside it share (none of the three lies over another, so
      the ground is nowhere laid twice).  Only the canvas is ever
-     under a docked pane: there is nothing to blur.  A panel that
-     fills the window lies over the chat and keeps the opaque ground
-     (main.css .kiss-expanded), as high contrast does everywhere (it
-     has no glass: --glass-bg is unset there). */
-  body.remote-chat.remote-desktop #sidebar.open:not(.kiss-expanded),
+     under a docked pane: there is nothing to blur.  A section of
+     the side panel that fills the window lies over the chat and has
+     an opaque ground of its own (main.css .kiss-expanded), as high
+     contrast has everywhere (it has no glass: --glass-bg is unset
+     there). */
+  body.remote-chat.remote-desktop #sidebar.open,
   body.remote-chat.remote-desktop #meta-panel,
   body.remote-chat.remote-desktop .pane-handle:is([data-pane='sidebar'], [data-pane='meta']),
   body.remote-chat.remote-desktop .pane-grip:is([data-pane='sidebar'], [data-pane='meta']) {
@@ -1684,6 +1678,20 @@ body.remote-chat.layout-crossing :is(#sidebar, #meta-panel, .pane-handle, .pane-
     display: none;
   }
 
+  /* So with the side panel that the "_" of its first row collapsed to
+     the Apps icon of the top strip (#meta-apps-btn; main.js,
+     setMetaCollapsed, marks the body `meta-collapsed` and gives the
+     panel no column): the panel, its grip and its handle are out of
+     the grid, with all they show kept for when the icon brings them
+     back.  Their columns' room goes to the content pane meanwhile, or
+     to the chat: all of it while no content tab is open, else what
+     that pane leaves (main.js, layoutPanes). */
+  body.remote-chat.remote-desktop.meta-collapsed #meta-panel,
+  body.remote-chat.remote-desktop.meta-collapsed .pane-grip[data-pane='meta'],
+  body.remote-chat.remote-desktop.meta-collapsed #meta-resizer {
+    display: none;
+  }
+
   /* What opens in the flow of the chat pane (chat.html): the panels
      at its top (#chat-panels), the settings under them and the
      panels right above the composer (#composer-panels, the Inject
@@ -1721,19 +1729,12 @@ body.remote-chat.layout-crossing :is(#sidebar, #meta-panel, .pane-handle, .pane-
        gets. */
     --meta-pad-x: min(var(--space-4), calc(var(--meta-w, var(--meta-panel-w)) / 4));
 
-    /* A section's title has a third and a fourth line (main.css
-       --meta-title-more) in a panel of 200px and wider, the least
-       that a window of 1000px gives it; in one dragged narrower it
-       keeps to two. */
-    --meta-title-more: clamp(0px, (var(--meta-w) - 199px) * 99999, 99px);
-
     /* The PANEL never scrolls — overflowing values scroll inside
        the section bodies, exactly like #history-list inside the
        history panel.  `clip`, not `hidden`: a hidden
        overflow still scrolls from script and from focus (tabbing to a
-       section header below a short window's edge), and a window too
-       short for every section header would carry the first ones
-       away. */
+       control below a short window's edge), and a window too short
+       for every section would carry the first ones away. */
     overflow: clip;
   }
 
@@ -1894,6 +1895,70 @@ body.remote-chat.layout-crossing :is(#sidebar, #meta-panel, .pane-handle, .pane-
     min-width: 0;
   }
 
+  /* The content pane that fills the window ("Expand contents",
+     media/panelExpand.js) is one box, its row of tabs over the area
+     of the tab on show (main.css): on this page a box of #app's grid
+     and not one fixed over the window.  It has every row under the
+     strip along the window's top and every column but the side
+     panel's and that panel's handle's: it lies over the Chats panel
+     and the chat (main.css raises it, --z-expanded), and the side
+     panel stays beside it, where its "_" collapses it to the Apps
+     icon of the strip and the icon brings it back as beside any
+     other pane.  The side panel is at an end of the window meanwhile,
+     the one on its side of the content pane (main.js, shownPanes):
+     the pane ends at the panel's handle where the handle leads the
+     panel, and begins after it where the handle follows the panel
+     (.pane-handle-after: the panel is the first pane).  A collapsed
+     panel has no column, and the pane has them all.  On the panel's
+     side the pane keeps no room for what a screen's edge covers (the
+     transparent border of main.css .kiss-expanded): the panel is
+     what stands at that edge.  Nor at its lower edge: the grid ends
+     over a home indicator already (main.css, #app), where the panel
+     beside the pane ends too.  What depends on another box of the
+     grid here looks from the box it styles to its siblings (:has(~),
+     ~) and not from #app down: a :has() on the grid has every step
+     of a chat style the whole page again once it has been looked at
+     (test_chat_smoothness.py). */
+  body.remote-chat.remote-desktop #content-pane.kiss-expanded {
+    position: relative !important;
+    inset: auto !important;
+    grid-area: 2 / 1 / -1 / -1;
+    width: auto !important;
+    height: auto !important;
+    border-bottom-width: 0 !important;
+  }
+
+  body.remote-chat.remote-desktop:not(.meta-collapsed) #content-pane.kiss-expanded {
+    grid-column-end: hmeta-start;
+    border-right-width: 0 !important;
+  }
+
+  body.remote-chat.remote-desktop:not(.meta-collapsed) #content-pane.kiss-expanded:has(~ #meta-resizer.pane-handle-after) {
+    grid-column: hmeta-end / -1;
+    border-right-width: var(--safe-right) !important;
+    border-left-width: 0 !important;
+  }
+
+  /* The side panel's handle stands between that pane and the panel:
+     the line it shows under the pointer lies over the pane's edge, so
+     the handle is raised over the pane.  No pane is moved among the
+     others while one lies over them, and none that it covers is
+     sized: every grip goes, and every handle but the side panel's
+     (the pane keeps the pointer off those under it, not the keyboard,
+     whose arrows would move a pane or size one unseen): those that
+     come before the pane in the page, and those after it.  The side
+     panel has its grip's row with its own, its top padding the whole
+     of what the two share (see #meta-panel above). */
+  body.remote-chat.remote-desktop #content-pane.kiss-expanded ~ #meta-resizer { z-index: var(--z-expanded-top); }
+
+  body.remote-chat.remote-desktop :is(.pane-grip, .pane-handle):has(~ #content-pane.kiss-expanded),
+  body.remote-chat.remote-desktop #content-pane.kiss-expanded ~ :is(.pane-grip, .pane-handle:not(#meta-resizer)) { display: none; }
+
+  body.remote-chat.remote-desktop #content-pane.kiss-expanded ~ #meta-panel {
+    grid-row-start: 2;
+    padding-top: var(--space-4);
+  }
+
   /* What a window widened into this layout has room for again (the
      two side panels, the content pane, the handles and the grips)
      fades in: clear while the layout changes (.layout-crossing, above
@@ -1901,12 +1966,15 @@ body.remote-chat.layout-crossing :is(#sidebar, #meta-panel, .pane-handle, .pane-
      panel's is set with the panel, further up).  Not while a panel
      fills the window (panelExpand.js): that panel was there before
      (a file the narrow window showed, say, whose bar and area are
-     two of these), and it covers the rest. */
+     two of these), and it covers the rest, but for the side panel
+     and its handle beside the content pane (above), which fade in
+     there as they do among the panes. */
   body.remote-chat.remote-desktop :is(#meta-panel, .pane-handle, .pane-grip, #content-tab-bar, #content-tab-area) {
     transition: opacity var(--dur-base) var(--ease);
   }
 
-  body.remote-chat.remote-desktop.layout-crossing:not(.kiss-panel-expanded) :is(#sidebar.open, #meta-panel, .pane-handle, .pane-grip, #content-tab-bar, #content-tab-area) {
+  body.remote-chat.remote-desktop.layout-crossing:not(.kiss-panel-expanded) :is(#sidebar.open, #meta-panel, .pane-handle, .pane-grip, #content-tab-bar, #content-tab-area),
+  body.remote-chat.remote-desktop.layout-crossing #content-pane.kiss-expanded ~ :is(#meta-panel, #meta-resizer) {
     opacity: 0;
   }
 }

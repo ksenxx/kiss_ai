@@ -8,9 +8,11 @@ Pass the bound methods of :class:`MemoryTools` to ``KISSAgent.run(tools=...)``
 and append :meth:`MemoryTools.protocol` to the system prompt. Every search
 first runs an incremental index sync, so pages written by any process (the
 agent, a human in an editor, a sync script) are searchable without a
-separate reindex.  A write indexes the page it wrote at once and names the
-pages that nearly duplicate it, and stamps the page with its provenance (the
-writing task, the kind of writer, when an agent last verified it).
+separate reindex, and indexes again the pages it finds changed since (a
+large memory is gone through only now and then).  A write indexes the page
+it wrote at once and names the pages that nearly duplicate it, and stamps
+the page with its provenance (the writing task, the kind of writer, when an
+agent last verified it); a delete removes the page's row at once.
 
 A :class:`MemoryTools` serves a *general* memory (its ``root`` directory)
 plus any number of *domain* memories, each a sub-directory ``root/<name>``
@@ -19,9 +21,13 @@ agent works in.  Page names carry the memory: ``<page>`` is a page of the
 general memory, ``<memory>/<page>`` a page of that domain memory.
 """
 
+import functools
 import hashlib
+import importlib
+import logging
 import re
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -39,7 +45,16 @@ from kiss.core.memoryfield.pages import (
     is_valid_page_name,
     read_page_bytes,
 )
-from kiss.core.memoryfield.statements import statement_text
+from kiss.core.memoryfield.rerank import (
+    RERANK_POOL,
+    Reranker,
+    default_reranker,
+    fused_order,
+    fused_scores,
+)
+from kiss.core.memoryfield.statements import statement_text, statement_texts
+
+logger = logging.getLogger(__name__)
 
 MEMORY_PROTOCOL = """\
 ## Memory
@@ -103,6 +118,12 @@ STATEMENT_CHARS = 240
 # search ranks by page embeddings meanwhile.
 BACKFILL_SECONDS = 5.0
 
+# Times a search indexes the pages it found by a row that is no longer the
+# page (rewritten or deleted since, between two passes over a large memory)
+# and searches again, before it leaves out the hits that still are: a page
+# saved again during each of its embedding requests never comes in line.
+STALE_ROUNDS = 3
+
 _MARKUP_RE = re.compile(r"</?(title|parameter|summary|invoke)\b", re.IGNORECASE)
 """Tool-call markup that leaked into a title or summary."""
 
@@ -120,6 +141,15 @@ RECALL_PAGES = 5
 # after the previous session's summary).
 RECALL_QUERY_CHARS = 4_000
 RECALL_HEADING = "# Memory pages relevant to this task"
+# Generated pages (``VectorIndex.search(generated=True)``) listed after those, apart.  A
+# source that ``/git_extract_knowledge`` indexed has one per file and directory; in one
+# list with the others, those of a repository of 21,326 files took 75 of the 400 places
+# that 80 tasks gave to pages agents wrote (measured 2026-12-28, reranker on).
+RECALL_GENERATED_PAGES = 3
+RECALL_GENERATED_HEADING = (
+    "Generated pages of the files, directories and history that match (facts read from the "
+    "source by /git_extract_knowledge):"
+)
 
 
 def recall_query(task: str) -> str:
@@ -136,6 +166,23 @@ def _job_note(frontmatter: dict[str, Any]) -> str:
     return "" if writer == AGENT else f" [written by a {writer} job]"
 
 
+def _recall_line(hit: SearchHit) -> str:
+    """The line of *hit* in a recall block: name, date last verified, title and summary.
+
+    One line whatever the frontmatter holds: a line break is written as a space,
+    and one that ends the line is dropped (the title of a generated page may be
+    a file's path with one in it, and a YAML block scalar may end with one).
+    """
+    verified = evidence_time(hit.frontmatter)[1][:10]
+    line = f"- `{hit.name}`"
+    if verified:
+        line += f" ({verified})"
+    line += f": {hit.title}"
+    if hit.summary:
+        line += f" — {hit.summary}"
+    return " ".join((line + _job_note(hit.frontmatter)).splitlines())
+
+
 def _utc_date(value: object) -> date | None:
     """The UTC day of a frontmatter date or timestamp (no zone: UTC), ``None`` for anything else.
 
@@ -150,22 +197,136 @@ def _utc_date(value: object) -> date | None:
         return None
 
 
-def _index_and_compare(index: VectorIndex, name: str) -> list[tuple[str, float]]:
-    """Index page *name* now and return the pages of *index* that nearly duplicate it.
+def _import_numpy() -> None:
+    """Import numpy on the calling thread, whole, before a worker that needs it starts.
 
-    Only *name* is synced, so a page deleted since the last search still
-    has its row: the pages returned are the closest that still exist.
+    The index imports numpy when it first writes a row or searches, and
+    those run on worker threads that go on after their task thread was
+    stopped.  An import still running in the background then shows the
+    rest of the process a half-made ``numpy`` in ``sys.modules`` (code
+    that looks there without the import lock fails on it), so the task
+    thread imports it first.  A Stop is held back for the import: one
+    that ended it half-way would leave extension modules that cannot be
+    loaded a second time.
+    """
+    tool_interrupt.call_without_injection(importlib.import_module, "numpy")
+
+
+def _sync_for_search(index: VectorIndex, cancel: threading.Event) -> None:
+    """Bring *index* in line with its pages before a search, as far as that is cheap.
+
+    The pass over the whole directory, which finds the pages changed by
+    something other than the memory tools, is made when
+    :meth:`VectorIndex.full_pass_due` says so: before every search of a
+    small memory, now and then in one of a million pages.
+    """
+    names = None if index.full_pass_due() else ()
+    index.sync(cancel=cancel, names=names, backfill_seconds=BACKFILL_SECONDS)
+
+
+def _index_and_compare(index: VectorIndex, name: str, compare: bool) -> list[tuple[str, float]]:
+    """Index page *name* now; with *compare*, return the pages of *index* that nearly duplicate it.
+
+    Only *name* is synced (the row of a page that was deleted goes), so
+    another page deleted since the last search still has its row: the
+    pages returned are the closest that still exist, out of the
+    ``4 * DUPLICATE_PAGES`` most similar rows.
     """
     index.sync(names={name})
+    if not compare:
+        return []
+    similar = index.similar_pages(name, DUPLICATE_THRESHOLD, k=4 * DUPLICATE_PAGES)
     with guest.store_open(index.memory.store):
-        existing = index.memory.page_stats()
-    similar = index.similar_pages(name, DUPLICATE_THRESHOLD, k=index.count())
-    return [pair for pair in similar if pair[0] in existing][:DUPLICATE_PAGES]
+        existing = [pair for pair in similar if index.memory.page_stat(pair[0]) is not None]
+    return existing[:DUPLICATE_PAGES]
+
+
+def _current(index: VectorIndex, hits: list[SearchHit]) -> list[SearchHit]:
+    """The hits of *hits* whose page still holds the text *index* found them in."""
+    stale = index.stale(hits)
+    return [hit for hit in hits if hit.name not in stale]
 
 
 def _qualified(memory: str, name: str) -> str:
     """The page name an agent sees: ``name`` in the general memory, else ``memory/name``."""
     return name if memory == GENERAL else f"{memory}/{name}"
+
+
+def _rerank_document(hit: SearchHit, raw: str | None) -> str:
+    """What the reranker reads of *hit*'s page: its title, then its statements nearest to the query.
+
+    The statements stand in the order of the page, one after the other on
+    lines of their own.  A page without statements, and one whose text is
+    no longer the text that was indexed (*raw* is ``None``), is shown by
+    its title and summary.
+    """
+    if raw is None or not hit.statements:
+        return "\n".join(filter(None, (hit.title, hit.summary)))
+    return "\n".join([hit.title, *statement_texts(raw, sorted(hit.statements))])
+
+
+def rerank_hits(
+    query: str,
+    hits: list[SearchHit],
+    rerank: Reranker,
+    page_text: Callable[[SearchHit], str | None],
+) -> list[SearchHit]:
+    """Reorder the best of *hits* by what *rerank* makes of their pages, read beside the query.
+
+    The second stage of :meth:`MemoryTools.search`.  The first
+    :data:`~kiss.core.memoryfield.rerank.RERANK_POOL` hits are the pool.
+    The reranker is shown all of them in one call
+    (:func:`_rerank_document`), made on a worker thread: the calling
+    thread waits in short slices, so a Stop injected into it propagates at
+    once, and the worker ends with its request, whose answer nobody reads.
+    The pool is then ordered by its first-stage scores and the relevances
+    together (:func:`~kiss.core.memoryfield.rerank.fused_order`) and
+    scored on the first-stage scale
+    (:func:`~kiss.core.memoryfield.rerank.fused_scores`).  The hits after
+    the pool follow in their order, none scored above the pool's last.
+
+    The hits are returned as they are when there is nothing to reorder
+    (fewer than two), when the pool was ranked by page embedding alone
+    (such hits name no statement), and, with a warning in the log, when
+    the reranker raises or does not return one finite relevance for each
+    document.  The warning names the error by its type and, after an HTTP
+    error status, the status: an error's text may quote the key or the
+    reply.
+
+    Args:
+        query: The search query.
+        hits: The hits of the first stage, best first.
+        rerank: The reranker.
+        page_text: Returns the text of a hit's page, ``None`` when that is
+            no longer the text that was indexed.
+
+    Returns:
+        The hits, best first.
+    """
+    pool = hits[:RERANK_POOL]
+    if len(pool) < 2 or any(hit.by_page for hit in pool):
+        return hits
+    documents = [_rerank_document(hit, page_text(hit)) for hit in pool]
+    scores = [hit.score for hit in pool]
+    worker = ThreadPoolExecutor(max_workers=1)
+    try:
+        # ``submit`` starts a thread and takes the pool's semaphore:
+        # a Stop raised as either takes its lock would strand the worker.
+        relevances = tool_interrupt.result_interruptible(
+            tool_interrupt.call_without_injection(worker.submit, rerank, query, documents)
+        )
+        order = fused_order(scores, relevances)
+        fused = fused_scores(scores, relevances)
+    except Exception as error:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        named = type(error).__name__ + (f" (HTTP {status:d})" if isinstance(status, int) else "")
+        logger.warning("Memory rerank failed, the search keeps its first-stage order: %s", named)
+        return hits
+    finally:
+        worker.shutdown(wait=False)
+    reranked = [replace(pool[position], score=fused[position]) for position in order]
+    last = reranked[-1].score
+    return reranked + [replace(hit, score=min(hit.score, last)) for hit in hits[RERANK_POOL:]]
 
 
 class MemoryTools:
@@ -191,6 +352,13 @@ class MemoryTools:
         writer: One of :data:`WRITERS`, stored as ``writer`` in every page
             written.  Only an ``"agent"`` write sets the page's
             ``verified`` time (see :meth:`MemoryDir.write`).
+        rerank: Second stage of :meth:`search`: ``(query, documents) ->
+            the relevance of each document`` (see :func:`rerank_hits`).
+            Defaults to what
+            :func:`kiss.core.memoryfield.rerank.default_reranker` gives at
+            the first search: a cross-encoder hosted by OpenRouter when an
+            ``OPENROUTER_API_KEY`` is available and the stage is not
+            switched off, else none.
 
     Raises:
         ValueError: On an invalid domain name or writer.
@@ -204,11 +372,13 @@ class MemoryTools:
         domains: dict[str, str] | None = None,
         task_id: str = "",
         writer: str = AGENT,
+        rerank: Reranker | None = None,
     ) -> None:
         if writer not in WRITERS:
             raise ValueError(f"Invalid writer {writer!r}: use one of {', '.join(WRITERS)}.")
         self.task_id = task_id
         self.writer = writer
+        self._rerank = rerank
         self.memory = MemoryDir(root)
         self.index = VectorIndex(self.memory, embed=embed, model_code=model_code)
         self.domains: dict[str, str] = dict(domains or {})
@@ -224,6 +394,18 @@ class MemoryTools:
                 embed=self.index.embed,
                 model_code=self.index.model_code,
             )
+
+    @functools.cached_property
+    def rerank(self) -> Reranker | None:
+        """The second stage of :meth:`search`: the reranker given, else the default one.
+
+        The default is looked up at the first search, not when the tools
+        are made: :func:`~kiss.core.memoryfield.rerank.default_reranker`
+        reads the settings and looks for the caller's OpenRouter key.
+        """
+        if self._rerank is not None:
+            return self._rerank
+        return default_reranker()
 
     def tools(self) -> list:
         """The callables to register with ``KISSAgent.run(tools=...)``."""
@@ -282,31 +464,66 @@ class MemoryTools:
 
     @staticmethod
     def _search_one(
-        index: VectorIndex, query: str, k: int, cancel: threading.Event
+        index: VectorIndex, query: str, k: int, cancel: threading.Event,
+        generated: bool | None = None, synced: bool = False, by_page: bool = False,
     ) -> list[SearchHit]:
         """Sync one index and search it, embedding the query during the sync.
 
         The query's embedding request runs on a worker thread while the
         sync scans the directory (and embeds any changed pages), so the
         call costs about one embedding round trip instead of two.
+        With *synced* (and a *k* above zero) neither is made here: the
+        caller's search before this one synced the index and left it
+        the query's vector (:meth:`recall`, :meth:`_merged`), which the
+        index asks for again only once it no longer keeps it.  With
+        *by_page* the pages are ranked by page embedding alone.
         Once *cancel* is set the sync starts no further embedding batch
         and the search is skipped: nobody reads an abandoned worker's
-        hits (see :meth:`search`), and the search's lazy numpy import
-        would otherwise run on this thread, in the background, long
-        after the task thread has moved on.
+        hits (see :meth:`search`), and the search would otherwise load
+        the index's codes on this thread, in the background, long after
+        the task thread has moved on.
+
+        The sync of a large memory looks at no page file between two
+        passes over its directory, so the hits are compared with their
+        pages (:meth:`VectorIndex.stale`): those rewritten or deleted
+        since they were indexed, by an editor or a script, are indexed
+        again and the search is repeated, up to :data:`STALE_ROUNDS`
+        times and not once *cancel* is set.  A hit that is still not its
+        page then is left out, and so are those of a sync that failed,
+        with a warning in the log: a changed page that cannot be embedded
+        must not fail a search that has its other hits.
         """
         if k <= 0:
-            index.sync(cancel=cancel, backfill_seconds=BACKFILL_SECONDS)
+            _sync_for_search(index, cancel)
             return []
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            query_vector = pool.submit(index.embed_query, query)
-            index.sync(cancel=cancel, backfill_seconds=BACKFILL_SECONDS)
-            query_vector.result()  # re-raises an embedding failure
+        if not synced:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                query_vector = pool.submit(index.embed_query, query)
+                _sync_for_search(index, cancel)
+                query_vector.result()  # re-raises an embedding failure
         if cancel.is_set():
             return []
-        return index.search(query, k=k)
+        hits = index.search(query, k=k, by_page=by_page, generated=generated)
+        for _ in range(STALE_ROUNDS):
+            stale = index.stale(hits)
+            if not stale:
+                return hits
+            try:
+                index.sync(names=stale, cancel=cancel)
+            except Exception as error:
+                logger.warning(
+                    "Memory pages %s changed and could not be indexed again, the search "
+                    "leaves them out: %r", ", ".join(stale), error,
+                )
+                break
+            if cancel.is_set():
+                return []
+            hits = index.search(query, k=k, by_page=by_page, generated=generated)
+        return _current(index, hits)
 
-    def search(self, query: str, k: int, memory: str = "") -> list[SearchHit]:
+    def search(
+        self, query: str, k: int, memory: str = "", generated: bool | None = None
+    ) -> list[SearchHit]:
         """Search the selected memories concurrently and merge the best *k* hits.
 
         What ``memory_search`` prints and ``memory_pull`` reads, as hits:
@@ -338,11 +555,24 @@ class MemoryTools:
         page embedding (see :meth:`VectorIndex.search`), and those scores
         are lower than scores made with a statement: unless the memories
         agree, all of them are searched again by page embedding.
+        A hit whose page was rewritten or deleted since it was indexed is
+        not returned: each worker indexes such pages again
+        (:meth:`_search_one`), and the second search by page embedding
+        leaves them out (see :meth:`_merged` for the generated pages).
+
+        With a reranker (:attr:`rerank`), each memory is asked for at
+        least :data:`~kiss.core.memoryfield.rerank.RERANK_POOL` hits, and
+        the best of the merged hits are reordered by it before the cut to
+        *k* (:func:`rerank_hits`); a reranker that fails leaves them in
+        their first-stage order.
 
         Args:
             query: What to look for, as a question or topic.
             k: Maximum number of hits.
             memory: Search only this memory; empty searches every memory.
+            generated: ``None`` searches every page; ``False`` leaves the
+                generated pages out and ``True`` searches them alone
+                (see :meth:`VectorIndex.search`).
 
         Returns:
             The hits, best first.
@@ -353,6 +583,23 @@ class MemoryTools:
                 ``FileNotFoundError``; see :meth:`VectorIndex.sync`).
         """
         selected = self._selected(memory)
+        rerank = self.rerank if k > 0 else None
+        depth = k if rerank is None else max(k, RERANK_POOL)
+        found = self._found(selected, query, depth, generated)
+        hits = self._merged(selected, found, query, depth, generated)
+        if rerank is not None:
+            hits = rerank_hits(query, hits, rerank, self._hit_text)
+        return hits[:k]
+
+    def _found(
+        self, selected: dict[str, VectorIndex], query: str, k: int, generated: bool | None,
+        synced: bool = False, by_page: bool = False,
+    ) -> list[list[SearchHit]]:
+        """The *k* best hits of each *selected* memory, each found on a worker thread of its own.
+
+        See :meth:`search` for the threads, :meth:`_search_one` for *synced* and *by_page*.
+        """
+        _import_numpy()
         cancel = threading.Event()
         pool = ThreadPoolExecutor(max_workers=len(selected))
         try:
@@ -360,23 +607,44 @@ class MemoryTools:
             # a Stop raised as either takes its lock would strand a worker.
             futures = [
                 tool_interrupt.call_without_injection(
-                    pool.submit, self._search_one, index, query, k, cancel,
+                    pool.submit, self._search_one, index, query, k, cancel, generated, synced,
+                    by_page,
                 )
                 for index in selected.values()
             ]
-            found = [tool_interrupt.result_interruptible(future) for future in futures]
+            return [tool_interrupt.result_interruptible(future) for future in futures]
         finally:
             cancel.set()
             pool.shutdown(wait=False)
+
+    def _merged(
+        self, selected: dict[str, VectorIndex], found: list[list[SearchHit]], query: str, k: int,
+        generated: bool | None,
+    ) -> list[SearchHit]:
+        """The hits *found* in the *selected* memories as one list, best first, names qualified.
+
+        Memories that did not all rank the same way (by statement, or by page
+        embedding: see :meth:`search`) are searched again by page embedding, for
+        *k* hits each, and a hit that is no longer its page is left out.  The
+        generated pages alone are searched again as they were the first time
+        (:meth:`_found`), which indexes such a page again: :meth:`recall` finds
+        them after the reranker's request, without a sync of its own.
+        """
         if len({memory_hits[0].by_page for memory_hits in found if memory_hits}) > 1:
-            found = [index.search(query, k=k, by_page=True) for index in selected.values()]
+            if generated:
+                found = self._found(selected, query, k, True, synced=True, by_page=True)
+            else:
+                found = [
+                    _current(index, index.search(query, k=k, by_page=True, generated=generated))
+                    for index in selected.values()
+                ]
         hits = [
             replace(hit, name=_qualified(name, hit.name))
             for name, memory_hits in zip(selected, found, strict=True)
             for hit in memory_hits
         ]
         hits.sort(key=lambda hit: (-hit.score, hit.name))
-        return hits[:k]
+        return hits
 
     def _format_hits(self, hits: list[SearchHit]) -> str:
         """One line per hit (score, name, title, summary), then the statement that matched."""
@@ -396,13 +664,13 @@ class MemoryTools:
 
         The hit's score and statement position are those of the indexed
         text: they say nothing of a page another process has rewritten,
-        or deleted, since.
+        deleted or replaced by something that is no page, since.
         """
         _, memory_dir, page = self._locate(hit.name)
         try:
             data = read_page_bytes(memory_dir.page_path(page))
-        except FileNotFoundError:
-            return None  # deleted since the search
+        except (OSError, ValueError):
+            return None  # deleted since the search, or a directory, a pipe or a symlink now
         if hashlib.sha256(data).digest() != hit.digest:
             return None  # rewritten since it was indexed
         return data.decode("utf-8", errors="replace")
@@ -439,32 +707,51 @@ class MemoryTools:
         last update for a page without one) and summary — so the
         model reads a body only when it wants one.
 
+        The *k* pages are the best of those that are not generated: a
+        source's generated pages, however many, take none of their
+        places.  The best :data:`RECALL_GENERATED_PAGES` of those follow
+        under :data:`RECALL_GENERATED_HEADING`, found as the hits of a
+        search are (:meth:`_search_one`) but without a second sync of
+        the memories and without the reranker; when their search fails,
+        the block is that of the first.
+
         Args:
             task: The task text (clipped to :data:`RECALL_QUERY_CHARS`).
-            k: Maximum pages listed.
+            k: Maximum pages listed, apart from the generated ones.
 
         Returns:
             The Markdown block headed :data:`RECALL_HEADING`, or ``""``
             when nothing matches or the search fails (an embedding
             outage must not block the task).
         """
+        if k <= 0:
+            return ""
+        query = recall_query(task)
         try:
-            hits = self.search(recall_query(task), k)
+            hits = self.search(query, k, generated=False)
         except Exception:
             return ""
-        if not hits:
+        # That search synced the memories and embedded the query, whose vector each index
+        # keeps (its last ``QUERY_CACHE_SIZE`` queries).  A page rewritten between the two
+        # searches is listed once, where it was first: each memory is asked for as many
+        # more generated pages as that can leave out.
+        selected = self._selected("")
+        wanted = RECALL_GENERATED_PAGES + len(hits)
+        listed = {hit.name for hit in hits}
+        try:
+            found = self._found(selected, query, wanted, True, synced=True)
+            generated = [
+                hit
+                for hit in self._merged(selected, found, query, wanted, True)
+                if hit.name not in listed
+            ][:RECALL_GENERATED_PAGES]
+        except Exception:
+            generated = []
+        if not hits and not generated:
             return ""
-        lines = [RECALL_HEADING]
-        for hit in hits:
-            frontmatter = hit.frontmatter
-            verified = evidence_time(frontmatter)[1][:10]
-            line = f"- `{hit.name}`"
-            if verified:
-                line += f" ({verified})"
-            line += f": {hit.title}"
-            if hit.summary:
-                line += f" — {hit.summary}"
-            lines.append(line + _job_note(frontmatter))
+        lines = [RECALL_HEADING, *map(_recall_line, hits)]
+        if generated:
+            lines += [RECALL_GENERATED_HEADING, *map(_recall_line, generated)]
         lines.append("Read a page with memory_read(name) or several with memory_pull(query).")
         return "\n".join(lines)
 
@@ -600,7 +887,7 @@ class MemoryTools:
                 " Warning: the title or summary contains tool-call markup (such as "
                 "</summary>); write the page again with a clean title and summary."
             )
-        similar = self._index_page(memory, page.name)
+        similar = self._index_page(memory, page.name, compare=True)
         if similar:
             listed = ", ".join(
                 f"{_qualified(memory, other)} ({score:.2f})" for other, score in similar
@@ -612,25 +899,30 @@ class MemoryTools:
             )
         return f"Wrote {_qualified(memory, page.name)}.md ({size} bytes).{note}"
 
-    def _index_page(self, memory: str, name: str) -> list[tuple[str, float]]:
-        """Index the page just written and return the pages of its memory that nearly duplicate it.
+    def _index_page(self, memory: str, name: str, compare: bool) -> list[tuple[str, float]]:
+        """Index the page just written or deleted; with *compare*, return its near-duplicates.
 
-        The page's row is stored at once, so the next search has nothing
-        to embed for it.  The embedding request runs on a worker thread
-        and is given :data:`WRITE_INDEX_SECONDS`: a failed or slow request
-        costs the notice, never the write (the next search then indexes
-        the page).  A worker that is left behind, by a slow request or a
-        Stop, stores the row only while the store of the guest whose
-        page it is lies open, as in :meth:`search`.
+        The row of a page that was written is stored at once, so the next
+        search has nothing to embed for it; that of a page that was
+        deleted is removed, so the next search does not find it.  This
+        runs on a worker thread and is given :data:`WRITE_INDEX_SECONDS`:
+        a failed or slow embedding request costs the notice, never the
+        write, and the page is then indexed by the next search that goes
+        through the whole memory or that finds it by the row it had.  A
+        worker that is left behind, by a slow request or a Stop, stores
+        the row only while the store of the guest whose page it is lies
+        open, as in :meth:`search`.
 
         Returns:
             Up to :data:`DUPLICATE_PAGES` ``(page name, similarity)`` pairs
-            at :data:`DUPLICATE_THRESHOLD` or above, best first.
+            of pages of its memory at :data:`DUPLICATE_THRESHOLD` or above,
+            best first; none without *compare*.
         """
+        _import_numpy()
         pool = ThreadPoolExecutor(max_workers=1)
         try:
             future = tool_interrupt.call_without_injection(
-                pool.submit, _index_and_compare, self.indexes[memory], name,
+                pool.submit, _index_and_compare, self.indexes[memory], name, compare,
             )
             return tool_interrupt.result_interruptible(future, WRITE_INDEX_SECONDS)
         except Exception:
@@ -657,12 +949,19 @@ class MemoryTools:
         budget = max_output_chars or config.tool_output_default_chars
         budget = max(1, min(int(budget), config.tool_output_max_chars))
         lines = []
+        pages = 0  # in the memories selected
+        used = -1  # characters of the listing so far
         for memory_name, index in selected.items():
-            for name in index.memory.page_names():
+            names = index.memory.page_names()
+            pages += len(names)
+            for name in names:
+                if used >= budget:
+                    break  # the budget is used up: no further page is read
                 try:
                     page = index.memory.read(name)
                 except FileNotFoundError:
                     # Deleted by another process after page_names() listed it.
+                    pages -= 1
                     continue
                 line = f"{_qualified(memory_name, name)}  —  {page.title}"
                 if page.summary:
@@ -670,15 +969,18 @@ class MemoryTools:
                 # One physical line per page: the cut below counts pages
                 # by newlines, and a title or summary may contain some.
                 lines.append(" ".join(line.split("\n")))
+                used += len(lines[-1]) + 1
         if not lines:
             return "No memory pages yet."
         listing = "\n".join(lines)
-        if len(listing) <= budget:
+        if len(lines) == pages and len(listing) <= budget:
             return listing
-        kept = listing[:budget].rsplit("\n", 1)[0]
+        # The last line read is dropped where it crosses the budget, and
+        # kept where it ends at the budget, before the pages left unread.
+        kept = listing if len(listing) <= budget else listing[:budget].rsplit("\n", 1)[0]
         shown = kept.count("\n") + 1
         return (
-            f"{kept}\n... [{len(lines) - shown} more pages not shown: pass memory=<name> "
+            f"{kept}\n... [{pages - shown} more pages not shown: pass memory=<name> "
             f"to list one memory, memory_search(query) to find a page, or "
             f"max_output_chars up to {config.tool_output_max_chars}]"
         )
@@ -821,10 +1123,12 @@ class MemoryTools:
                 page of a domain memory.
         """
         try:
-            _, memory_dir, page = self._locate(name)
+            memory, memory_dir, page = self._locate(name)
             memory_dir.delete(page)
         except FileNotFoundError:
             return f"Error: no memory page named {name!r}."
         except (ValueError, TimeoutError) as e:
             return f"Error: {e}"
+        # The row goes now: a search of a large memory would find the page until its next pass.
+        self._index_page(memory, page.removesuffix(".md"), compare=False)
         return f"Deleted {name}."

@@ -2192,7 +2192,25 @@ restart_kiss_web_locked() {
 # also matches ``/``) matched against the path relative to the app
 # directory.  Every other ``*.py`` of the app is replaced by its ``.pyc``
 # in step [3/5].
+#
+# The ones that every install keeps: a customer's has no other.
+CUSTOMER_KEEP_SOURCE=(
+    # Read as text by the webapp's version check (web_server._parse_version_py)
+    # and by hatchling for the project version.
+    "src/kiss/core/_version.py"
+    # Programs of the private package that it starts by their ``.py`` path
+    # (page_sweep.py, build_preview.py), and the check that SDLC writes
+    # into a project's repository as text (gitrules.py).
+    "singularity/multiuser/page_zero.py"
+    "singularity/sdlc/build_redact.py"
+    "singularity/sdlc/gitcheck.py"
+)
+# A customer's install loads the SEAs from their ``.pyc``
+# (write_sea_declarations), and the modules below that are shipped to
+# another machine belong to a SEA that does nothing there
+# (/sync_history_and_memory).
 COMPILE_KEEP_SOURCE=(
+    "${CUSTOMER_KEEP_SOURCE[@]}"
     # The bundled SEAs: ``run_agent``, the ``sea`` CLI and the webapp
     # load them from their ``.py`` path (sea_commands.py, sea_lint.py).
     "src/kiss/agents/seas/*"
@@ -2204,9 +2222,6 @@ COMPILE_KEEP_SOURCE=(
     # The ``/cron`` built-in command (BUILTIN_COMMANDS in sea_commands.py):
     # a SEA script like the others, located through its module name.
     "src/kiss/agents/sorcar/cron_agent.py"
-    # Read as text by the webapp's version check (web_server._parse_version_py)
-    # and by hatchling for the project version.
-    "src/kiss/core/_version.py"
     # kiss.scripts.sync_db ships its own source (``__file__``) and these
     # four modules' to the remote machine it synchronizes the database with.
     "src/kiss/scripts/sync_db.py"
@@ -2219,12 +2234,6 @@ COMPILE_KEEP_SOURCE=(
     # scripts/sync-memory.sh runs it as a script.
     "src/kiss/scripts/merge_memory_pages.py"
 )
-# The one of them that a customer's install keeps: the version, a line
-# of text that hatchling and the webapp's version check read.  The SEAs
-# are loaded from their ``.pyc`` there (write_sea_declarations), and the
-# modules that are shipped to another machine belong to a SEA that does
-# nothing on a customer's (/sync_history_and_memory).
-CUSTOMER_KEEP_SOURCE=("src/kiss/core/_version.py")
 
 keep_source() {
     # True when the app-relative path $1 stays a script: it is in

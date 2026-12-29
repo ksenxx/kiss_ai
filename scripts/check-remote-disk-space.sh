@@ -11,7 +11,8 @@
 #         NEED_BYTES=<n> scripts/check-remote-disk-space.sh     (on the machine itself)
 #
 #   NEED_BYTES  what the deploy is about to write under $HOME (required)
-#   DB_BYTES    the part of that which is the task database (for the message)
+#   DB_BYTES    the part of that which is the task database (for the message);
+#               0 when none travels, as to a customer's machine
 #   TARGET      how the deploying machine addresses this one, so the commands
 #               this script suggests can be pasted as they are
 #
@@ -92,11 +93,17 @@ if [ "$FREE_BYTES" -ge "$NEED_BYTES" ]; then
 fi
 
 # --- Not enough: say what would fit where -----------------------------------
-HEADROOM_BYTES=$((NEED_BYTES > DB_BYTES ? NEED_BYTES - DB_BYTES : 0))
+if [ "$DB_BYTES" -gt 0 ]; then
+    HEADROOM_BYTES=$((NEED_BYTES > DB_BYTES ? NEED_BYTES - DB_BYTES : 0))
+    NEEDS="$(human "$NEED_BYTES"): $(human "$DB_BYTES") for the task database (~/.kiss/history.db and events.db, with their archive) plus $(human "$HEADROOM_BYTES") for the checkout,"
+    BEYOND=" beyond the database"
+else
+    NEEDS="$(human "$NEED_BYTES") for the app,"
+    BEYOND=""
+fi
 err "Not enough room on $HOST: $(human "$FREE_BYTES") free in $HOME (the $(human "$SIZE_BYTES") filesystem at $MOUNT)," \
-    "and the deploy needs about $(human "$NEED_BYTES"):" \
-    "$(human "$DB_BYTES") for the task database (~/.kiss/history.db and events.db, with their archive) plus $(human "$HEADROOM_BYTES") for the checkout," \
-    "its Python environment (.venv, ~/.cache/uv) and the tools install.sh brings (code-server, Node.js)."
+    "and the deploy needs about $NEEDS" \
+    "its Python environment (.venv, ~/.cache/uv) and the tools install.sh brings (uv, Python, Chromium, cloudflared)."
 
 # The five largest things in the home directory, so the reader knows whether
 # there is anything to remove.  -x keeps du on this one filesystem.
@@ -132,5 +139,5 @@ else
         "(ssh $TARGET 'sudo -n bash -s -- /mount/point' < scripts/move-home-to-disk.sh), or free room there" \
         "(sudo journalctl --vacuum-size=200M; sudo apt-get clean), then deploy again."
 fi
-err "SORCAR_DISK_HEADROOM_GB sets how much room is asked for beyond the database; SORCAR_SKIP_DISK_CHECK=1 deploys anyway."
+err "SORCAR_DISK_HEADROOM_GB sets how much room is asked for$BEYOND; SORCAR_SKIP_DISK_CHECK=1 deploys anyway."
 exit 1

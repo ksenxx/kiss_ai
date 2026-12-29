@@ -186,6 +186,14 @@ def _fades(opacities: list[float], rising: bool) -> bool:
 # what it ends with: one that is set past its end is over, and tells
 # the page so (one that plays backwards ends at its start).  An
 # endless one (a mark that turns) fades and moves nothing.
+# The browser begins the animations that were made in one step at
+# one time, unless they are set on while they wait for their first
+# frame: on the welcome page the slide of a part (a translate) then
+# begins after the animation of the row that makes room (heights),
+# one frame after it on an idle machine and 70 ms and more on a busy
+# one.  A test of what the page does once such a row has settled
+# records without looking ahead (WELCOME_PARTS_JS): main.js takes a
+# part that still slides then for one that is still seen (endRowSettle).
 AHEAD_JS = """read => {
   const frame = 1000 / 60;
   const runs = [];
@@ -825,18 +833,32 @@ def test_a_page_that_is_hidden_ends_what_was_under_way(
     _ended(shown, hidden=False)
 
 
-# Record, after every frame from now on, the opacity of the element
-# *selector*, or null while the browser does not display it.
+# Record, after every frame from now on, the `opacity` of the element
+# *selector*, or null while the browser does not display it, and for
+# how many milliseconds its opacity still fades (`left`, 0 when no
+# fade of it runs).  Each frame has its `clock`, and in its `ahead`
+# what the next frames draw of the element (AHEAD_JS).  A frame is
+# read once it is laid out (EVERY_FRAME_JS): a message posted from the
+# frame is handled a frame or more later on a machine that runs other
+# tests, and a fade of 120 ms was then on record as one step and the
+# element gone (a run of the whole suite, Linux, 2026-12-28: 1, 0.84,
+# none).
 WATCH_JS = """selector => {
+  const ahead = """ + AHEAD_JS + """;
   const seen = window.__watched = [];
   const el = document.querySelector(selector);
-  const channel = new MessageChannel();
-  channel.port1.onmessage = () => {
+  const read = () => {
     const style = getComputedStyle(el);
-    seen.push(style.display === 'none' ? null : Number(style.opacity));
+    return {opacity: style.display === 'none' ? null : Number(style.opacity)};
   };
-  const tick = () => { channel.port2.postMessage(0); requestAnimationFrame(tick); };
-  requestAnimationFrame(tick);
+  const left = () => Math.max(0, ...el.getAnimations().map(run => {
+    const fades = run.effect && run.effect.getKeyframes().some(step => 'opacity' in step);
+    const rest = fades && run.playbackRate > 0
+      ? (run.effect.getComputedTiming().endTime - run.currentTime) / run.playbackRate : 0;
+    return run.playState === 'running' && rest !== Infinity ? rest : 0;
+  }));
+  (""" + EVERY_FRAME_JS + """)(() => seen.push(Object.assign(
+    read(), {left: left(), clock: document.timeline.currentTime, ahead: ahead(read)})));
 }"""
 
 
@@ -857,10 +879,25 @@ def test_the_clear_button_of_a_search_box_comes_and_goes_by_its_opacity(
     finally:
         session.close()
     assert session.errors == [] and query == ""
-    shown = [opacity for opacity in seen if opacity is not None]
-    full = max(index for index, opacity in enumerate(shown) if opacity >= FULL)
-    assert _fades(shown[: full + 1], rising=True), shown
-    assert _fades(shown[full:], rising=False) and seen[-1] is None, shown
+    drawn = [index for index, frame in enumerate(seen) if frame["opacity"] is not None]
+    full = max(index for index in drawn if seen[index]["opacity"] >= FULL)
+    came = _on_time(seen[drawn[0] : full + 1], "opacity")
+    assert _fades(came, rising=True), came
+    # The frame that shows the button no more ends its fade (it counts as
+    # 0): the steps that no frame drew before it are those the last frame
+    # with the button told of.
+    went = _on_time(seen[full : drawn[-1] + 2], "opacity")
+    assert _fades(went, rising=False) and seen[-1]["opacity"] is None, went
+    # Neither fade is cut short.  One that is, on a machine whose frames
+    # come late, reads as whole above: the steps that _on_time fills in
+    # are what the fade told ahead, drawn or not.  So the frame after a
+    # frame of a fade, if it shows no fade or no button, comes no sooner
+    # than that fade's end, but for the time of a frame (what the two
+    # times are read to).
+    for frame, after in itertools.pairwise(seen):
+        if frame["left"] and (after["opacity"] is None or not after["left"]):
+            early = frame["left"] - (after["clock"] - frame["clock"])
+            assert early <= FRAME_MS, (early, frame, after)
 
 
 # ---- misc: the sticky task prompt and the row of a task that loads ----
@@ -870,44 +907,109 @@ def test_the_clear_button_of_a_search_box_comes_and_goes_by_its_opacity(
 # `inert`: what scripts read of it), the task panel it stands for
 # (`held`: the page holds it back; `panel`: the opacity it is drawn
 # at, 0 once it is clipped away), the row that tells of a task that
-# loads (`row`: its opacity, whether it is `leaving` and whether it is
+# loads (`row`: its opacity, whether it is `leaving`, for how many
+# milliseconds what fades on it still runs (`left`) and whether it is
 # the `last` of the transcript; null where there is none), the time
-# (`t`), how many `tasks` the transcript shows and how often the page
-# has `asked` a daemon that takes its time for the chat's next task.
+# (`t`) and how many `tasks` the transcript shows.
 # Each frame has its `clock`, and in its `ahead` what the next frames
-# draw of the prompt, the panel and the row (AHEAD_JS).
+# draw of the prompt, the panel and the row (AHEAD_JS).  A frame is
+# read once it is laid out (EVERY_FRAME_JS): a message posted from
+# the frame is handled a frame or more later on a machine that runs
+# other tests, when the fade that the frame began is over, and no
+# frame tells what that fade drew.  The fades of one step start
+# together, once the compositor has drawn the first frame of the
+# prompt's; the panel's, which the page's thread runs itself, starts
+# at once and ahead of the prompt's when it is set on while it still
+# waits (AHEAD_JS).  So a frame in which an animation of the
+# prompt, the panel or the row waits as it did in the frame before
+# sets none on, and tells what that frame told.  The animations of
+# other elements do not count: what the pointer is over changes as
+# the transcript scrolls under it, and its transitions wait in frames
+# of their own.
 READER_JS = """() => {
   const ahead = """ + AHEAD_JS + """;
   const frames = window.__reader = [];
   const prompt = document.querySelector('.sticky-task');
   const opacity = el => Number(getComputedStyle(el).opacity);
-  const channel = new MessageChannel();
-  channel.port1.onmessage = () => {
+  const left = el => Math.max(0, ...el.getAnimations().map(run => {
+    const end = run.effect ? run.effect.getComputedTiming().endTime : 0;
+    const rest = run.playbackRate > 0 ? (end - run.currentTime) / run.playbackRate : 0;
+    return run.playState === 'running' && rest !== Infinity ? rest : 0;
+  }));
+  const waited = new WeakSet();
+  let told = [];
+  (""" + EVERY_FRAME_JS + """)(() => {
     const panels = document.querySelectorAll('#output .ev.task-panel');
     const row = document.querySelector('#output > .adjacent-loader');
     const read = () => ({
       prompt: prompt.getClientRects().length ? opacity(prompt) : null,
       panel: getComputedStyle(panels[0]).clipPath === 'none' ? opacity(panels[0]) : 0,
       row: row && {
-        opacity: opacity(row), leaving: 'leaving' in row.dataset,
+        opacity: opacity(row), leaving: 'leaving' in row.dataset, left: left(row),
         last: row === row.parentElement.lastElementChild,
       },
     });
-    frames.push(Object.assign(read(), {
-      t: performance.now(), clock: document.timeline.currentTime, ahead: ahead(read),
+    const frame = read();
+    const waiting = [prompt, panels[0], row].flatMap(el => el ? el.getAnimations() : [])
+      .filter(run => run.pending);
+    if (!waiting.some(run => waited.has(run))) told = ahead(read);
+    for (const run of waiting) waited.add(run);
+    frames.push(Object.assign(frame, {
+      t: performance.now(), clock: document.timeline.currentTime, ahead: told,
       tasks: panels.length,
-      asked: (window.__postedMessages || []).filter(
-        said => said.type === 'getAdjacentTask' && said.direction === 'next').length,
       hidden: prompt.hidden,
       inert: prompt.inert,
       held: panels[0].classList.contains('task-held'),
     }));
-  };
-  const tick = () => { channel.port2.postMessage(0); requestAnimationFrame(tick); };
-  requestAnimationFrame(tick);
+  });
 }"""
 # The frames recorded since they were last taken.
 FRAMES_JS = "() => window.__reader.splice(0)"
+# A step of the reader is over: the last frame that READER_JS noted
+# shows the prompt, or shows none (*shown*), and has no next frame to
+# draw.  On a machine that runs other tests the 400 ms after a step
+# pass before the frames of its fades are drawn.
+READ_OVER_JS = """shown => {
+  const last = window.__reader.at(-1);
+  return !!last && (last.prompt !== null) === shown && !last.ahead.length;
+}"""
+# The task that the page asked for is in the transcript, the *tasks*th
+# of it: the last frame that READER_JS noted shows that many and no
+# row that leaves, and has no next frame to draw.  On a machine that
+# runs other tests the row is still leaving 400 ms after its answer.
+LOADED_JS = """tasks => {
+  const last = window.__reader.at(-1);
+  return !!last && last.tasks === tasks && !(last.row && last.row.leaving)
+    && !last.ahead.length;
+}"""
+# The daemon's `answer` to the page's request for the chat's next
+# task, the `asked`th of them: at once, in the page's own time, or
+# `late`, once the row that tells of the task is drawn in full, as
+# READER_JS reads it.  A test that waits for the frame of the request
+# and sends the answer then is 300 ms late on a machine that runs
+# other tests, and the task that loads at once has its row there; an
+# answer that comes after a time told in milliseconds comes there
+# before a second frame has drawn the row.  The page asks once for a
+# jump: one that has asked more often when its answer is due (twice
+# in one step, or again while its row comes) gets none, and is told.
+NEXT_TASK_JS = """([asked, late, answer]) => new Promise((done, fail) => {
+  const patience = performance.now() + 30000;
+  const asks = () => window.__postedMessages.filter(
+    said => said.type === 'getAdjacentTask' && said.direction === 'next').length;
+  const drawn = () => {
+    const last = window.__reader.at(-1);
+    return !!last && !!last.row && last.row.opacity === 1 && !last.ahead.length;
+  };
+  const wait = () => {
+    const count = asks();
+    if (count > asked) {
+      fail(new Error('the page asked ' + count + ' times for its next task, not ' + asked));
+    } else if (count === asked && (!late || drawn())) done(window.__post(answer));
+    else if (performance.now() > patience) fail(new Error('the page does not ask, or no row'));
+    else setTimeout(wait);
+  };
+  wait();
+})"""
 # The reader jumps to `top` of the transcript (a key, a link) in one step, at the time returned.
 JUMP_JS = """top => {
   document.querySelector('#output').scrollTop = top;
@@ -933,11 +1035,27 @@ READ_LATE_JS = """async where => {
   await (""" + READ_ON_JS + """)(where);
   late.disconnect();
 }"""
-# The reader jumps to `top` of the transcript and back to its start a moment later.
+# The reader jumps to `top` of the transcript, and back to its start
+# once the page has drawn the task panel well on its way out under a
+# prompt that came: a fifth of it gone, as READER_JS reads it.  A
+# moment told in milliseconds does not do: a machine that runs other
+# tests draws the first frame of the jump after it, or the frame
+# after that one when the fades are over.
 BLINK_JS = """async top => {
   const output = document.querySelector('#output');
+  const prompt = document.querySelector('.sticky-task');
+  const panel = document.querySelector('#output .ev.task-panel');
+  const leaving = () => {
+    const look = getComputedStyle(panel);
+    return prompt.getClientRects().length > 0
+      && (look.clipPath !== 'none' || Number(look.opacity) <= 0.8);
+  };
   output.scrollTop = top;
-  await new Promise(done => setTimeout(done, 100));
+  const patience = performance.now() + 30000;
+  while (!leaving()) {
+    if (performance.now() > patience) throw new Error('the task panel does not leave');
+    await new Promise(requestAnimationFrame);
+  }
   output.scrollTop = 0;
 }"""
 
@@ -955,22 +1073,24 @@ def read_task(request: Any, playwright: Any, page_url: str) -> Iterator[dict[str
         session.press_at(*scenarios.header_point(session, scenarios.TRAJECTORY, 0, False))
         session.wait(600)
         session.page.evaluate(READER_JS)
-        for name, script, where in (
-            ("down", JUMP_JS, 1500), ("up", JUMP_JS, 0),
-            ("on", READ_ON_JS, [0, 90, 2]), ("back", READ_ON_JS, [90, 0, -2]),
-            ("late", READ_LATE_JS, [0, 90, 2]), ("home", READ_ON_JS, [90, 0, -2]),
+        for name, script, where, shown in (
+            ("down", JUMP_JS, 1500, True), ("up", JUMP_JS, 0, False),
+            ("on", READ_ON_JS, [0, 90, 2], True), ("back", READ_ON_JS, [90, 0, -2], False),
+            ("late", READ_LATE_JS, [0, 90, 2], True), ("home", READ_ON_JS, [90, 0, -2], False),
         ):
             session.phase(name, moves=scenarios.ROWS + ("target",))
             session.page.evaluate(script, where)
             session.wait(400)
+            session.page.wait_for_function(READ_OVER_JS, arg=shown)
             steps[name] = session.page.evaluate(FRAMES_JS)
-        # The last jump is seen five times slower than it is: its fades
-        # are a part of their way when the reader is back.
+        # The last jump is seen over thirty times slower than it is:
+        # its fades are a part of their way when the reader is back, on
+        # a machine that takes a second for a frame too.
         session.cdp.send("Animation.enable")
-        session.cdp.send("Animation.setPlaybackRate", {"playbackRate": 0.2})
+        session.cdp.send("Animation.setPlaybackRate", {"playbackRate": 0.03})
         session.phase("blink", moves=scenarios.ROWS + ("target",))
         session.page.evaluate(BLINK_JS, 1500)
-        session.wait(1200)
+        session.page.wait_for_function(READ_OVER_JS, arg=False)
         steps["blink"] = session.page.evaluate(FRAMES_JS)
         steps["pops"] = session.end(False)[0]["pops"]
     finally:
@@ -987,14 +1107,14 @@ def test_the_sticky_task_prompt_and_its_panel_change_places_by_their_opacity(
     # panel back; the pictures follow.
     came = [frame for frame in read_task["down"] if frame["prompt"] is not None]
     assert all(not frame["hidden"] and frame["held"] for frame in came), came[:3]
-    assert _fades([frame["prompt"] for frame in came], rising=True), came[:9]
-    assert _fades([frame["panel"] for frame in came], rising=False), came[:9]
+    assert _fades(_on_time(came, "prompt"), rising=True), came[:9]
+    assert _fades(_on_time(came, "panel"), rising=False), came[:9]
     # Back at the task's top the prompt is hidden at once and takes no
     # press, and its panel is free.
     left = [frame for frame in read_task["up"] if frame["hidden"]]
     assert left and all(frame["inert"] and not frame["held"] for frame in left), left[:3]
-    assert _fades([frame["prompt"] or 0 for frame in left], rising=False), left[:9]
-    assert _fades([frame["panel"] for frame in left], rising=True), left[:9]
+    assert _fades(_on_time(left, "prompt"), rising=False), left[:9]
+    assert _fades(_on_time(left, "panel"), rising=True), left[:9]
     prompt = [pop for pop in read_task["pops"] if "sticky-task" in pop["element"]]
     assert prompt == []
 
@@ -1015,12 +1135,15 @@ def test_a_reader_who_jumps_back_at_once_sees_the_prompt_and_its_panel_turn_wher
     read_task: dict[str, Any],
 ) -> None:
     """Neither is cut and neither starts anew: each fades back from what its reader saw of it."""
-    prompt = [frame["prompt"] or 0.0 for frame in read_task["blink"]]
-    panel = [frame["panel"] for frame in read_task["blink"]]
+    frames = read_task["blink"]
+    prompt = [frame["prompt"] or 0.0 for frame in frames]
+    panel = [frame["panel"] for frame in frames]
     most, least = prompt.index(max(prompt)), panel.index(min(panel))
     assert 0 < prompt[most] < FULL and 0 < panel[least] < FULL, (prompt[most], panel[least])
-    assert _fades(prompt[: most + 1], rising=True) and _fades(prompt[most:], rising=False), prompt
-    assert _fades(panel[: least + 1], rising=False) and _fades(panel[least:], rising=True), panel
+    assert _fades(_on_time(frames[: most + 1], "prompt"), rising=True), prompt
+    assert _fades(_on_time(frames[most:], "prompt"), rising=False), prompt
+    assert _fades(_on_time(frames[: least + 1], "panel"), rising=False), panel
+    assert _fades(_on_time(frames[least:], "panel"), rising=True), panel
 
 
 @pytest.mark.parametrize("motion", ["no-preference", "reduce"])
@@ -1044,16 +1167,20 @@ def test_the_row_of_a_task_that_loads_shows_after_300_ms_and_comes_and_leaves_by
     page.evaluate(_CLICK, ".trajectory-h")
     page.wait_for_timeout(600)
     page.evaluate(READER_JS)
+    # A frame from before the jump is on record: with reduced motion
+    # no later one shows the task panel.
+    page.wait_for_function("() => window.__reader.length")
     loads = []
     # The reader jumps to the end of the chat, where the page asks for
-    # the chat's next task: the daemon answers at once, then after 700 ms.
-    for asked, wait in ((1, 0), (2, 700)):
+    # the chat's next task: the daemon answers at once, then once the
+    # row has come.
+    for asked, late in ((1, False), (2, True)):
         jumped = page.evaluate(JUMP_JS, 1e6)
-        page.wait_for_function(
-            "asked => window.__reader.some(frame => frame.asked === asked)", arg=asked)
-        page.wait_for_timeout(wait)
-        page.evaluate(_PLAIN, {**answer, "task_id": str(42 + asked), "task": "Describe it."})
+        page.evaluate(
+            NEXT_TASK_JS,
+            [asked, late, {**answer, "task_id": str(42 + asked), "task": "Describe it."}])
         page.wait_for_timeout(400)
+        page.wait_for_function(LOADED_JS, arg=asked + 1)
         loads.append(page.evaluate(FRAMES_JS))
     # The page asks once more and shows the row.  Its reader opens a new
     # chat and comes back: the row, whose answer never came, is not there.
@@ -1073,19 +1200,31 @@ def test_the_row_of_a_task_that_loads_shows_after_300_ms_and_comes_and_leaves_by
     # The row comes once the task has taken 300 ms to load, and before its answer.
     rows = [frame for frame in slow if frame["row"]]
     assert rows[0]["t"] - jumped >= 300, (jumped, rows[0])
-    stays = [frame["row"]["opacity"] for frame in rows if not frame["row"]["leaving"]]
-    leaves = [frame["row"]["opacity"] for frame in rows if frame["row"]["leaving"]]
+    stays = _on_time([frame for frame in rows if not frame["row"]["leaving"]], "row", "opacity")
     assert _fades(stays, rising=True) if faded else set(stays) == {1}, stays[:9]
-    # The task takes the row's place at once: the row leaves under it.
+    # The task takes the row's place at once: the row leaves under it,
+    # from the first frame that shows it leaving to the frame without it.
     assert all(frame["row"]["last"] for frame in rows)
-    assert [frame["tasks"] for frame in rows if frame["row"]["leaving"]] == [3] * len(leaves)
+    leaving = [frame for frame in rows if frame["row"]["leaving"]]
+    assert [frame["tasks"] for frame in leaving] == [3] * len(leaving)
+    leaves = _on_time(slow[slow.index(leaving[0]):], "row", "opacity") if leaving else []
     assert _fades(leaves, rising=False) if faded else leaves == [], leaves
+    # The row is there until its fade is over.  One that is taken away
+    # sooner is cut, on a machine whose frames come late too: the steps
+    # that _on_time fills in there are what the fade told ahead, drawn
+    # or not.  So the frame without the row comes no sooner than the
+    # fade's end, as the last frame with the row tells it, but for the
+    # time of a frame (what the two times are read to).
+    if leaving:
+        gone = slow[slow.index(leaving[-1]) + 1]
+        early = leaving[-1]["row"]["left"] - (gone["clock"] - leaving[-1]["clock"])
+        assert early <= FRAME_MS, (early, leaving[-1], gone)
     assert slow[-1]["tasks"] == 3 and not slow[-1]["row"]
     # The prompt of the task the reader jumped into came by its opacity,
     # and the task panel left by it.
-    came = [frame["prompt"] for frame in fast if frame["prompt"] is not None]
+    came = _on_time([frame for frame in fast if frame["prompt"] is not None], "prompt")
     assert _fades(came, rising=True) if faded else set(came) == {1}, came[:9]
-    left = [frame["panel"] for frame in fast]
+    left = _on_time(fast, "panel")
     assert _fades(left, rising=False) if faded else set(left) == {0, 1}, left[:9]
 
 
@@ -1718,6 +1857,10 @@ def test_the_welcome_page_leaves_from_where_it_stood_when_a_prompt_of_two_lines_
     assert held == ""
     # The page was whole before the Send and was seen to go after it.
     assert frames[0]["opacity"] == 1 and frames[-1]["opacity"] < 0.9, frames
+    # While it is whole, before the Send and in the first frame of its way out, the page
+    # stands in one place to the step of the layout: it is pinned in the rows it had.
+    whole = {tuple(frame["tops"]) for frame in frames if frame["opacity"] == 1}
+    assert len(whole) == 1, whole
     hops = [
         (before, after) for before, after in itertools.pairwise(frames)
         if after["opacity"] > 0.9
@@ -1729,26 +1872,39 @@ def test_the_welcome_page_leaves_from_where_it_stood_when_a_prompt_of_two_lines_
 # Note in `window.__parts`, after every frame from now on, what is
 # drawn of the welcome page's first starter and of its logo: the top
 # and the height of its box and how opaque it is, or null for a part
-# that has no height (the logo of a page too low for one).
-WELCOME_PARTS_JS = """() => {
+# that has no height (the logo of a page too low for one); the two as
+# the layout has them, to its step, are its `box`.  Each frame
+# has its `clock`, and in its `ahead` what the next frames draw of the
+# two where *looks* is true (AHEAD_JS, which tells when not to look).
+WELCOME_PARTS_JS = """looks => {
+  const ahead = """ + AHEAD_JS + """;
   const parts = {starter: '#welcome .welcome-chip', logo: '#welcome .welcome-logo'};
   const round = value => Math.round(value * 10) / 10;
   window.__parts = [];
-  const channel = new MessageChannel();
-  const tick = () => { channel.port2.postMessage(0); requestAnimationFrame(tick); };
-  channel.port1.onmessage = () => {
+  const read = () => {
     const frame = {};
     for (const [name, selector] of Object.entries(parts)) {
       const el = Array.from(document.querySelectorAll(selector)).find(part => part.offsetHeight);
       const box = el && el.getBoundingClientRect();
       frame[name] = el && {
-        top: round(box.top), height: round(box.height),
+        top: round(box.top), height: round(box.height), box: [box.top, box.height],
         opacity: Number(getComputedStyle(el).opacity),
       };
     }
-    window.__parts.push(frame);
+    return frame;
   };
-  requestAnimationFrame(tick);
+  (""" + EVERY_FRAME_JS + """)(() => window.__parts.push(Object.assign(
+    read(), {clock: document.timeline.currentTime, ahead: looks ? ahead(read) : []})));
+}"""
+
+# The welcome page is at rest, with its logo or without it (*logo*):
+# the last frame that WELCOME_PARTS_JS noted, looking ahead, shows it
+# so and has no next frame to draw.  On a machine that runs other
+# tests a panel is still on its way 700 ms after its press, and the
+# frame read then tells neither where the page stood nor how it ends.
+WELCOME_AT_REST_JS = """logo => {
+  const last = window.__parts.at(-1);
+  return !!last && !!last.logo === logo && !last.ahead.length;
 }"""
 
 
@@ -1780,8 +1936,9 @@ def test_the_welcome_page_glides_into_the_room_that_a_panel_gives_up(
                 session.phase("open the settings")
             session.press("#settings-row")
         session.wait(700)
-        session.page.evaluate(WELCOME_PARTS_JS)
+        session.page.evaluate(WELCOME_PARTS_JS, True)
         session.wait(100)
+        session.page.wait_for_function(WELCOME_AT_REST_JS, arg=False)
         pressed = session.page.evaluate("() => window.__parts.length")
         if panel == "tips":
             # The button of the tips is in their shadow tree.
@@ -1789,6 +1946,7 @@ def test_the_welcome_page_glides_into_the_room_that_a_panel_gives_up(
         else:
             session.press("#settings-panel-close")
         session.wait(700)
+        session.page.wait_for_function(WELCOME_AT_REST_JS, arg=True)
         frames = session.page.evaluate("() => window.__parts")
         raw = session.end(False)[0]
     finally:
@@ -1797,12 +1955,18 @@ def test_the_welcome_page_glides_into_the_room_that_a_panel_gives_up(
     assert raw["pops"] == [] and raw["moves"] == []
     stood, move = frames[pressed - 1], frames[pressed:]
     assert stood["logo"] is None and move[-1]["logo"], (stood, move[-1])
-    tops = [frame["starter"]["top"] for frame in move]
+    # The steps of the glide and of the fade are those of a machine that draws every
+    # frame (_on_time): a busy one draws the two ends of each and no step between.
+    assert all(frame["starter"] for frame in move), move
+    tops = _on_time(move, "starter", "top")
     assert tops[0] == stood["starter"]["top"] and len(set(tops)) >= 3, (stood, tops)
     assert tops == sorted(tops, reverse=True), tops
+    # The logo stays to the step of the layout: a row that is held a step lower than it
+    # ends has its part drawn a pixel off where that step crosses a pixel's edge.
     logo = [frame["logo"] for frame in move if frame["logo"]]
-    assert len({(part["top"], part["height"]) for part in logo}) == 1, logo
-    assert _fades([part["opacity"] for part in logo], rising=True), logo
+    assert len({tuple(part["box"]) for part in logo}) == 1, logo
+    shown = _on_time(move, "logo", "opacity")
+    assert _fades(shown, rising=True), shown
 
 
 @pytest.mark.parametrize("profile", ["desktop", "phone"])
@@ -1825,8 +1989,9 @@ def test_the_welcome_page_glides_into_the_room_that_a_panel_leaves_it(
         if panel == "settings" and session.touch:
             scenarios.turn_card(session, "chats", scenarios.SLOW_DRAG, True)
             session.phase("open the settings")
-        session.page.evaluate(WELCOME_PARTS_JS)
+        session.page.evaluate(WELCOME_PARTS_JS, True)
         session.wait(100)
+        session.page.wait_for_function(WELCOME_AT_REST_JS, arg=True)
         pressed = session.page.evaluate("() => window.__parts.length")
         if panel == "tips":
             session.page.evaluate(scenarios.WANT_TIPS_JS)
@@ -1834,6 +1999,7 @@ def test_the_welcome_page_glides_into_the_room_that_a_panel_leaves_it(
         else:
             session.press("#settings-row")
         session.wait(700)
+        session.page.wait_for_function(WELCOME_AT_REST_JS, arg=False)
         frames = session.page.evaluate("() => window.__parts")
         raw = session.end(False)[0]
     finally:
@@ -1842,12 +2008,24 @@ def test_the_welcome_page_glides_into_the_room_that_a_panel_leaves_it(
     assert raw["pops"] == [] and raw["moves"] == []
     stood, move = frames[pressed - 1], frames[pressed:]
     assert stood["logo"] and move[-1]["logo"] is None, (stood, move[-1])
-    tops = [frame["starter"]["top"] for frame in move]
+    # The steps of the glide and of the fade are those of a machine that draws every
+    # frame (_on_time): a busy one draws the two ends of each and no step between.
+    assert all(frame["starter"] for frame in move), move
+    tops = _on_time(move, "starter", "top")
     assert tops[0] == stood["starter"]["top"] and len(set(tops)) >= 3, (stood, tops)
     assert tops == sorted(tops), tops
     logo = [frame["logo"] for frame in move if frame["logo"]]
     assert {part["height"] for part in logo} == {stood["logo"]["height"]}, logo
-    assert _fades([part["opacity"] for part in logo], rising=False), logo
+    # The fade is in order frame by frame, with two steps at least between its ends.  Past
+    # the end of a fade out a frame tells of its next frames what the fade ends with, a hair
+    # over nothing (AHEAD_JS): the lowest step that no frame drew may be that one, and is
+    # not counted.  Two steps are what a fade of 35 ms drawn on time has too: how long the
+    # fade takes is not what this proves, here or before the frames were told ahead.
+    shown = _on_time(move, "logo", "opacity")
+    steps = {opacity for opacity in shown if 0 < opacity < FULL}
+    told = steps - {part["opacity"] for part in logo}
+    assert shown == sorted(shown, reverse=True), shown
+    assert len(steps - {min(told, default=0)}) >= 2, shown
 
 
 def test_the_logo_fades_in_from_nothing_when_a_panel_closes_right_after_it_opened(
@@ -1862,7 +2040,7 @@ def test_the_logo_fades_in_from_nothing_when_a_panel_closes_right_after_it_opene
     session = _harness("session").Session(playwright, page_url, "desktop")
     try:
         session.begin()
-        session.page.evaluate(WELCOME_PARTS_JS)
+        session.page.evaluate(WELCOME_PARTS_JS, False)
         session.press("#settings-row")
         session.page.wait_for_function(
             "() => document.querySelector('#settings-panel').getAnimations().length > 0"
@@ -1896,6 +2074,17 @@ STARTER_AT_PRESS_JS = """() => {
   }), true);
 }"""
 
+# The welcome page's first starter is drawn well on its way up from
+# where the last press found it (STARTER_AT_PRESS_JS).  On a machine
+# that runs other tests the page has not drawn a step of a slide
+# 60 ms after the press that set it off.
+STARTER_ON_ITS_WAY_JS = """() => {
+  const starter = Array.from(document.querySelectorAll('#welcome .welcome-chip'))
+    .find(part => part.offsetHeight);
+  const pressed = window.__presses.at(-1);
+  return !!pressed && pressed.top - starter.getBoundingClientRect().top > 30;
+}"""
+
 
 def test_the_starters_of_the_welcome_page_go_on_from_where_they_are_seen_at_a_turn(
     playwright: Any, page_url: str
@@ -1912,11 +2101,12 @@ def test_the_starters_of_the_welcome_page_go_on_from_where_they_are_seen_at_a_tu
     try:
         session.press("#settings-row")
         session.wait(700)
-        session.page.evaluate(WELCOME_PARTS_JS)
+        session.page.evaluate(WELCOME_PARTS_JS, False)
         session.page.evaluate(STARTER_AT_PRESS_JS)
         session.wait(100)
         session.press("#settings-panel-close")
         session.wait(60)
+        session.page.wait_for_function(STARTER_ON_ITS_WAY_JS)
         session.press("#settings-row")
         session.wait(700)
         frames = session.page.evaluate("() => window.__parts")
@@ -2596,6 +2786,33 @@ HIDDEN_PRESS_JS = f"""selector => document.addEventListener('visibilitychange', 
 # The newest panel of a running task, which no row stands under.
 NEWEST = "#output > .collapsible:last-child > .collapse-header"
 
+# Wait until the daemon has answered the page's request for the task
+# before the chat's oldest (the row that tells of the request has gone)
+# and the recorder of FOLDS_JS has noted two frames since, and tell
+# whether the browser's scroll anchoring is on in the transcript: it
+# is off in a chat that follows its end.
+ANSWERED_JS = """() => new Promise(resolve => {
+  const log = window.__folds;
+  let noted = -1;
+  const look = () => {
+    const asked = window.__daemon.posted.some(command => command.type === 'getAdjacentTask');
+    if (noted < 0 && asked && !document.querySelector('#adjacent-loader'))
+      noted = log.frames.length;
+    if (noted < 0 || log.frames.length < noted + 2) requestAnimationFrame(look);
+    else resolve(getComputedStyle(document.querySelector('#output')).overflowAnchor);
+  };
+  look();
+})"""
+
+# Whether the recorder of FOLDS_JS has noted a frame of the last press
+# in which no script animates anything (_move): a machine that draws a
+# frame a second needs longer for that than any fixed wait.
+RESTS_JS = """() => {
+  const {frames, presses} = window.__folds;
+  const last = frames[frames.length - 1];
+  return Boolean(last) && last.press === presses && !last.moving;
+}"""
+
 
 @pytest.fixture(scope="module", params=["desktop", "phone"])
 def folds(request: Any, playwright: Any, page_url: str) -> Iterator[dict[str, Any]]:
@@ -2715,6 +2932,7 @@ def test_a_fold_that_scrolls_the_transcript_takes_the_rows_over_the_panel_along(
         for _ in range(2):
             session.press_at(*scenarios.header_point(session, NEWEST, 0, False))
             session.wait(600)
+            session.page.wait_for_function(RESTS_JS)
         # The reader goes 30px up from the end, and folds a panel that is taller than
         # that and has the newest rows under it.
         session.scroll("#output", 2000)
@@ -2724,6 +2942,7 @@ def test_a_fold_that_scrolls_the_transcript_takes_the_rows_over_the_panel_along(
         third_last = session.page.eval_on_selector_all(panels, "headers => headers.length - 3")
         session.press_at(*scenarios.header_point(session, panels, third_last, False))
         session.wait(600)
+        session.page.wait_for_function(RESTS_JS)
         frames, anchoring, short = session.page.evaluate(
             """() => {
               const output = document.querySelector('#output');
@@ -2736,24 +2955,29 @@ def test_a_fold_that_scrolls_the_transcript_takes_the_rows_over_the_panel_along(
     stood = move[0]["stood"]
     assert not move[0]["open"] and move[0]["under"] is None
     # The header sets out from where it stood, and the row over it goes with it.
-    tops = [frame["header"]["top"] for frame in move]
+    tops = _on_time(move, "header", "top")
     assert abs(tops[0] - stood["header"]["top"]) < 1, (stood, tops)
     assert tops == sorted(tops) and len(set(tops)) >= 3, tops
     gaps = [frame["header"]["top"] - frame["over"]["top"] for frame in move]
     assert max(gaps) - min(gaps) < 1, gaps
-    # The picture of what the panel held stays under the header.
-    gaps = [frame["picture"]["top"] - frame["header"]["top"] for frame in move if frame["picture"]]
-    assert len(gaps) >= 3 and max(gaps) - min(gaps) < 1, gaps
+    # The picture of what the panel held stays under the header, in the frames that were
+    # drawn and in those a machine that keeps up draws after each: three or more show it,
+    # fading.
+    drawn = [step for frame in move for step in (frame, *frame["ahead"]) if step["picture"]]
+    gaps = [step["picture"]["top"] - step["header"]["top"] for step in drawn]
+    assert max(gaps) - min(gaps) < 1, gaps
+    fade = _on_time(move, "picture", "opacity")
+    assert sum(opacity > 0 for opacity in fade) >= 3 and _fades(fade, rising=False), move
     # Opened again, the panel stays where it is and what it holds fades in.
     move = _move([frame for frame in frames if frame["press"] == 2])
     assert move[0]["open"] and {frame["header"]["top"] for frame in move} == {tops[-1]}
-    assert _fades([frame["body"]["opacity"] for frame in move], rising=True), move
+    assert _fades(_on_time(move, "body", "opacity"), rising=True), move
     # The held reader's fold: the rows under the panel come up to it from where they
-    # stood.  A row on its way up stretches what the transcript scrolls over, so the
-    # scroll event of that fold found the chat short of its end; when the rows rest the
-    # chat is at its end and follows it (the browser's scroll anchoring is off again).
+    # stood.  A row on its way up stretches what the transcript scrolls over, which the
+    # page does not count: the fold left the chat at its end, and the chat follows it
+    # (the browser's scroll anchoring is off again).
     move = _move([frame for frame in frames if frame["press"] == 3])
-    tops = [frame["under"]["top"] for frame in move]
+    tops = _on_time(move, "under", "top")
     assert abs(tops[0] - move[0]["stood"]["under"]["top"]) < 1, (move[0]["stood"], tops)
     assert tops == sorted(tops, reverse=True) and len(set(tops)) >= 3, tops
     assert anchoring == "none" and short <= 1, (anchoring, short)
@@ -2762,15 +2986,29 @@ def test_a_fold_that_scrolls_the_transcript_takes_the_rows_over_the_panel_along(
 def test_a_line_of_the_compact_view_unfolds_past_the_rows_that_view_hides(
     playwright: Any, page_url: str
 ) -> None:
-    """The rows in view glide off what came and with a fold that scrolls; no hidden row does."""
+    """The rows in view glide off what came and with a fold that scrolls; no hidden row does.
+
+    A chat that is put at its end again while its rows wait to glide stays where it is.
+    """
     scenarios = _harness("scenarios")
     with _held_task(playwright, page_url, full=False) as session:
         # In a window this low, the transcript with Task Info open is taller than its view.
         session.page.set_viewport_size({"width": 1280, "height": 560})
         session.wait(scenarios.SETTLE_MS)
-        for header in ("#task-info > .collapse-header", NEWEST, NEWEST):
-            session.press_at(*scenarios.header_point(session, header, 0, False))
-            session.wait(600)
+        # The machine is too busy to move anything on when Task Info opens: the rows
+        # wait where their glides set out, the row of Task Info further down than the
+        # transcript ends, while the daemon tells the chat, which the press put at its
+        # end, that no task stands before this one, and for two frames more.
+        session.cdp.send("Animation.enable")
+        session.cdp.send("Animation.setPlaybackRate", {"playbackRate": 0})
+        task_info = "#task-info > .collapse-header"
+        session.press_at(*scenarios.header_point(session, task_info, 0, False))
+        anchoring = session.page.evaluate(ANSWERED_JS)
+        session.cdp.send("Animation.setPlaybackRate", {"playbackRate": 1})
+        for header in (None, NEWEST, NEWEST):
+            if header:
+                session.press_at(*scenarios.header_point(session, header, 0, False))
+            session.page.wait_for_function(RESTS_JS, timeout=60000)
             session.scroll("#output", 2000)
             session.wait(300)
         frames, hidden = session.page.evaluate(
@@ -2781,17 +3019,20 @@ def test_a_line_of_the_compact_view_unfolds_past_the_rows_that_view_hides(
     # The newest line folds at the transcript's end: the rows over it come down with it,
     # the first of them in view over rows that are hidden.
     move = _move([frame for frame in frames if frame["press"] == 3])
-    tops = [frame["header"]["top"] for frame in move]
+    tops = _on_time(move, "header", "top")
     assert abs(tops[0] - move[0]["stood"]["header"]["top"]) < 1, (move[0]["stood"], tops)
     assert tops == sorted(tops) and len(set(tops)) >= 3, tops
     gaps = [frame["header"]["top"] - frame["over"]["top"] for frame in move]
     assert max(gaps) - min(gaps) < 1, gaps
-    # Task Info opens: the line under it sets out from where it stood.
+    # Task Info opens: the line under it sets out from where it stood, and stands there
+    # until it does (a chat that is put at its end again stays where it is, and goes on
+    # following its end: the browser's scroll anchoring stays off).
     move = _move([frame for frame in frames if frame["press"] == 1])
     assert move[0]["open"]
-    tops = [frame["under"]["top"] for frame in move]
+    tops = _on_time(move, "under", "top")
     assert abs(tops[0] - move[0]["stood"]["under"]["top"]) < 1, (move[0]["stood"], tops)
     assert tops == sorted(tops) and len(set(tops)) >= 3, tops
+    assert anchoring == "none"
 
 
 def test_a_fold_is_one_step_where_nobody_is_shown_the_way(
@@ -3096,32 +3337,38 @@ def test_the_end_of_a_chat_glides_down_when_the_row_of_a_task_that_loads_leaves_
         assert ends[0] == stood["end"] and ends == sorted(ends), (short, ends)
         assert abs(way[-1] - stood["end"] - down) < 0.2, (short, way)
         assert len(way) >= (5 if down else 1), (short, way)
-# ---- side: the Apps and Recommendations cards open and fold independently ----
+# ---- side: the Recommendations card unfolds and folds under the Apps grid, which stays ----
 
-# From the first press on a header, record what the side panel
+# From the first press on the fold button, record what the side panel
 # draws in each frame. Each part is recorded as {top, left,
-# height, opacity} and absent where it has no box: the headers of the
-# cards (`headers`, by the id of the card) and the bodies (`bodies`,
-# by their id), each also with what it is scrolled to (`scroll`),
-# whether it can be reached (`inert`) and whether the panel lays it
-# out (`flows`); and how many animations a script runs in the panel
-# (`moving`).  `press` counts the presses, and `stood` is what the
-# press found; `note()` counts a change that no press makes.
+# height, opacity} and absent where it has no box: the row of each
+# section, which is the search row of the Apps and the two buttons
+# over the corner of the Recommendations card (`rows`, by the id of
+# the section), and the bodies with the list of cards (`bodies`, by
+# their id), each also with what it is
+# scrolled to (`scroll`; the body of the card does not scroll: the
+# list of cards in it does), whether it can be reached (`inert`) and
+# whether the panel lays it out (`flows`); and how many animations a
+# script runs in the panel (`moving`).  `press` counts the presses,
+# and `stood` is what the press found; `note()` counts a change that
+# no press makes.
 SIDE_JS = """() => {
   const panel = document.querySelector('#meta-panel');
   const log = window.__side = {frames: [], presses: 0};
   const round = value => Math.round(value * 10) / 10;
   const drawn = () => {
-    const found = {headers: {}, bodies: {}};
-    for (const el of panel.querySelectorAll('.meta-section-hdr, .meta-section-body')) {
+    const found = {rows: {}, bodies: {}};
+    for (const el of panel.querySelectorAll('.meta-section-top, .recommendation-tools,'
+      + ' .meta-section-body, #meta-recommendations-list')) {
       if (!el.getClientRects().length) continue;
       const box = el.getBoundingClientRect();
       const style = getComputedStyle(el);
-      const header = el.classList.contains('meta-section-hdr');
-      found[header ? 'headers' : 'bodies'][header ? el.parentNode.id : el.id] = {
+      const row = el.matches('.meta-section-top, .recommendation-tools');
+      const scrolls = el.querySelector('#meta-recommendations-list') || el;
+      found[row ? 'rows' : 'bodies'][row ? el.closest('.meta-section').id : el.id] = {
         top: round(box.top), left: round(box.left), height: round(box.height),
         opacity: Number(style.opacity),
-        scroll: el.scrollTop, inert: el.inert, flows: style.position !== 'absolute',
+        scroll: scrolls.scrollTop, inert: el.inert, flows: style.position !== 'absolute',
       };
     }
     return found;
@@ -3140,21 +3387,23 @@ SIDE_JS = """() => {
   (""" + EVERY_FRAME_JS + """)(see);
 }"""
 
-# Press the Apps header three times in one step (it opens, folds and
-# opens). Record whether the tiles are reachable and where they are
-# placed while fading out, then again after the last press.
+# Press the fold button of the Recommendations three times in one step
+# (the card unfolds, folds and unfolds).  Where the row of the button
+# is drawn, to the pixel: before the presses, after two of them and
+# after the last.
 THRICE_JS = """selector => {
   const toggle = document.querySelector(selector);
-  const body = document.querySelector('#meta-launcher');
-  const placed = () => [body.inert, getComputedStyle(body).position];
+  const top = () => Math.round(toggle.parentNode.getBoundingClientRect().top);
+  const tops = [top()];
   toggle.click();
   toggle.click();
-  const held = placed();
+  tops.push(top());
   toggle.click();
-  return [held, placed()];
+  tops.push(top());
+  return tops;
 }"""
 
-# Have the header *selector* pressed when the page is hidden (as
+# Have the button *selector* pressed when the page is hidden (as
 # HIDDEN_PRESS_JS has it), and keep whether the page was hidden and how
 # many animations a script runs in the side panel after the press.
 HIDDEN_SIDE_JS = """selector => document.addEventListener('visibilitychange', () => {
@@ -3165,16 +3414,18 @@ HIDDEN_SIDE_JS = """selector => document.addEventListener('visibilitychange', ()
 })"""
 
 # The machine tells the page which tasks it recommends, for the first
-# time since the page loaded, in the step of a press on the header
-# *selector* where one is given: the change is counted as a press is.
-ANSWER_JS = """selector => {
-  if (selector) document.querySelector(selector).click();
-  else window.__side.note();
+# time since the page loaded: the change is counted as a press is.
+ANSWER_JS = """() => {
+  window.__side.note();
   window.dispatchEvent(new MessageEvent('message', {data:
     {type: 'recommendations', generatedAt: 1, tasks: ['Fix the parser', 'Run the tests']}}));
 }"""
 
-APPS_CARD = "#meta-launcher-section .meta-section-toggle"
+# The machine recommends one task, too long for its card: the list of
+# cards, which shows one at a time, scrolls it.
+TALL_CARD_JS = """() => window.dispatchEvent(new MessageEvent('message', {data:
+  {type: 'recommendations', generatedAt: 1, tasks: ['Write the release notes. '.repeat(60)]}}))"""
+
 RECOMMENDATIONS_CARD = "#meta-recommendations .meta-section-toggle"
 
 
@@ -3189,18 +3440,23 @@ def _side_panel(session: Any) -> None:
 
 @pytest.fixture(scope="module", params=["desktop", "phone"])
 def side_cards(request: Any, playwright: Any, page_url: str) -> Iterator[dict[str, Any]]:
-    """Fold and reopen each card, starting with the Apps grid scrolled down."""
+    """Fold and unfold the card, its long task scrolled, under an Apps grid dragged short."""
     session = _harness("session").Session(playwright, page_url, request.param)
     try:
         _side_panel(session)
         # At its default three quarters of the panel the whole grid can fit.
-        # Drag the divider up to leave about two rows, then scroll the tiles.
+        # Drag the divider up to leave about two rows, then scroll the tiles:
+        # the grid has a height of its own to give up and to come back to.
         x, y = session.center("#meta-launcher-section + .meta-section-resizer")
         session.drag(x, y, x, session.box("#meta-launcher")[1] + 160, 300)
         session.scroll("#meta-launcher", 120)
+        # What the card holds is scrolled too: folded, it shows its first line.
+        session.page.evaluate(TALL_CARD_JS)
+        session.wait(500)
+        session.scroll("#meta-recommendations-list", 60)
         session.begin()
-        for selector in (APPS_CARD, APPS_CARD, RECOMMENDATIONS_CARD, RECOMMENDATIONS_CARD):
-            session.press(selector)
+        for _ in range(2):
+            session.press(RECOMMENDATIONS_CARD)
             session.wait(500)
         frames = session.page.evaluate("() => window.__side.frames")
         raw = session.end(False)[0]
@@ -3209,133 +3465,140 @@ def side_cards(request: Any, playwright: Any, page_url: str) -> Iterator[dict[st
     assert session.errors == []
     yield {
         "moves": [
-            _move([frame for frame in frames if frame["press"] == press]) for press in range(1, 5)
+            _move([frame for frame in frames if frame["press"] == press]) for press in (1, 2)
         ],
         "pops": raw["pops"],
         "jumps": raw["moves"],
     }
 
 
-def _comes(move: list[dict[str, Any]], body: str) -> None:
-    """Assert that *body*, which the press did not find, fades in where the panel lays it out."""
-    seen = [frame["bodies"][body] for frame in move]
-    assert body not in move[0]["stood"]["bodies"]
-    assert all(part["flows"] and not part["inert"] for part in seen), seen
-    assert len({(part["top"], part["height"]) for part in seen}) == 1, seen
-    assert _fades([part["opacity"] for part in seen], rising=True), seen
+def _comes(move: list[dict[str, Any]], part: str) -> None:
+    """Assert that *part* of the bodies fades in where the panel lays it out, in reach."""
+    seen = [frame["bodies"][part] for frame in move]
+    assert all(drawn["flows"] and not drawn["inert"] for drawn in seen), seen
+    assert len({(drawn["top"], drawn["height"]) for drawn in seen}) == 1, seen
+    assert _fades([drawn["opacity"] for drawn in seen], rising=True), seen
 
 
-def _leaves(move: list[dict[str, Any]], body: str) -> None:
-    """Assert that *body* fades out where the press found it, out of the layout and of reach."""
-    assert body in move[0]["bodies"] and body not in move[-1]["bodies"], move
-    stood = move[0]["stood"]["bodies"][body]
-    seen = [frame["bodies"][body] for frame in move if body in frame["bodies"]]
-    for part in seen:
-        assert not part["flows"] and part["inert"], seen
-        assert abs(part["top"] - stood["top"]) < 0.5 and part["height"] == stood["height"], seen
-        assert part["left"] == stood["left"] and part["scroll"] == stood["scroll"], seen
-    assert _fades([part["opacity"] for part in seen], rising=False), seen
-
-
-def _glides(move: list[dict[str, Any]], card: str, down: bool) -> None:
-    """Assert that the header of *card* sets out from where it stood and goes one way, in steps."""
-    tops = [frame["headers"][card]["top"] for frame in move]
-    assert abs(tops[0] - move[0]["stood"]["headers"][card]["top"]) < 1, (move[0]["stood"], tops)
+def _glides(move: list[dict[str, Any]], kind: str, part: str, down: bool) -> None:
+    """Assert that *part* (a row or a body, by *kind*) sets out from where it stood and goes
+    one way, in steps, as it is: in the layout, in reach, opaque and of one height."""
+    seen = [frame[kind][part] for frame in move]
+    tops = [drawn["top"] for drawn in seen]
+    assert abs(tops[0] - move[0]["stood"][kind][part]["top"]) < 1, (move[0]["stood"], tops)
     assert tops == sorted(tops, reverse=not down) and len(set(tops)) >= 3, tops
+    assert all(drawn["flows"] and not drawn["inert"] for drawn in seen), seen
+    assert {(drawn["opacity"], drawn["height"]) for drawn in seen} == {(1, seen[-1]["height"])}
 
 
-def test_the_cards_of_the_side_panel_pop_nothing_and_no_header_jumps(
+def test_the_card_of_the_side_panel_pops_nothing_and_its_pressed_button_does_not_jump(
     side_cards: dict[str, Any],
 ) -> None:
-    """Of the four presses the harness counts no part that pops and no header that jumps."""
+    """Of the two presses the harness counts no part that pops and no button that jumps."""
     assert side_cards["pops"] == [] and side_cards["jumps"] == []
 
 
-def test_what_a_card_holds_fades_in_while_the_cards_under_it_glide_off_it(
+def test_the_grid_over_the_card_takes_and_gives_the_room_in_the_step_of_the_press(
     side_cards: dict[str, Any],
 ) -> None:
-    """A card is open in the frame of its press; from there the eye is shown the way."""
-    move = side_cards["moves"][1]
-    _comes(move, "meta-launcher")
-    _glides(move, "meta-recommendations", down=True)
+    """The Apps never leave: from the first frame of a move the grid is as tall as it stays."""
+    fold, reopen = side_cards["moves"]
+    before, folded = fold[0]["stood"], reopen[0]["stood"]
+    short, tall = before["bodies"]["meta-launcher"], folded["bodies"]["meta-launcher"]
+    # The grid has the room that the card gave up, as far as the card's top edge went.
+    whole, line = (stood["bodies"]["meta-recommendations-body"] for stood in (before, folded))
+    grew = tall["height"] - short["height"]
+    assert grew > 0 and abs(grew - (whole["height"] - line["height"])) < 0.2, (short, tall)
+    assert abs(grew - (line["top"] - whole["top"])) < 0.2, (short, tall, whole, line)
+    for move, rests in ((fold, tall), (reopen, short)):
+        search = move[0]["stood"]["rows"]["meta-launcher-section"]
+        for frame in move:
+            grid = frame["bodies"]["meta-launcher"]
+            assert grid["flows"] and not grid["inert"], grid
+            assert all(grid[side] == rests[side] for side in ("top", "left", "height")), grid
+            assert frame["rows"]["meta-launcher-section"] == search, frame
 
 
-def test_the_grid_fades_out_as_it_was_scrolled_while_recommendations_glide_up(
+def test_a_folded_card_glides_down_with_its_buttons_and_an_unfolded_one_comes_under_them(
     side_cards: dict[str, Any],
 ) -> None:
-    """Folding Apps keeps the scrolled tiles in place until they have faded."""
-    move = side_cards["moves"][0]
-    assert move[0]["stood"]["bodies"]["meta-launcher"]["scroll"] > 0
-    _leaves(move, "meta-launcher")
-    _glides(move, "meta-recommendations", down=False)
-
-
-def test_what_a_card_held_fades_out_where_it_stood_while_the_pressed_header_glides(
-    side_cards: dict[str, Any],
-) -> None:
-    """Recommendations folds and reopens without taking Apps off screen."""
-    fold, reopen = side_cards["moves"][2:]
-    _leaves(fold, "meta-recommendations-body")
-    _glides(fold, "meta-recommendations", down=True)
-    _comes(reopen, "meta-recommendations-body")
-    _glides(reopen, "meta-recommendations", down=False)
+    """The card folds to one line that glides down, the pressed button on it.  Unfolded, it
+    fades in where it stays while its buttons glide up.  The Apps stay on screen."""
+    fold, reopen = side_cards["moves"]
+    body, cards, buttons = "meta-recommendations-body", "meta-recommendations-list", (
+        "meta-recommendations"
+    )
+    # The scrolled card folds to its first line.
+    assert fold[0]["stood"]["bodies"][cards]["scroll"] > 0
+    assert reopen[0]["stood"]["bodies"][cards]["scroll"] == 0
+    _glides(fold, "bodies", body, down=True)
+    _glides(fold, "rows", buttons, down=True)
+    # The buttons ride on the line: no frame draws them elsewhere on it
+    # (both edges are recorded to a tenth of a pixel).
+    rides = [f["rows"][buttons]["top"] - f["bodies"][body]["top"] for f in fold]
+    assert max(rides) - min(rides) < 0.25, rides
+    # Unfolded, the body is where it stays from the first frame, opaque; its cards fade in.
+    stays = {(f["bodies"][body]["top"], f["bodies"][body]["height"]) for f in reopen}
+    assert len(stays) == 1 and all(f["bodies"][body]["opacity"] == 1 for f in reopen), reopen
+    _comes(reopen, cards)
+    _glides(reopen, "rows", buttons, down=False)
     for frame in [*fold, *reopen]:
         assert frame["bodies"]["meta-launcher"]["opacity"] == 1
 
 
 @pytest.mark.parametrize(
-    ("profile", "apps", "motion"),
-    [
-        ("desktop", "open", "no-preference"),
-        ("phone", "folded", "no-preference"),
-        ("desktop", "folding", "no-preference"),
-        ("desktop", "folded", "reduce"),
-    ],
+    ("profile", "motion"),
+    [("desktop", "no-preference"), ("phone", "no-preference"), ("desktop", "reduce")],
 )
 def test_the_first_recommendations_arrive_in_an_already_visible_card(
-    playwright: Any, page_url: str, profile: str, apps: str, motion: str
+    playwright: Any, page_url: str, profile: str, motion: str
 ) -> None:
-    """The first answer changes the list, not the header or a simultaneous fold of Apps."""
+    """The first answer changes the list, not the search row of the Apps or the card's box;
+    the card's two buttons come with it."""
     session = _harness("session").Session(playwright, page_url, profile)
     try:
         _side_panel(session)
-        if apps == "folded":
-            session.press(APPS_CARD)
-            session.wait(600)
         session.page.evaluate(CARD_JS)
         session.page.emulate_media(reduced_motion=motion)
         session.begin()
-        session.page.evaluate(ANSWER_JS, APPS_CARD if apps == "folding" else None)
+        session.page.evaluate(ANSWER_JS)
         session.wait(500)
         frames, card = session.page.evaluate("() => [window.__side.frames, window.__card.frames]")
         raw = session.end(False)[0]
     finally:
         session.close()
     assert session.errors == []
-    answered = [frame for frame in frames if frame["press"] == frames[-1]["press"]]
-    move = _move(answered)
+    move = _move(frames)
     before = move[0]["stood"]
-    assert before["headers"]["meta-recommendations"]["opacity"] == 1
-    assert before["bodies"]["meta-recommendations-body"]["opacity"] == 1
-    assert all(frame["headers"]["meta-recommendations"]["opacity"] == 1 for frame in answered)
-    if apps == "folding":
-        _glides(move, "meta-recommendations", down=False)
-        _leaves(move, "meta-launcher")
-    else:
-        assert all(frame["headers"] == before["headers"] for frame in answered), answered
+    # With no task the card has no buttons: the search row of the Apps is the one row.
+    assert sorted(before["rows"]) == ["meta-launcher-section"]
+    stood = before["bodies"]["meta-recommendations-body"]
+    assert stood["opacity"] == 1
+    for frame in frames:
+        assert frame["rows"]["meta-launcher-section"] == before["rows"]["meta-launcher-section"]
+        body = frame["bodies"]["meta-recommendations-body"]
+        assert (body["top"], body["height"], body["opacity"]) == (
+            stood["top"], stood["height"], 1
+        ), frame
+    buttons = [frame["rows"]["meta-recommendations"] for frame in frames]
+    assert len({(part["top"], part["left"], part["height"]) for part in buttons}) == 1, buttons
     opacities = [part["opacity"] for frame in card for part in frame["shown"]
                  if part["text"] == "Fix the parser"]
-    assert opacities[-1] == 1
+    assert opacities[-1] == 1 and buttons[-1]["opacity"] == 1
     if motion == "reduce":
         assert len(move) == 1 and set(opacities) == {1}
+        assert {part["opacity"] for part in buttons} == {1}
     else:
         assert raw["pops"] == []
         assert _fades(opacities, rising=True), opacities
+        assert _fades([part["opacity"] for part in buttons], rising=True), buttons
 
 
 # Record, after every frame from now on, what the Recommendations card
 # shows, each as {top, height, opacity, text} (the opacity is its own
-# times its parent's: a row comes with its list): its header (`header`),
+# times its parent's: a row comes with its list; the text of a row is
+# its sentence, under the name of its kind): its two buttons (`tools`,
+# null while they are away),
 # what stands in the cards' place (`shown`: the rows of the list that
 # are in sight and the line that there is none; a row also tells
 # whether the list held its element when the record began, `kept`) and
@@ -3350,13 +3613,14 @@ CARD_JS = """() => {
     const box = el.getBoundingClientRect();
     return {top: Math.round(box.top * 10) / 10, height: Math.round(box.height * 10) / 10,
       opacity: getComputedStyle(el).opacity * getComputedStyle(el.parentElement).opacity,
-      text: el.textContent};
+      text: (el.querySelector('.sidebar-panel-name') || el).textContent};
   };
   const seen = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
   const channel = new MessageChannel();
   channel.port1.onmessage = () => log.frames.push({
     answer: log.answers,
-    header: part(panel.querySelector('#meta-recommendations .meta-section-hdr')),
+    tools: [panel.querySelector('#meta-recommendations .recommendation-tools')].filter(seen)
+      .map(part)[0] || null,
     shown: [...list.children, panel.querySelector('#meta-recommendations-empty')].filter(seen)
       .map(el => Object.assign(part(el), {kept: log.held.includes(el)})),
     leaving: Array.from(panel.querySelectorAll('[data-leaving]'), el => Object.assign(part(el),
@@ -3403,13 +3667,14 @@ NO_TASK = "No recommendations yet."
 def test_a_later_answer_changes_the_recommendations_card_as_a_move(
     playwright: Any, page_url: str, profile: str, motion: str
 ) -> None:
-    """Tasks fade in and out within their fixed share of the panel. The header stays put."""
+    """Tasks fade in and out within their fixed share of the panel. The card's two buttons
+    stay put for as long as a task is on show."""
     first = ["Fix the parser", "Run the tests"]
     answers = [first, [LONG_TASK, "Run the tests"], ["Run the tests"], [], first[:1]]
     session = _harness("session").Session(playwright, page_url, profile)
     try:
         _side_panel(session)
-        session.page.evaluate(ANSWER_JS, None)
+        session.page.evaluate(ANSWER_JS)
         session.wait(500)
         session.page.evaluate(CARD_JS)
         session.page.emulate_media(reduced_motion=motion)
@@ -3446,12 +3711,12 @@ def test_a_later_answer_changes_the_recommendations_card_as_a_move(
     # in the list keeps its original element.
     steps = [(LONG_TASK, False), ("Run the tests", True), (NO_TASK, False), (first[0], False)]
     for answered, (text, kept) in zip(later, steps, strict=True):
-        was, header = stood["shown"][0], stood["header"]["top"]
+        was = stood["shown"][0]
         stood = answered[-1]
         shown = [frame["shown"] for frame in answered]
         assert all(len(parts) == 1 and parts[0]["text"].startswith(text) for parts in shown), shown
         assert stood["shown"][0]["kept"] == kept, stood
-        assert all(frame["header"]["top"] == header for frame in answered), answered
+        assert all((frame["tools"] is None) == (text == NO_TASK) for frame in answered), answered
         if motion == "reduce":
             # Nobody is shown the way: every frame shows the card as it stays.
             assert all(frame == stood for frame in answered) and not stood["leaving"], answered
@@ -3467,6 +3732,8 @@ def test_a_later_answer_changes_the_recommendations_card_as_a_move(
         assert {(part["top"], part["height"]) for part in left} == {(was["top"], was["height"])}
         assert _fades([part["opacity"] for part in left], rising=False), left
         assert not move[-1]["leaving"], move[-1]
+    # The buttons stand at one place whenever they are on show.
+    assert len({frame["tools"]["top"] for frame in frames if frame["tools"]}) == 1
 
 
 # Two answers of the machine, of which the second takes a task that the first brought
@@ -3507,7 +3774,7 @@ def test_a_task_that_no_frame_drew_is_not_shown_on_its_way_out(
     try:
         _side_panel(session)
         if when == "fading":
-            session.page.evaluate(ANSWER_JS, None)
+            session.page.evaluate(ANSWER_JS)
             session.wait(500)
         session.page.evaluate(CARD_JS)
         opacity, told = session.page.evaluate(UNSEEN_JS, [when, pair])
@@ -3533,76 +3800,77 @@ def test_a_task_that_no_frame_drew_is_not_shown_on_its_way_out(
 def test_a_change_of_the_side_panel_is_one_step_where_nobody_is_shown_the_way(
     playwright: Any, page_url: str
 ) -> None:
-    """Under reduced motion and on a hidden page a press is one step; a later press ends a fade.
+    """Under reduced motion and on a hidden page a press is one step; presses that follow one
+    another in a step leave the button where the reader saw it.
 
     Not reachable in a browser: a page without the side panel, a panel
     that cannot animate (no ``Element.animate``: jsdom, where the node
-    suites press the same headers), a panel that is not drawn (the
+    suites press the same button), a panel that is not drawn (the
     harness cannot close it; on the phone it stands beside the screen),
-    and a part with no part that stays over it or under it (the first
-    header and the strip at the bottom always stay).
+    and a part with no part that stays over it or under it (the search
+    row at the top and the strip at the bottom always stay).
     """
     session = _harness("session").Session(playwright, page_url, "desktop")
     try:
         _side_panel(session)
         page = session.page
+        # The fold button comes with a card.
+        page.evaluate(TALL_CARD_JS)
+        session.wait(500)
         for motion in ("no-preference", "reduce", "reduce"):
             page.emulate_media(reduced_motion=motion)
-            session.press(APPS_CARD)
+            session.press(RECOMMENDATIONS_CARD)
             session.wait(400)
         page.emulate_media(reduced_motion="no-preference")
-        held, back = page.evaluate(THRICE_JS, APPS_CARD)
+        tops = page.evaluate(THRICE_JS, RECOMMENDATIONS_CARD)
         session.wait(400)
-        # A part that could not be reached before it left cannot be reached after it.
-        page.evaluate("() => { document.querySelector('#meta-launcher').inert = true; }")
-        session.press(APPS_CARD)
-        session.wait(400)
-        frames, inert = page.evaluate(
-            "() => [window.__side.frames, document.querySelector('#meta-launcher').inert]"
-        )
-        page.evaluate(HIDDEN_SIDE_JS, APPS_CARD)
+        frames = page.evaluate("() => window.__side.frames")
+        page.evaluate(HIDDEN_SIDE_JS, RECOMMENDATIONS_CARD)
         page.reload()
         hidden = json.loads(page.evaluate("() => sessionStorage.getItem('hidden side press')"))
     finally:
         session.close()
     assert session.errors == []
-    # The first press, with motion, folds the grid as a move. The
-    # Recommendations card stays open even when the grid folds.
+    # The first press, with motion, folds the card as a move.  Without
+    # motion the card is unfolded, and folded again, in the frame of the
+    # press: no frame differs from the next.  The Apps grid stays on show.
     assert any(frame["moving"] for frame in frames if frame["press"] == 1)
     recommendations = "meta-recommendations-body"
-    for press, bodies in ((2, ["meta-launcher", recommendations]), (3, [recommendations])):
+    heights = []
+    for press in (2, 3):
         at_once = [frame for frame in frames if frame["press"] == press]
-        assert all(list(frame["bodies"]) == bodies and not frame["moving"] for frame in at_once)
-        assert len({f["headers"]["meta-recommendations"]["top"] for f in at_once}) == 1, at_once
-    # The tiles faded out of the layout until the next press showed them again.
-    assert held == [True, "absolute"] and back == [False, "static"]
-    shown = [frame for frame in frames if frame["press"] == 6][-1]
-    assert shown["bodies"]["meta-launcher"]["opacity"] == 1 and not shown["moving"], shown
-    assert inert is True and hidden == [True, 0]
+        assert all(frame == at_once[0] and not frame["moving"] for frame in at_once), at_once
+        assert "meta-launcher" in at_once[0]["bodies"]
+        heights.append(at_once[0]["bodies"][recommendations]["height"])
+    assert heights[0] > 2 * heights[1] > 0, heights
+    # Three presses in one step unfold the card: the button is drawn where it stood after
+    # each, and glides from there to the corner of the card, which shows whole at the end.
+    assert len(set(tops)) == 1, tops
+    last = [frame for frame in frames if frame["press"] == 6]
+    assert abs(last[0]["rows"]["meta-recommendations"]["top"] - tops[0]) < 1, (tops, last[0])
+    shown = last[-1]
+    assert shown["rows"]["meta-recommendations"]["top"] < tops[0] - heights[1], (tops, shown)
+    assert shown["bodies"][recommendations]["height"] == heights[0], shown
+    assert shown["bodies"][recommendations]["opacity"] == 1 and not shown["moving"], shown
+    assert hidden == [True, 0]
 
 
 # Press *selector* and, two frames on, cancel what a script of the page
-# runs on what is leaving (*leaving*; where `fades` is set the fades
-# alone, so that what holds the part in place goes on).  Returns how
+# runs on what is leaving (*leaving*).  Returns how
 # many animations were cancelled and, four frames later, what is left
-# of the exit: the pictures of rows that left the Chats list, the marks
-# of what leaves the composer's row, and the parts of the side panel
-# that are closed off or animated by a script and were not before.
-CANCEL_EXIT_JS = """async ([selector, leaving, fades]) => {
+# of the exit: the pictures of rows that left the Chats list and the
+# marks of what leaves the composer's row.
+CANCEL_EXIT_JS = """async ([selector, leaving]) => {
   const frames = async count => {
     for (let i = 0; i < count; i += 1) await new Promise(requestAnimationFrame);
   };
   const scripted = animation =>
     !(animation instanceof CSSTransition) && !(animation instanceof CSSAnimation);
-  const held = () => Array.from(document.querySelectorAll('#meta-panel .meta-section-body'))
-    .filter(el => el.inert || el.getAnimations().some(scripted)).length;
-  const before = held();
   document.querySelector(selector).click();
   await frames(2);
   let cancelled = 0;
   for (const el of document.querySelectorAll(leaving)) {
     for (const animation of el.getAnimations().filter(scripted)) {
-      if (fades && !animation.effect.getKeyframes().some(frame => 'opacity' in frame)) continue;
       animation.cancel();
       cancelled += 1;
     }
@@ -3613,7 +3881,6 @@ CANCEL_EXIT_JS = """async ([selector, leaving, fades]) => {
     pictures: document.querySelectorAll('.history-leaving').length,
     marked: document.querySelectorAll('#input-area[data-leaving], #input-area [data-leaving]')
       .length,
-    held: held() - before,
   };
 }"""
 
@@ -3622,30 +3889,23 @@ CANCEL_EXIT_JS = """async ([selector, leaving, fades]) => {
     ("profile", "press", "leaving"),
     [
         ("desktop", "#hf-completed", ".history-leaving"),
-        # Fold the bottom card so the body above stays in place. Folding
-        # Apps would also set the Recommendations body gliding up.
-        ("desktop", RECOMMENDATIONS_CARD, "#meta-panel .meta-section-body"),
         ("phone", "#input-drawer-btn", "#input-area"),
     ],
 )
 def test_an_exit_that_is_cancelled_leaves_nothing_behind(
     playwright: Any, page_url: str, profile: str, press: str, leaving: str  # noqa: F811
 ) -> None:
-    """Rows that left the Chats list, a folded card and a closing composer end as if they faded."""
+    """Rows that left the Chats list and a closing composer end as if they faded."""
     session = _harness("session").Session(playwright, page_url, profile)
     try:
         if press == "#hf-completed":
             _watch_chats(session)
-        elif press == RECOMMENDATIONS_CARD:
-            _side_panel(session)
-        left = session.page.evaluate(
-            CANCEL_EXIT_JS, [press, leaving, press == RECOMMENDATIONS_CARD]
-        )
+        left = session.page.evaluate(CANCEL_EXIT_JS, [press, leaving])
     finally:
         session.close()
     assert session.errors == []
     assert left["cancelled"] > 0, left
-    assert (left["pictures"], left["marked"], left["held"]) == (0, 0, 0), left
+    assert (left["pictures"], left["marked"]) == (0, 0), left
 
 
 # ---- traj: at a task's end the Trajectory line fades in whole, over pictures of the steps ----

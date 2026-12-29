@@ -175,6 +175,15 @@
            settings its tasks then run with. -->
       <span id="chat-project-sep" aria-hidden="true" hidden>&middot;</span>
       <span id="chat-project-wrap" class="strip-select" hidden><button type="button" class="strip-select-btn" title="The project this chat is in"><span class="kiss-sr-only">Project: </span><span class="strip-select-label"></span></button><select id="chat-project" hidden></select></span>
+      <!-- The Apps icon: what the side panel (#meta-panel) of the
+           desktop page becomes at a press on the "_" of its first
+           row (#meta-collapse-btn).  It stands at the right end of
+           the strip, out of the line in its middle, whatever the
+           content pane shows, and a press brings the panel back
+           (main.js, setMetaCollapsed).  No other layout shows it:
+           there the panel is a drawer or a screen, with a button of
+           its own. -->
+      <button type="button" id="meta-apps-btn" data-tooltip="Apps: show the side panel" aria-label="Apps: show the side panel" aria-controls="meta-panel"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></button>
     </div>
 
     <!-- The chat on screen is the one picked in the Chats panel: there
@@ -584,19 +593,15 @@
       <div id="sidebar-body">
         <div id="sidebar-views">
       <div id="sidebar-tab-history-panel" class="sidebar-section">
-        <!-- The row over the three rows that follow holds the button
-             that makes the panel fill the window (media/panelExpand.js
-             puts it there) and nothing else: on a phone, whose panel
-             fills the screen, it is empty and takes no room.  The
-             rows under it are the ones at the top
+        <!-- The panel's first rows are the ones at the top
              of Claude Code's sidebar: "+ New" opens a new chat as
              the composer's New chat button does, Projects opens the
              Projects page (media/projects.js) as a tab of the chat
              window (its icon is the tray under two shorter bars of
              Claude Desktop's Projects row) and Settings opens the
              settings sheet (#settings-panel), or closes it when it is
-             open. -->
-        <div class="sidebar-expand-row"></div>
+             open.  The panel has no button that makes it fill the
+             window. -->
         <button type="button" id="new-chat-row" class="sidebar-nav-row" data-tooltip="New chat" aria-label="New chat"><svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg><span>New</span></button>
         <button type="button" id="projects-row" class="sidebar-nav-row"><svg width="1em" height="1em" viewBox="0 0 256 256" fill="none" stroke="currentColor" stroke-width="16" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="40" y="96" width="176" height="112" rx="8"/><line x1="56" y1="64" x2="200" y2="64"/><line x1="72" y1="32" x2="184" y2="32"/></svg><span>Projects</span></button>
         <button type="button" id="settings-row" class="sidebar-nav-row" aria-expanded="false" aria-controls="settings-panel"><svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>Settings</span></button>
@@ -747,67 +752,98 @@
       <button id="meta-close" aria-label="Close side panel">&times;</button>
       <!-- The panel stacks SECTIONS (see "Task-info panel sections" in
            main.css and the metasections block of main.js): each is a
-           header row whose chevron button collapses it, followed by a
-           scrolling body; the .meta-section-resizer after a section
-           separates it from the next one and, while both sides are
-           expanded, drags the boundary between them.  An expanded
+           scrolling body (.meta-section-body) under the rows the
+           section puts over it; the .meta-section-resizer after a
+           section separates it from the next one and, while both
+           sides are expanded, drags the boundary between them.  No
+           section has a title row: the first row of the Apps
+           (.meta-section-top) is its search box, or the back button
+           of the app it shows.  A section folds
+           at its fold button (.meta-section-toggle, which names what
+           a press does in data-folds and data-unfolds), wherever in
+           the section that button stands; what a folded section
+           still shows is its own (the Recommendations: one line of
+           the card).  The Apps have no such button and never fold.
+           An expanded
            section gets its data-share of the height (1 where it has
            none): the Apps section three fourths, Recommendations the rest.
            Every section starts expanded, and does again on the first
            load after an install or an update
            (resetMetaSectionsForVersion).  To add a panel, put one
-           more <section class="meta-section"> (a unique id, a header
-           with a .meta-section-toggle, a .meta-section-body) followed
+           more <section class="meta-section"> (a unique id, a
+           .meta-section-body and, in a section that folds, a
+           .meta-section-toggle) followed
            by its .meta-section-resizer before #meta-footer. -->
       <!-- @@singularity:meta-users@@ -->
       <!-- @@singularity:meta-users-end@@ -->
       <!-- Apps section: a home screen of app icons (.launcher-grid),
            each an icon over its name, three fourths of the panel's height.
-           A tile opens its app in a tab of the content window.
            #terminal-btn and #browser-btn
-           open a tab on the machine and in the folder of the chat on
-           screen.  The seven after them stand for the features that
+           open a tab of the content window on the machine and in the
+           folder of the chat on
+           screen.  The tiles after them stand for the features that
            only the enterprise version has, which each names in
            data-enterprise (KISS Documents, KISS Presentations, KISS
-           Spreadsheets and KISS Meetings, the four apps of KISS
-           Office, then KISS Connect, SDLC, Baby TV): pressed, such a
+           Spreadsheets, KISS Drive, KISS Calendar, KISS Chat, KISS
+           Meetings, KISS Connect, SDLC, Baby TV): pressed, such a
            tile says so and where to ask (main.js,
-           onEnterpriseTileClick).  The enterprise version puts its
+           onEnterpriseTileClick).  The first seven are the apps of
+           KISS Office, which each says in data-suite: the search
+           box finds a tile by that name too (main.js,
+           launcherTileMatches).  The enterprise version puts its
            own tiles, which open these features, in their place.  The
            apps of src/kiss/apps (Explorer, Source Control, Machines,
            Skills, Extensions, Plugins, Connectors, Schedule, Spend)
-           add their icons after these (appKit.js); their windows wait
-           in #app-dock until a tab shows one.  Over the grid, the
+           add their icons (appKit.js).  A press on one of these opens
+           its app in this section, in the place of the grid: the
+           app's window is shown in #meta-app-host (where the windows
+           of all of them stand, the others hidden), and the first
+           row has the back button (#meta-app-back) in the place of
+           the search box, which brings the grid back (main.js,
+           openApp and closeApp).  The grid shows the
+           free apps first (the tiles marked data-free: these two
+           and the apps of src/kiss/apps), then those of the
+           enterprise version, each group by the name under the icon
+           (appKit.js, arrange): the order of the tiles here is not
+           the one on screen.  The section has no header: its first
+           row (.meta-section-top) is the
            search box that leaves the tiles whose name holds its text
-           (#meta-launcher-query; main.js, filterLauncherTiles) and
-           the line that says when none is left. -->
+           (#meta-launcher-query; main.js, filterLauncherTiles); under
+           it the line that says when no tile is left.  At the end of
+           the row stands the "_" that collapses the whole side panel
+           of the desktop page to the Apps icon of the top strip
+           (#meta-collapse-btn; #meta-apps-btn brings the panel back).
+           The section has no button that makes it fill the window:
+           the sections under it have one (media/panelExpand.js). -->
       <section class="meta-section" id="meta-launcher-section" aria-label="Apps" data-share="3">
-        <div class="sidebar-hdr meta-section-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-launcher"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Apps</span></button>
-        </div>
-        <div id="meta-launcher-search" class="skills-search" role="search">
-          <input type="text" id="meta-launcher-query" placeholder="Search apps" aria-label="Search apps by name" autocomplete="off" spellcheck="false" enterkeyhint="go">
-          <button type="button" id="meta-launcher-query-clear" class="search-clear-btn" aria-label="Clear search" style="display:none;">&times;</button>
+        <div class="meta-section-top">
+          <button type="button" id="meta-app-back" data-tooltip="Back to the apps" aria-label="Back to the apps" hidden><span class="meta-app-back-face"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg><span class="meta-app-back-name">Apps</span></span></button>
+          <div id="meta-launcher-search" class="skills-search" role="search">
+            <input type="text" id="meta-launcher-query" placeholder="Search apps" aria-label="Search apps by name" autocomplete="off" spellcheck="false" enterkeyhint="go">
+            <button type="button" id="meta-launcher-query-clear" class="search-clear-btn" aria-label="Clear search" style="display:none;">&times;</button>
+          </div>
+          <button type="button" id="meta-collapse-btn" data-tooltip="Collapse the side panel" aria-label="Collapse the side panel" aria-controls="meta-panel"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><line x1="5" y1="19" x2="19" y2="19"/></svg></button>
         </div>
         <div id="meta-launcher-status" class="meta-info-status skills-status" aria-live="polite"></div>
           <div id="meta-launcher" class="launcher-grid meta-section-body" role="group" aria-label="Apps">
-            <button type="button" id="terminal-btn" class="launcher-tile" data-tooltip="Open a terminal on the machine running {{PRODUCT_NAME}} as a tab" aria-label="Open terminal"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span class="launcher-tile-name">Terminal</span></button>
-            <button type="button" id="browser-btn" class="launcher-tile" data-tooltip="Open the browser of the machine running {{PRODUCT_NAME}} as a tab" aria-label="Open browser"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span class="launcher-tile-name">Browser</span></button>
+            <button type="button" id="terminal-btn" class="launcher-tile" data-free data-tooltip="Open a terminal on the machine running {{PRODUCT_NAME}} as a tab" aria-label="Open terminal"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span class="launcher-tile-name">Terminal</span></button>
+            <button type="button" id="browser-btn" class="launcher-tile" data-free data-tooltip="Open the browser of the machine running {{PRODUCT_NAME}} as a tab" aria-label="Open browser"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span class="launcher-tile-name">Browser</span></button>
             <!-- @@singularity:view-buttons@@ -->
-            <button type="button" id="documents-btn" class="launcher-tile" data-enterprise="KISS Documents" data-tooltip="KISS Documents (documents to write and share): in the enterprise version" aria-label="KISS Documents"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5"/><path d="M9 13h6"/><path d="M9 17h4"/></svg><span class="launcher-tile-name">Documents</span></button>
-            <button type="button" id="presentations-btn" class="launcher-tile" data-enterprise="KISS Presentations" data-tooltip="KISS Presentations (slides to build and present): in the enterprise version" aria-label="KISS Presentations"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v12H3z"/><path d="M12 16v4"/><path d="M8 20h8"/><path d="M7 12l3-3 2.5 2.5L17 8"/></svg><span class="launcher-tile-name">Presentations</span></button>
-            <button type="button" id="spreadsheets-btn" class="launcher-tile" data-enterprise="KISS Spreadsheets" data-tooltip="KISS Spreadsheets (tables, formulas and charts): in the enterprise version" aria-label="KISS Spreadsheets"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5"/><path d="M8.5 11.5h7v6h-7z"/><path d="M8.5 14.5h7"/><path d="M12 11.5v6"/></svg><span class="launcher-tile-name">Spreadsheets</span></button>
-            <button type="button" id="meetings-btn" class="launcher-tile" data-enterprise="KISS Meetings" data-tooltip="KISS Meetings (messages, calls and meetings with the people of this machine): in the enterprise version" aria-label="KISS Meetings"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-8l-4 3.5V17H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><path d="M8.5 8H12a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H8.5a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><path d="M13 10l3.5-1.8v4.6L13 11"/></svg><span class="launcher-tile-name">Meetings</span></button>
-            <button type="button" id="drive-btn" class="launcher-tile" data-enterprise="KISS Drive" data-tooltip="KISS Drive (files and folders): in the enterprise version" aria-label="KISS Drive"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 14l3.5-9h11l3.5 9"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 16.5h.1M10 16.5h.1"/></svg><span class="launcher-tile-name">Drive</span></button>
-            <button type="button" id="calendar-btn" class="launcher-tile" data-enterprise="Calendar" data-tooltip="Calendar (events and meetings): in the enterprise version" aria-label="Calendar"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7.5 3v4m9-4v4M3 10h18M7.5 14h.1M12 14h.1M16.5 14h.1M7.5 17.5h.1M12 17.5h.1"/></svg><span class="launcher-tile-name">Calendar</span></button>
-            <button type="button" id="chat-btn" class="launcher-tile" data-enterprise="Chat" data-tooltip="Chat with other users: in the enterprise version" aria-label="Chat"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 9c0 3.3-3.1 6-7 6a8 8 0 0 1-3-.6L3 16l1.3-3.5A5.4 5.4 0 0 1 3 9c0-3.3 3.1-6 7-6s7 2.7 7 6Z"/><path d="M19.5 10.5A5.1 5.1 0 0 1 20 17l1 4-4-1.7a7.7 7.7 0 0 1-8-2"/></svg><span class="launcher-tile-name">Chat</span></button>
+            <button type="button" id="documents-btn" class="launcher-tile" data-enterprise="KISS Documents" data-suite="KISS Office" data-tooltip="KISS Documents (documents to write and share): in the enterprise version" aria-label="KISS Documents"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5"/><path d="M9 13h6"/><path d="M9 17h4"/></svg><span class="launcher-tile-name">Documents</span></button>
+            <button type="button" id="presentations-btn" class="launcher-tile" data-enterprise="KISS Presentations" data-suite="KISS Office" data-tooltip="KISS Presentations (slides to build and present): in the enterprise version" aria-label="KISS Presentations"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v12H3z"/><path d="M12 16v4"/><path d="M8 20h8"/><path d="M7 12l3-3 2.5 2.5L17 8"/></svg><span class="launcher-tile-name">Presentations</span></button>
+            <button type="button" id="spreadsheets-btn" class="launcher-tile" data-enterprise="KISS Spreadsheets" data-suite="KISS Office" data-tooltip="KISS Spreadsheets (tables, formulas and charts): in the enterprise version" aria-label="KISS Spreadsheets"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5"/><path d="M8.5 11.5h7v6h-7z"/><path d="M8.5 14.5h7"/><path d="M12 11.5v6"/></svg><span class="launcher-tile-name">Spreadsheets</span></button>
+            <button type="button" id="drive-btn" class="launcher-tile" data-enterprise="KISS Drive" data-suite="KISS Office" data-tooltip="KISS Drive (files and folders): in the enterprise version" aria-label="KISS Drive"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 14l3.5-9h11l3.5 9"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 16.5h.1M10 16.5h.1"/></svg><span class="launcher-tile-name">Drive</span></button>
+            <button type="button" id="calendar-btn" class="launcher-tile" data-enterprise="KISS Calendar" data-suite="KISS Office" data-tooltip="KISS Calendar (events and meetings): in the enterprise version" aria-label="KISS Calendar"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7.5 3v4m9-4v4M3 10h18M7.5 14h.1M12 14h.1M16.5 14h.1M7.5 17.5h.1M12 17.5h.1"/></svg><span class="launcher-tile-name">Calendar</span></button>
+            <button type="button" id="chat-btn" class="launcher-tile" data-enterprise="KISS Chat" data-suite="KISS Office" data-tooltip="KISS Chat (messages with other users): in the enterprise version" aria-label="KISS Chat"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 9c0 3.3-3.1 6-7 6a8 8 0 0 1-3-.6L3 16l1.3-3.5A5.4 5.4 0 0 1 3 9c0-3.3 3.1-6 7-6s7 2.7 7 6Z"/><path d="M19.5 10.5A5.1 5.1 0 0 1 20 17l1 4-4-1.7a7.7 7.7 0 0 1-8-2"/></svg><span class="launcher-tile-name">Chat</span></button>
+            <button type="button" id="meetings-btn" class="launcher-tile" data-enterprise="KISS Meetings" data-suite="KISS Office" data-tooltip="KISS Meetings (messages, calls and meetings with the people of this machine): in the enterprise version" aria-label="KISS Meetings"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-8l-4 3.5V17H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><path d="M8.5 8H12a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H8.5a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><path d="M13 10l3.5-1.8v4.6L13 11"/></svg><span class="launcher-tile-name">Meetings</span></button>
             <button type="button" id="connect-btn" class="launcher-tile" data-enterprise="KISS Connect" data-tooltip="KISS Connect (sign the connectors in): in the enterprise version" aria-label="KISS Connect"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="launcher-tile-name">Connect</span></button>
             <button type="button" id="sdlc-btn" class="launcher-tile" data-enterprise="SDLC" data-tooltip="SDLC (one ticket-numbered chat from the first idea to the release): in the enterprise version" aria-label="SDLC"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="6" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="12" r="2.5"/><path d="M7.5 6h3a6 6 0 0 1 6 6"/><path d="M7.5 18h3a6 6 0 0 0 6-6"/></svg><span class="launcher-tile-name">SDLC</span></button>
             <button type="button" id="simpleapp-btn" class="launcher-tile" data-enterprise="Baby TV" data-tooltip="Baby TV (the simple view of {{PRODUCT_NAME}}): in the enterprise version" aria-label="Baby TV"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="15" rx="2"/><polyline points="17 2 12 7 7 2"/><line x1="9" y1="12.5" x2="9.01" y2="12.5"/><line x1="15" y1="12.5" x2="15.01" y2="12.5"/><path d="M9 16.5s1.1 1.5 3 1.5 3-1.5 3-1.5"/></svg><span class="launcher-tile-name">Baby TV</span></button>
             <!-- @@singularity:view-buttons-end@@ -->
           </div>
+        <div id="meta-app-host" class="meta-section-body" hidden></div>
       </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Apps section" aria-controls="meta-launcher" tabindex="0"></div>
+      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Apps section" aria-controls="meta-launcher meta-app-host" tabindex="0"></div>
       <!-- Recommendations section: global, a fourth of the
            panel's height under the Apps.  The sidebarpanels block of
            main.js shows
@@ -817,8 +853,14 @@
            in every 30 seconds; the < and > buttons beside the card
            step to the task before and after the one on show.
            Activating the task on show opens a new chat with it in the
-           composer.  The chevron of the header folds the card away
-           and brings it back.  While there is no task to show the
+           composer.  The section has no header: two buttons stand
+           over the top right corner of the card (.recommendation-tools).
+           The first folds the card to one line, its icon and the
+           start of its sentence, and unfolds it (.meta-section-toggle;
+           main.js, onMetaSectionToggle); the second, which
+           media/panelExpand.js puts after it, makes the section fill
+           the window.  While there is no task to show neither button
+           shows and the
            body says why in the card's place: the
            error of the machine's reply
            (#meta-recommendations-status), else that no run has
@@ -827,18 +869,19 @@
            suggests tasks now, which a click inserts into the
            message box.  While the section fills the window (its
            expand button, media/panelExpand.js) it lists every task,
-           one card under the other, under a search box that leaves
+           one card under the other and each whole, under a search
+           box that leaves
            the tasks with every word typed (#meta-recommendations-query,
-           with the line that says when none is left); the step
-           buttons are away then and the rotation rests (main.js,
-           onRecommendationsExpand). -->
+           with the line that says when none is left); the expand
+           button is at the end of that row (.meta-section-top), the
+           step buttons and the fold button are away and the rotation
+           rests (main.js, onRecommendationsExpand). -->
       <section class="meta-section" id="meta-recommendations" aria-label="Recommendations" data-share="1">
-        <div class="sidebar-hdr meta-section-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-recommendations-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Recommendations</span></button>
-        </div>
-        <div id="meta-recommendations-search" class="skills-search" role="search" hidden>
-          <input type="text" id="meta-recommendations-query" placeholder="Search recommendations" aria-label="Search recommendations" autocomplete="off" spellcheck="false" enterkeyhint="search">
-          <button type="button" id="meta-recommendations-query-clear" class="search-clear-btn" aria-label="Clear search" style="display:none;">&times;</button>
+        <div class="meta-section-top" hidden>
+          <div id="meta-recommendations-search" class="skills-search" role="search">
+            <input type="text" id="meta-recommendations-query" placeholder="Search recommendations" aria-label="Search recommendations" autocomplete="off" spellcheck="false" enterkeyhint="search">
+            <button type="button" id="meta-recommendations-query-clear" class="search-clear-btn" aria-label="Clear search" style="display:none;">&times;</button>
+          </div>
         </div>
         <div id="meta-recommendations-none" class="meta-info-status skills-status" aria-live="polite"></div>
         <div id="meta-recommendations-body" class="meta-section-body">
@@ -846,6 +889,9 @@
           <div id="meta-recommendations-status" class="meta-info-status is-error" aria-live="polite"></div>
           <div id="meta-recommendations-empty" class="meta-info-status" hidden>No recommendations yet. Sorcar suggests tasks every six hours. To get some now, send <span class="meta-example-cmd" role="button" tabindex="0" data-insert-id="/recommendations now" data-tooltip="Insert into the message box" aria-label="/recommendations now: insert into the message box">/recommendations now</span></div>
           <ul id="meta-recommendations-list" class="sidebar-panel-list"></ul>
+          <div class="recommendation-tools">
+            <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-recommendations-list" aria-label="Collapse the recommendation" data-tooltip="Collapse the recommendation" data-folds="Collapse the recommendation" data-unfolds="Show the whole recommendation"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></button>
+          </div>
           <button type="button" class="recommendation-step" data-step="1" data-tooltip="Next recommendation" aria-label="Next recommendation" disabled><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></button>
         </div>
       </section>
@@ -875,9 +921,6 @@
         </div>
       </div>
     </div>
-    <!-- The windows of the apps (src/kiss/apps) while no tab shows
-         them: out of the layout, kept with what they show. -->
-    <div id="app-dock" hidden></div>
     <div id="meta-resizer" class="pane-handle" data-pane="meta" role="separator" aria-orientation="vertical" aria-label="Resize side panel" aria-controls="meta-panel" tabindex="0" title="Drag to resize (double-click to reset)"></div>
     <!-- The phone layout's cards (main.js, "The cards follow the
          finger"): the chat and the open file share their place in the
@@ -1071,13 +1114,29 @@
           <div id="tunnel-controls" hidden>
             <!-- Nobody is signed in (tunnelStatus.signInRequired): the
                  machine is not published, and only the sign-in
-                 buttons below are offered. -->
+                 buttons below are offered.  That is the note of a
+                 daemon older than the free tunnel without a sign-in;
+                 one that knows it (its status has passwordOnly)
+                 offers that tunnel's button as well, and its sheet
+                 asks for the one or the other. -->
             <div id="tunnel-sign-in-note" class="config-field-note" hidden>Sign in to reach this machine from the Internet. Nothing is published until you do.</div>
+            <div id="tunnel-ask-note" class="config-field-note" hidden>Sign in to the KISS tunnel server with Google or Okta, or set the remote password below and use the free Cloudflare tunnel. Nothing is published until you do one or the other.</div>
             <!-- Who is signed in, and the way out. -->
             <div id="tunnel-account-row" class="config-label codex-login-row" hidden>
               <span id="tunnel-account" class="tunnel-login-ok"></span>
               <button type="button" id="tunnel-logout" class="config-update-btn" title="Sign this machine out: it is no longer reachable from the Internet until someone signs in again.">Sign out</button>
             </div>
+            <!-- Nobody is signed in and the free Cloudflare tunnel
+                 publishes the machine on the remote password alone
+                 (tunnelStatus.passwordOnly), and the way out, with
+                 why the daemon could not stop it under the row.  The
+                 other modes take a sign-in: its buttons stay below. -->
+            <div id="tunnel-free-on-row" class="config-label codex-login-row" hidden>
+              <span id="tunnel-free-on" class="tunnel-login-ok">Free Cloudflare tunnel, reached with the remote password</span>
+              <button type="button" id="tunnel-free-stop" class="config-update-btn" aria-describedby="tunnel-free-stop-error" title="Stop the free Cloudflare tunnel: this machine is no longer reachable from the Internet until you turn the tunnel on again or sign in.">Stop</button>
+            </div>
+            <div id="tunnel-free-stop-error" class="config-field-note config-field-note-error" aria-live="polite" hidden></div>
+            <div id="tunnel-free-on-note" class="config-field-note" hidden>Sign in to the KISS tunnel server with Google or Okta to use another tunneling mode.</div>
             <!-- @@singularity:tunnel-guest-note@@ -->
             <!-- How the machine is published; hidden while nobody is
                  signed in. -->
@@ -1134,6 +1193,15 @@
               <button type="button" id="tunnel-login-okta" class="config-update-btn" data-provider="okta"><svg class="brand-logo" aria-hidden="true" focusable="false"><use href="#brand-logo-okta"/></svg>Sign in with Okta</button>
             </div>
             <div id="tunnel-login-status" class="config-label tunnel-login-status" aria-live="polite" hidden></div>
+            <!-- The other way to publish a machine nobody is signed in
+                 on: the free Cloudflare tunnel, reached with the
+                 remote password alone.  Sent at once, as a mode is
+                 (setTunnelMode with passwordOnly); under it why it
+                 was not turned on. -->
+            <div id="tunnel-free-row" class="config-label codex-login-row" hidden>
+              <button type="button" id="tunnel-free-use" class="config-update-btn" aria-describedby="tunnel-free-error" title="Publish this machine through the free Cloudflare tunnel without a sign-in: whoever has the tunnel's address and the remote password gets in.">Use the free Cloudflare tunnel with the remote password</button>
+            </div>
+            <div id="tunnel-free-error" class="config-field-note config-field-note-error" aria-live="polite" hidden></div>
           </div>
           <!-- This daemon's URLs (remote_url events), then the public
                URL of the registered machine the sheet is for (its
@@ -1452,7 +1520,7 @@
   <!-- The apps of the Apps panel (src/kiss/apps, in the order of its
        apps.json): the kit (window.KissApps), then each app, which
        puts its icon into #meta-launcher and its window into
-       #app-dock, where main.js finds the ids it drives. -->
+       #meta-app-host, where main.js finds the ids it drives. -->
   {{APPS_SCRIPT_TAGS}}
   <!-- The autocomplete of the text boxes other than the composer
        (window.TextAutocomplete): main.js gives it its way to the

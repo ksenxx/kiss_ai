@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from kiss.agents.sorcar import web_use_tool as wut
 from kiss.agents.sorcar.decide_tool import DEFAULT_DECISIONS_MODEL
 from kiss.agents.sorcar.web_use_tool import (
     _ACCOUNTS_GOOGLE_URL_RE,
@@ -30,6 +31,7 @@ from kiss.agents.sorcar.web_use_tool import (
     _kill_driver_process,
 )
 from kiss.core.models.model_info import model
+from kiss.core.processes import signal_unreaped_child
 from kiss.tests.conftest import posix_only
 from kiss.tests.server.pause import Pause, logged
 
@@ -1076,6 +1078,92 @@ class TestClick:
         finally:
             popup.close()
             web_tool._adopt_page(page)
+
+    @posix_only("the driver is frozen with SIGSTOP")
+    def test_the_wait_for_a_tab_ends_a_round_trip_past_its_time_at_most(
+        self, http_server, monkeypatch
+    ):
+        """A driver that stands still holds the wait for a new tab by one cancelled call.
+
+        The page opens a tab whose site never answers: the browser lists
+        the tab at once, and the driver hands none over.  The driver is
+        stopped as the browser is asked about the tab half a second
+        before the wait's time is up.  The question is cancelled when
+        that time is up, and the driver, which takes no cancellation
+        back, is killed a round trip later (``_cdp_call``): the wait
+        ends then.  A question that had a round trip of its own for each
+        of its calls, whatever was left of the wait, ended five and a
+        half seconds past it.
+
+        The browser is the test's own, and so is the thread it is driven
+        from: the module's ``web_tool`` owns the Playwright of this one.
+        """
+        monkeypatch.setattr(wut, "_LIVE_PAGE_TIMEOUT", 5.0)
+        tool = WebUseTool(user_data_dir=None, headless=True)
+        held: list[Any] = []
+        stopped: list[float] = []
+        seen: dict[str, Any] = {}
+
+        def body() -> None:
+            rescue: threading.Timer | None = None
+            driver = None
+            try:
+                tool.go_to_url(f"{http_server}/newtab")
+                driver = tool._playwright._impl_obj._connection._transport._proc.pid
+                seen.update(driver=driver, browser=tool._browser_pid)
+                page = tool._page
+                pages_before = list(tool._context.pages)
+                popups_before = tool._popups()
+                assert popups_before == set()
+
+                def hold(route: Any) -> None:
+                    """Leave the request for the tab's page unanswered: its site is silent."""
+                    held.append(route)
+
+                tool._context.route("**/second", hold)
+                page.click("#newtab-link")
+                listed = time.monotonic() + 30
+                while not tool._popup_pending(popups_before, listed):
+                    assert time.monotonic() < listed, "the browser never listed the tab"
+                    time.sleep(0.05)
+                assert tool._context.pages == pages_before, "the driver handed the tab over"
+
+                def stop_late(started: float, _frame_locals: dict[str, Any]) -> bool:
+                    """Stop the driver as the browser is asked late in the wait; hold nobody."""
+                    late = time.monotonic() - started >= wut._LIVE_PAGE_TIMEOUT - 0.5
+                    if not stopped and late:
+                        assert signal_unreaped_child(driver, signal.SIGSTOP), "the driver was gone"
+                        stopped.append(time.monotonic() - started)
+                    return False
+
+                # Should the wait hang on the stopped driver, the driver goes on after a minute.
+                rescue = threading.Timer(60, signal_unreaped_child, (driver, signal.SIGCONT))
+                rescue.daemon = True
+                rescue.start()
+                started = time.monotonic()
+                with Pause(WebUseTool._popups.__code__, functools.partial(stop_late, started)):
+                    tool._adopt_new_tab(pages_before, popups_before)
+                seen["elapsed"] = time.monotonic() - started
+                assert tool._page is page, "a tab was adopted"
+            finally:
+                if rescue is not None:
+                    rescue.cancel()
+                    rescue.join(10)
+                if driver is not None:
+                    signal_unreaped_child(driver, signal.SIGCONT)
+                tool.close()
+
+        _in_own_thread(body, timeout=200)
+        driver, browser, elapsed = seen["driver"], seen["browser"], seen["elapsed"]
+        assert stopped, "the browser was not asked about the tab late in the wait"
+        bound = wut._LIVE_PAGE_TIMEOUT + wut._CDP_CALL_TIMEOUT_SECS
+        assert wut._LIVE_PAGE_TIMEOUT <= elapsed < bound + 1.25, (
+            f"the wait took {elapsed:.1f}s (the driver stood still from {stopped[0]:.1f}s on)"
+        )
+        assert held, "the tab's site was never asked for"
+        _assert_process_gone(driver, "the Playwright driver")
+        assert browser is not None
+        _assert_process_gone(browser, "Chromium")
 
 
 class TestCrashRecovery:

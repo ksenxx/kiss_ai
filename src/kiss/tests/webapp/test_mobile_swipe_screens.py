@@ -20,12 +20,14 @@ screen, or a selecting drag, one in the composer, or one that began on
 an open panel (the settings), is not a swipe; the same drag beside the
 panel is one.
 
-The file screen's tab bar lists the open files, apps, terminals and
-browser pages and nothing else, also when there is only one.  A swipe right
-from it goes back to the chat that was on screen before it (its machine
-in the strip along the top, its task in the transcript), whichever
-chat the tab was opened from.  Stop and "Save chat", which stay on the
-file screen, act on that same chat.
+The file screen's tab bar lists the open files, terminals and browser
+pages and nothing else, also when there is only one (an app of the Apps
+grid has no tab: it opens in the task info, in the place of the grid,
+and a file picked in its Explorer is a tab of the file screen).  A
+swipe right from the file screen goes back to the chat that was on
+screen before it (its machine in the strip along the top, its task in
+the transcript), whichever chat the tab was opened from.  Stop and
+"Save chat", which stay on the file screen, act on that same chat.
 
 The swipes are real touch sequences dispatched through the Chrome
 DevTools protocol (``Input.dispatchTouchEvent``), so Chromium produces
@@ -258,8 +260,9 @@ _VIEW = "#content-tab-area .content-tab-view:not([style*='display: none']) "
 
 
 def _press_app_tile(page, tile_id: str) -> None:
-    """Press a tile of the Apps tab inside the task-info drawer, opening
-    the drawer and picking the tab first."""
+    """Press a tile of the Apps grid inside the task-info drawer, opening
+    the drawer and bringing the grid back first (the back button of an
+    app that is open in its place)."""
     if _screen(page) != "info":
         page.click("#meta-drawer-btn")
         _wait_screen(page, "info")
@@ -268,7 +271,9 @@ def _press_app_tile(page, tile_id: str) -> None:
 
 
 def _open_file_from_drawer(page, name: str, shown: bool = True) -> None:
-    """Launch Explorer from the drawer and leave just the file tabs open.
+    """Open the Explorer in the drawer and pick the file *name* there:
+    the drawer closes and the file's tab is on screen.  The Explorer
+    has no tab of its own; it stays the open app of the drawer.
 
     *shown*: wait until the file is drawn, by its editor, the plain
     viewer or its preview.
@@ -286,9 +291,6 @@ def _open_file_from_drawer(page, name: str, shown: bool = True) -> None:
             + _VIEW + ".content-html-frame",
             timeout=30000,
         )
-    # Explorer now has a tab of its own. Close it, not the file it opened.
-    page.click("#tab-list .content-tab:not(.active)[aria-label='Explorer'] .chat-tab-close")
-    page.wait_for_selector("#app-dock #explorer-app", state="attached")
 
 
 def _open_mobile(browser, harness):
@@ -364,6 +366,10 @@ def test_an_open_file_is_the_third_screen(browser, harness):
         _open_file_from_drawer(page, "feature.txt")
         _swipe_left(cdp)
         _wait_screen(page, "info")
+        # The Explorer the file was picked in is still the app open in
+        # the task info: its window shows there, not the Apps grid.
+        assert page.locator("#meta-app-host #explorer-app").is_visible()
+        assert not page.locator("#meta-launcher").is_visible()
         _swipe_right(cdp)
         _wait_screen(page, "file")
         assert page.locator("#content-tab-area").is_visible()

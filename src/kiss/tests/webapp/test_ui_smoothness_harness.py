@@ -252,16 +252,25 @@ FOLLOW_JS = """() => {
 # An animation deep in the composer makes it 60px higher in 300 ms (the
 # padding of the box around its text field grows), which lifts the
 # transcript's lower edge with it; after 150 ms the composer is another
-# 40px higher at once, by a margin that nothing animates.
+# 40px higher at once, by a margin that nothing animates.  The margin
+# is set right after a frame was sampled and shows in the next one,
+# with what the animation added between the two, the more the later
+# that frame is drawn: the promise resolves with those pixels once it
+# was sampled.
 DEEP_GROWTH_JS = """() => {
   const wrap = document.querySelector('#input-wrap');
   const area = document.querySelector('#input-area');
-  const pad = parseFloat(getComputedStyle(wrap).paddingTop);
+  const padding = () => parseFloat(getComputedStyle(wrap).paddingTop);
+  const pad = padding();
   wrap.animate({paddingTop: [pad + 'px', pad + 60 + 'px']}, {duration: 300, fill: 'forwards'});
-  setTimeout(() => {
+  return new Promise(resolve => setTimeout(async () => {
+    await window.__smooth.settle();
+    const before = padding();
     area.style.transition = 'none';
     area.style.marginTop = parseFloat(getComputedStyle(area).marginTop) + 40 + 'px';
-  }, 150);
+    await window.__smooth.settle();
+    resolve(padding() - before);
+  }, 150));
 }"""
 
 # The composer is as the page made it again.
@@ -1358,8 +1367,8 @@ def test_injected_jump_is_a_shift_and_a_jump_and_the_idle_page_has_none(
 
                 page.begin()
                 page.phase("animation deep in the composer")
-                page.page.evaluate(DEEP_GROWTH_JS)
-                page.wait(600)
+                grown = page.page.evaluate(DEEP_GROWTH_JS)
+                page.wait(450)
                 deep = report.summarize(*page.end(False))
                 page.page.evaluate(DISARM_JS)
                 page.wait(300)
@@ -1474,10 +1483,11 @@ def test_injected_jump_is_a_shift_and_a_jump_and_the_idle_page_has_none(
     assert across["dl"] == pytest.approx(40, abs=1)
     assert beyond["dl"] == 0 and beyond["dt"] == pytest.approx(-100, abs=30)
     # The transcript's lower edge rose with the composer, which an animation two boxes
-    # down in it made higher: no jump, but for the 40px that a margin added at once.
+    # down in it made higher: no jump, but for the 40px that a margin added at once, on
+    # top of what the animation added in that frame.
     assert deep["anchors"]["chat_column"]["animated"] >= 5
     (jump,) = [jump for jump in deep["jumps"] if jump["anchor"] == "chat_column"]
-    assert jump["db"] == pytest.approx(-40, abs=10)
+    assert jump["db"] == pytest.approx(-40 - grown, abs=1)
 
     # The injection did displace the composer; the harness must report that move.
     assert abs(moved) > 20

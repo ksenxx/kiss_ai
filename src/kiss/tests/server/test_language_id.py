@@ -51,7 +51,7 @@ from kiss.server.speech import (
     transcribe_pcm,
     trim_trailing_silence,
 )
-from kiss.tests.conftest import has_gemini_api_key, has_openai_api_key
+from kiss.tests.conftest import IS_WINDOWS, has_gemini_api_key, has_openai_api_key
 from kiss.tests.core.models import gemini_sse_harness
 from kiss.tests.core.models.gemini_sse_harness import GeminiScript, chunk, text_part
 from kiss.tests.server.pause import Pause, logged
@@ -75,6 +75,12 @@ _APPLIED = (
     "refusal_fallback_model",
     "voice_languages",
 )
+#: How much earlier than its timeout a timed wait may end: on Windows the
+#: kernel expires a wait on its 15.6 ms timer tick while ``time.monotonic()``
+#: reads the high-resolution counter, so a 10 s wait can measure 9.99984 s.
+#: Elsewhere a wait ends no earlier than its time; the millisecond is for
+#: the clock a wait is timed by where that is not the monotonic one.
+WAIT_SLACK = 0.02 if IS_WINDOWS else 0.001
 
 live = pytest.mark.skipif(
     not (shutil.which("say") and shutil.which("afconvert"))
@@ -292,7 +298,7 @@ def test_a_language_that_does_not_come_is_the_transcribers() -> None:
     transcription agent named is taken, after the request's bound."""
     start = time.monotonic()
     assert _spoken_language(concurrent.futures.Future(), "en", ["en", "hi", "bn"]) == "en"
-    assert time.monotonic() - start >= language_id.LANGUAGE_ID_TIMEOUT_SECONDS
+    assert time.monotonic() - start >= language_id.LANGUAGE_ID_TIMEOUT_SECONDS - WAIT_SLACK
 
 
 @live

@@ -62,7 +62,7 @@ You can ask a question about the current task or the last task by prefixing the 
 
 **What `autorouter` does.** Frontier models cost 40 to 100 times more per token than small models, while most agent tokens go to exploration, file reads, test output, and mechanical edits that a small model handles as well. `autorouter` splits the task into units of work that each have a mechanical acceptance check, classifies every unit into a `small`, `medium`, or `frontier` tier with the cheap non-generative `decide` tool, dispatches each unit to the cheapest model of that tier that your installation can run, verifies the result through the acceptance check, and escalates one tier up on a verified failure. Its objective is cost per accepted task, not cost per token. Every routing decision is appended to the ledger `~/{{HOME_DIR}}/MODEL_DECISIONS.md`, and the router reads per-model cost, speed, and reliability evidence from `~/{{HOME_DIR}}/AUTOROUTER.md` on every run when that file exists.
 
-**What `bestrouter` does.** It answers simple questions and queries on `gpt-6.3-astra-medium`, writes the documents, reports and results a human reads (the final summary included) on `gemini-4-neon-high`, and runs every other task, including software development, on `claude-fable-5-2-xhigh`, then dispatches `gpt-6.3-astra-high` through a non-blocking `run_agent` for a read-only review and debugging pass over that work, on at most 75% of the task budget. Use it when quality matters more than cost; it needs `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`, set in Settings.
+**What `bestrouter` does.** It answers simple questions and queries on `gpt-6.3-astra-medium`, writes the documents, reports and results a human reads (the final summary included) on `gemini-4-neon-high`, makes art (drawings, illustrations, diagrams, figures, images) on `gpt-6.3-astra-high`, and runs every other task, including software development, on `claude-fable-5-2-xhigh`, then dispatches `gpt-6.3-astra-xhigh` through a non-blocking `run_agent` for a read-only review and debugging pass over that work, on at most 75% of the task budget. When any model refuses to answer, it uses `openrouter/moonshotai/kimi-k3.2-flash-max`. Use it when quality matters more than cost; it needs `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`, set in Settings; the refusal model runs through OpenRouter only, so it needs `OPENROUTER_API_KEY` in either case.
 
 
 # Tip
@@ -73,10 +73,13 @@ A **Sorcar Extension Agent (SEA)** is a Python file that defines one `BaseSea` s
 
 # Tip
 
-Run `/git_extract_knowledge <repo-name>` to create a memory/context based on the 
-repository <rep-name>.  While running a task, {{PRODUCT_NAME}} can quickly lookup 
-the memory about the repository to perform complex tasks on the repository or to
-quickly answer questions about the repository.
+Run `/git_extract_knowledge <path or clone URL>` to build a memory of a git repository
+or of a plain folder of documents and data.  While running a task, {{PRODUCT_NAME}} looks
+up that memory to answer questions about the source and to build on it without opening
+its files; generated pages are listed apart from hand-written pages in task recall, so
+they take none of the five primary places.  The memory is refreshed every night at 03:00
+local time by default (a hand-set model or other hour is kept; a job still at the former
+default of 04:00 moves to 03:00).
 
 # Tip
 
@@ -106,7 +109,7 @@ While a spoken task is running, you can also steer it and ask for its status usi
 
 ## To Use the {{PRODUCT_NAME}} Remote Web/Mobile App
 
-Go to the Settings panel and open **Access my machine from the Internet**. Sign in with Google or Okta there; nothing is published until you do. Then pick a tunneling mode (the free Cloudflare tunnel is the default; the others are a Cloudflare tunnel of your own, Tailscale Funnel and the KISS tunnel server) and copy the URL shown. With the free Cloudflare tunnel, this URL contains a message showing the latest cloudflared URL where you can find the {{PRODUCT_NAME}} web app; with any other tunneling mode it is the web app's own address. Send the URL to your mobile device: you can SMS, Slack, or email it. View or set the remote password in the same subpanel.
+Go to the Settings panel and open **Access my machine from the Internet**. Either sign in to the KISS tunnel server with Google or Okta, or set the remote password below and choose **Use the free Cloudflare tunnel with the remote password**; nothing is published until you do one or the other. Once signed in, you can pick any tunneling mode (the free Cloudflare tunnel is the default; the others are a Cloudflare tunnel of your own, Tailscale Funnel and the KISS tunnel server). Copy the URL shown: with the free Cloudflare tunnel, this URL contains a message showing the latest cloudflared URL where you can find the {{PRODUCT_NAME}} web app; with any other tunneling mode it is the web app's own address. Send the URL to your mobile device: you can SMS, Slack, or email it. View or set the remote password in the same subpanel.
 
 Open the URL in a browser on the mobile device and enter your remote password. You will see the same chat interface as on your desktop.
 

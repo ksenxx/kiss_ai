@@ -77,12 +77,9 @@ from kiss.tests.webapp.test_workspace_sections import (
 )
 
 # What stays in use beside whatever opens: the transcript, the
-# composer, a Chats row, the Apps section's toggle and the refresh
-# button at the foot of the right sidebar.
-_BESIDE = [
-    "#output", "#task-input", "#new-chat-row",
-    "#meta-launcher-section .meta-section-toggle", "#app-refresh-btn",
-]
+# composer, a Chats row, the Apps section's search box at the head of
+# the right sidebar and the refresh button at its foot.
+_BESIDE = ["#output", "#task-input", "#new-chat-row", "#meta-launcher-query", "#app-refresh-btn"]
 
 # The grip of the chat pane, in the row of the panes' grips along the top of
 # the window, and under it the chat tabs (on show once the chat has a tab

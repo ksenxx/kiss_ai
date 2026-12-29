@@ -6,12 +6,16 @@
 
 Same protocol as :mod:`kiss.agents.seas.bestrouter.bestrouter_sea` (one
 frontier model does the work, a second one reviews it read-only through
-a non-blocking ``run_agent`` on at most 75% of the budget), with every model taken from
-Amazon Bedrock's global cross-region inference profiles: :data:`SIMPLE_MODEL` is
-Claude Opus 5.5 (medium effort) for simple questions, :data:`PRIMARY_MODEL` is
-Claude Fable 5.2, :data:`REVIEW_MODEL` is GPT-6.2 Astra and :data:`WRITER_MODEL` is
-Claude Opus 5.5 (the last three at their default effort), all as ``bedrock/global....``
-names, so one set of AWS credentials runs the whole session.
+a non-blocking ``run_agent`` on at most 75% of the budget), with every model but the one
+for refusals taken from Amazon Bedrock's global cross-region inference profiles:
+:data:`SIMPLE_MODEL` is Claude Opus 5.5 (medium effort) for simple questions,
+:data:`PRIMARY_MODEL` is
+Claude Fable 5.2, :data:`REVIEW_MODEL` is GPT-6.2 Astra, :data:`WRITER_MODEL` is
+Claude Opus 5.5 (these three at their default effort) and :data:`ART_MODEL` is
+GPT-6.3 Astra (xhigh effort), all as ``bedrock/global....`` names, so one set of AWS
+credentials runs these five.  Bedrock does not list MiniMax M4, so
+:data:`SECURITY_MODEL`, the model for what another one refuses to answer, is an
+OpenRouter one and needs an OpenRouter key.
 
 Three ways to run it::
 
@@ -44,8 +48,26 @@ WRITER_MODEL = "bedrock/global.anthropic.claude-opus-5-5"
 """The model that writes documents, papers, reports and results: Claude Opus 5.5 at its
 default effort via Bedrock."""
 
+ART_MODEL = "bedrock/global.openai.gpt-6.3-astra-xhigh"
+"""The model that makes the art of a task: GPT-6.3 Astra at xhigh effort via Bedrock,
+the bestrouter's art model at the highest effort the catalog lists for it there (it has
+no ``max``)."""
+
+SECURITY_MODEL = "openrouter/minimax/minimax-m4"
+"""The model used when any model refuses to answer: MiniMax M4.
+
+It is in the catalog under its OpenRouter name only, so this one model needs an
+OpenRouter key where the others run on AWS credentials.
+"""
+
 SYSTEM_PROMPT = routing_prompt(
-    "brbestrouter", SIMPLE_MODEL, PRIMARY_MODEL, REVIEW_MODEL, WRITER_MODEL
+    "brbestrouter",
+    SIMPLE_MODEL,
+    PRIMARY_MODEL,
+    REVIEW_MODEL,
+    WRITER_MODEL,
+    ART_MODEL,
+    SECURITY_MODEL,
 )
 """The routing protocol added to the system prompt of every run."""
 
@@ -57,11 +79,12 @@ class BrbestrouterSea(BaseSea):
         """Return the one-sentence help text shown by ``/brbestrouter help``."""
         return (
             f"Answers simple questions on {SIMPLE_MODEL}, writes on {WRITER_MODEL}, "
-            "runs every other task on "
+            f"makes art on {ART_MODEL}, runs every other task on "
             f"{PRIMARY_MODEL} and has {REVIEW_MODEL} review and debug the "
             "result read-only through a non-blocking run_agent on at most 75% of the task "
-            "budget (the bestrouter on Amazon Bedrock models only); pick `brbestrouter` "
-            "in the model picker, use `/brbestrouter <task>` in the chat, or "
+            f"budget; when any model refuses to answer it uses {SECURITY_MODEL}, which "
+            "needs an OpenRouter key (the bestrouter on Amazon Bedrock models); pick "
+            "`brbestrouter` in the model picker, use `/brbestrouter <task>` in the chat, or "
             'run_agent(agent="brbestrouter", task="...").'
         )
 

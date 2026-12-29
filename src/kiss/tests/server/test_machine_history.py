@@ -185,9 +185,11 @@ class MachineHistoryCase(IsolatedAsyncioTestCase):
         holder.execute("UPDATE task_history SET cost = 2.5 WHERE id = ?", (alpha,))
         holder.execute("BEGIN IMMEDIATE")
         holder.execute("UPDATE task_history SET cost = 99 WHERE id = ?", (alpha,))
-        started.unlink()
-        # The daemon looks for the file a hundred times a second, and
-        # Windows deletes no file that another process has open.
+        # Windows deletes no file that another process has open.  The marker
+        # is new: it is there from the moment the daemon opens it, before the
+        # daemon has closed it, and a virus scanner reads a new file.  The
+        # other file the daemon looks for a hundred times a second.
+        unlink_waiting_for_holders(started)
         unlink_waiting_for_holders(hold)
         await self._touched(started)  # started again: the daemon's write waits for the database
 
@@ -434,6 +436,42 @@ class TestMachineHistory(MachineHistoryCase):
         # A search is not remembered: it reaches the machine or shows nothing of it.
         reply = await self._history(query="alpha")
         self.assertEqual(reply["sessions"], [])
+
+    async def test_a_machine_that_refuses_the_user_lists_nothing_at_once(self) -> None:
+        """A machine that does not let this daemon's owner in lists nothing for them, at once.
+
+        The machine signs in with an account while it runs: the owner of this daemon,
+        who is signed in nowhere, is not its owner any more, and it refuses their
+        ``getHistory`` with an ``error`` frame.  Nobody read the frame: the fetch waited
+        eight seconds for a ``history``, dropped its connection and backed the machine
+        off, so every refresh of the CHATS panel made a machine that answers count as
+        unreachable, and listed the rows it had answered with before.
+        """
+        machine = next(m for m in mach.load_machines() if m.name == "box")
+        listed = (await self._history(machine="box"))["sessions"]
+        self.assertEqual({s["title"] for s in listed}, {"remote alpha", "shared task"})
+        sign_in(self.remote.home, email="keeper@example.net")
+        sent = time.monotonic()
+        refused = await self._history(machine="box")
+        took = time.monotonic() - sent
+        self.assertLess(took, mach.REQUEST_TIMEOUT, "a refusal is not waited out")
+        self.assertEqual(refused["sessions"], [])
+        # The machine answered: its link is not backed off, and takes the next requests.
+        # A stranger is told why, in the words the machine refuses their ping with.
+        guest = str(STRANGERS["user"])
+        stranger = await asyncio.to_thread(
+            mach.link_for(machine).request, {"type": "ping", **STRANGERS}, "pong", errors=True,
+        )
+        with self.assertLogs(mach.logger, "INFO") as logs:
+            page = await asyncio.to_thread(
+                mach.fetch_history, machine, "", "", mach.HISTORY_PAGE, guest,
+            )
+        self.assertEqual(page, mach.HistoryPage())
+        said = f"box ({machine.address()}) lists nothing for {guest}: {stranger['error']}"
+        self.assertIn(said, "\n".join(logs.output))
+        # Signed out again, the machine lists its rows to the owner of this daemon: as they were.
+        (self.remote.home / "relay" / "credentials.json").unlink()
+        self.assertEqual((await self._history(machine="box"))["sessions"], listed)
 
     async def test_a_machine_answers_while_a_write_to_its_history_is_stuck(self) -> None:
         """A machine whose daemon waits to write its history still answers CHATS and the spend sync.

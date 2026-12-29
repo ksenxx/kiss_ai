@@ -399,13 +399,20 @@ def test_the_mobile_layout_starts_a_task_in_compact_mode(browser, harness):
         # With the Task Info line open, in a window 480px high, the
         # transcript is taller than the chat, which still follows its
         # end: the task's next step arrives there, in sight, after the
-        # card.
+        # card.  The line is opened once it shows the daemon's folder,
+        # as the daemon answers the page that opened (this task states
+        # no settings of its own): the path takes lines of its own, and
+        # the page takes no chat to its end for rows painted anew.
+        page.wait_for_function(
+            "document.getElementById('meta-workdir').textContent.length > 1", timeout=30000,
+        )
         page.click("#output > #task-info > .collapse-header")
         page.set_viewport_size({"width": 390, "height": 480})
         page.wait_for_function("() => window.innerHeight === 480")
         step = [event for events in _call("Read", path="/w/next.txt") for event in events]
         page.evaluate(_SEND_JS, step)
         _settled(page)
+        _chat_at_rest(page)
         rests = page.evaluate(_CHAT_END_JS)
         assert rests["taller"] and rests["atEnd"], rests
         chat, last = rests["chat"], rests["last"]
@@ -568,6 +575,21 @@ def _rows_at_rest(page) -> None:
         "() => Array.from(document.getElementById('output').children)"
         ".every(row => !row.getAnimations().length)"
     )
+
+
+def _chat_at_rest(page) -> None:
+    """Wait until the chat is drawn in the box it rests in.
+
+    A phone's chat eases its bottom padding to the length a new layout gives it
+    (the transition of ``#output`` in main.css, 0.26 s), and the page puts a chat
+    that follows its end back there in every frame of that (``onChatResize`` of
+    main.js, a ResizeObserver).  Between two frames the chat is not where the next
+    one draws it: a script reads the padding of the frame to come, as the browser's
+    animation clock runs on for scripts, over the offset of the frame before.  So
+    the transition is waited for, and the frames that draw its end.
+    """
+    page.wait_for_function("() => !document.getElementById('output').getAnimations().length")
+    page.evaluate(_DRAWN_AGAIN_JS)
 
 
 def _line(looks: dict[str, dict], starts: str) -> dict:

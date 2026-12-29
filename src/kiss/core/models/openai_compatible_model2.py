@@ -1941,9 +1941,15 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
         response: Any = None
         saw_completed = False
         item_output_indexes: dict[str, int] = {}
+        self._bill_open_generation()
 
         for event in events:
             etype = str(getattr(event, "type", "") or "")
+            if etype == "response.created":
+                # Until an event reports usage, the provider's record of
+                # this generation is its bill (``_bill_open_generation``).
+                created = getattr(event, "response", None)
+                self._note_open_generation(str(_get_attr_or_key(created, "id") or ""))
             ev_item_id = str(getattr(event, "item_id", "") or "")
             if not ev_item_id:
                 nested_item = getattr(event, "item", None)
@@ -2134,6 +2140,9 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
                 # billed: stored before the thinking callback runs, which
                 # a Stop can interrupt.
                 self._rejected_response = resp
+                # (The payload of a bare ``error`` event is a plain dict.)
+                if _get_attr_or_key(resp, "usage") is not None:
+                    self._note_open_generation("")
                 self._close_thinking_if_open()
                 # A bare ``error`` event carries the error itself.
                 detail = self._failure_detail(resp) or self._failure_detail(event)
@@ -2150,6 +2159,7 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
             elif etype == "response.completed":
                 saw_completed = True
                 response = getattr(event, "response", None)
+                self._note_open_generation("")
                 # Terminal event: the payload above carries the full output
                 # and usage, so nothing after it is needed.  Stop reading
                 # instead of draining the stream to EOF — a connection that

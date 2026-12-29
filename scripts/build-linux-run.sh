@@ -5,8 +5,10 @@
 # add your name here
 # Build the Linux installer of KISS Sorcar.
 #
-#   scripts/build-linux-run.sh [-o RUN]
+#   scripts/build-linux-run.sh [--enterprise] [-o RUN]
 #
+#   --enterprise         carry the private package of this checkout too
+#                        (never publish such an installer)
 #   -o, --output RUN     the installer to write
 #                        (default: dist/KISS-Sorcar-Linux-<version>.run)
 #   -h, --help           print this text
@@ -46,7 +48,7 @@ die() {
 usage() {
     # Print the usage: this file's header comment from "Build" to the
     # option list.
-    sed -n '6,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '6,14p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # project_version and stage_payload: shared with the Mac package and the
@@ -71,6 +73,7 @@ main() {
     local output="" version
     while [ $# -gt 0 ]; do
         case "$1" in
+            --enterprise) PRIVATE_PACKAGE=1; shift ;;
             -o|--output) [ $# -ge 2 ] || die "$1 needs a value"; output="$2"; shift 2 ;;
             -h|--help) usage; exit 0 ;;
             *) usage >&2; die "unknown argument: $1" ;;

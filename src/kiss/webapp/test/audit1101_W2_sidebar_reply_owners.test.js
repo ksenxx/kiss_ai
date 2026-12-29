@@ -822,19 +822,30 @@ async function main() {
   });
 
   await test('F6: a result landing after a chat switch opens in the background', () => {
-    // On a phone, Explorer takes the place of chat A. A reply while
-    // chat B is on screen opens in A's group without taking the screen
-    // from B. With A or one of its results on screen it shows at once,
-    // whichever chat the result was reached from.
+    // Stacked layout: a search asked in chat A whose reply lands once
+    // chat B is on screen opens its tab in A's group without taking the
+    // screen from B (as a file of a background task does); the same
+    // reply with A still on screen shows it, and so does one asked for
+    // on A's result while that is on screen, whichever chat it was
+    // reached from.
     const page = makeHarnessPage({narrow: true});
     pages.push(page.win);
     const {win, posted} = page;
+    // The Explorer is open in the side panel, a drawer here, and a row
+    // of a closed drawer is out of reach (inert): it asks nothing.
+    const openDrawer = () => {
+      if (!byId(win, 'meta-panel').classList.contains('open'))
+        click(win, byId(win, 'meta-drawer-btn'));
+    };
     const owner = win._testApi.getActiveTabId();
     openExplorer(win, posted, [{name: 'src', path: WD + '/src', isDir: true}]);
-    const explorer = win._testApi.getActiveTabId();
-    assert.notStrictEqual(explorer, owner, 'Explorer took the screen');
+    assert.strictEqual(
+      win._testApi.getActiveTabId(),
+      owner,
+      'the Explorer opens beside the chat, in no tab',
+    );
     const search = (query = 'TODO') => {
-      win._testApi.switchToTab(explorer);
+      openDrawer();
       runMenuItem(win, explorerRow(win, WD + '/src'), 'Find in Folder...');
       const input = questionInput(question(win, 'find-in-folder'));
       input.value = query;
@@ -864,25 +875,23 @@ async function main() {
       current,
       "BUG: chat A's late result took the screen from chat B",
     );
-    const repeated = search();
     win._testApi.switchToTab(owner);
-    reply(repeated);
+    reply(search());
     assert.strictEqual(
       win._testApi.getActiveTabId(),
       result.id,
       'a result for the chat on screen shows',
     );
-    const next = search('FIXME');
     win._testApi.switchToTab(current);
     win._testApi.switchToTab(result.id);
-    reply(next);
+    reply(search('FIXME'));
     const shown = win._testApi
       .openTabs()
       .find(t => t.id === win._testApi.getActiveTabId());
     assert.strictEqual(
       shown.title,
       'Search: FIXME',
-      "a reply while A's result, reached from chat B, is on screen shows",
+      "a result asked for on A's result, reached from chat B, shows",
     );
   });
 
@@ -904,7 +913,6 @@ async function main() {
       runMenuItem(win, openScm(win, posted), 'Open Changes');
       const req = ofType(posted, 'gitShow').pop();
       assert.strictEqual(req.tabId, 'a1', 'setup: chat A asked');
-      const scm = byId(win, 'source-control-app').closest('.kapp-tab-view');
       send(win, {type: 'tabs_state', tabs: tabsOf('b1')});
       assert.ok(
         !win._testApi.openTabs().some(t => t.id === 'a1'),
@@ -923,12 +931,9 @@ async function main() {
           reply,
         ),
       );
-      assert.deepStrictEqual(
-        Array.from(
-          win._testApi.openTabs().filter(t => t.isContentTab),
-          t => t.id,
-        ),
-        [scm.dataset.tabId],
+      assert.strictEqual(
+        win._testApi.openTabs().filter(t => t.isContentTab).length,
+        0,
         'BUG: a closed chat opened a result tab (' +
           (reply.mode || 'patch') +
           ')',

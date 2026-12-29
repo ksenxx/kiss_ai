@@ -385,6 +385,44 @@ def test_mirror_window_and_bases_ignore_what_the_twin_cannot_give() -> None:
     assert bases == ["openrouter/anthropic/claude-x"]
 
 
+def test_a_paid_mirror_keeps_its_prices_while_its_twin_waits_for_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run after run, a paid mirror is not repriced at the $0 of a twin that has no sheet yet.
+
+    OpenAI lists ``gpt-7`` before OpenRouter prices it: the first run writes the direct
+    entry at $0 / $0 ("NEW: needs pricing") and leaves the paid mirror alone.  The next run
+    reads that entry back without its ``needs_pricing`` flag, took its $0 for a price sheet
+    and wrote $0 / $0 over the mirror, so a call of 100K in + 10K out cost $0 instead of
+    $0.88 until OpenRouter listed the model.  Once it does, both entries follow its sheet.
+    """
+    mirror = "bedrock/us.openai.gpt-7"
+    paid = {"input_price_per_1M": 5.5, "output_price_per_1M": 33.0}
+    flags = {"context_length": 400000, "fc": True, "emb": False, "gen": True}
+    target = tmp_path / "MODEL_INFO.json"
+    target.write_text(json.dumps({mirror: {**flags, **paid}}), encoding="utf-8")
+    monkeypatch.setattr(update_models, "MODEL_INFO_PATH", target)
+    sheet = {"context_length": 400000, "input_price_per_1M": 6.0, "output_price_per_1M": 36.0}
+    listed = {"openrouter/openai/gpt-7": sheet}
+    runs: tuple[tuple[dict[str, dict], tuple[float, float], tuple[float, float]], ...] = (
+        ({}, (0.0, 0.0), (5.5, 33.0)),
+        ({}, (0.0, 0.0), (5.5, 33.0)),
+        (listed, (6.0, 36.0), (6.6, 39.6)),
+    )
+    for openrouter, direct_prices, mirror_prices in runs:
+        current = update_models.get_current_model_info()
+        updates, new_models = compute_changes(
+            current, openrouter, {}, {}, {"gpt-7": {}}, bedrock=_listing(mirror)
+        )
+        apply_updates_to_file(updates, new_models, [], current)
+        data = json.loads(target.read_text(encoding="utf-8"))
+        stored = {
+            name: (data[name]["input_price_per_1M"], data[name]["output_price_per_1M"])
+            for name in ("gpt-7", mirror)
+        }
+        assert stored == {"gpt-7": direct_prices, mirror: mirror_prices}
+
+
 def test_a_garbled_vendor_listing_retires_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     """A vendor listing that is no listing raises instead of reading as one that lists nothing.
 

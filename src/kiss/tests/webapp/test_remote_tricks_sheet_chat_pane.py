@@ -19,9 +19,14 @@
   presses, nothing is modal or laid over the window, and the question
   that "Reset Server" asks while a task runs unfolds right under the
   row of that button.
-* Apps and Recommendations have equal-height headers with an expand
-  button. Collapsing Apps removes the gap below its header, leaving
-  only the header and the separator above Recommendations.
+* Neither Apps nor Recommendations have a header.  The Apps start
+  with the one bar of the side panel, their search row, which holds
+  no expand button; Recommendations start with what they show.
+  The "_" that collapses the side panel ends the Apps' row, as large
+  as an expand button, and the back button of an open app takes
+  the search box's place: the bar is as high with either.
+  Folding the card of a suggested task leaves only the separator and
+  the card's one line between the Apps grid and the panel's strip.
 * On a phone the closed History drawer and the closed promptlet panel
   are out of the Tab order, not merely slid off screen.
 
@@ -42,36 +47,39 @@ from kiss.tests.webapp.test_pane_layout import _open_file
 from kiss.tests.webapp.test_workspace_sections import (
     _open_page,
     _open_page_mobile,
+    _show_view,
+    _suggest_a_task,
     browser,  # noqa: F401  (module fixture used by param name)
 )
 
 _RECT_JS = "sel => document.querySelector(sel).getBoundingClientRect().toJSON()"
 
-# The expand button does not enlarge the header (main.css --meta-hdr-h).
-# An open section leaves a short gap below its header.
-_ICON_BUTTON_PX = 14.0
+# The "_", as large as an expand button, does not enlarge the row it
+# ends (main.css --meta-hdr-h): the Apps' search row, the one bar of
+# the side panel.  The bar leaves a short gap below itself.
+_EXPAND_BUTTON_PX = 24.0
 _HEADER_BAR_PX = 36.0
 _HEADER_GAP_PX = 6.0
 
-# Every rendered section header: its row height plus the gap it keeps
-# below itself (a Loading... status line may follow the gap), whether
-# it shows an icon button besides its expand button, and how high and
-# wide that expand button is.
+# The row that heads a rendered section (no section has a header: the
+# Apps' search row; the Recommendations' only while they fill the
+# window): its row height plus the gap it keeps below itself (a
+# Loading... status line may follow the gap) and the buttons it holds
+# (the id, or the class of one that has none, the width and the height
+# of each: 0 by 0 for one that is not displayed).
 _HEADER_BANDS_JS = """
-() => [...document.querySelectorAll('#meta-panel .meta-section .meta-section-hdr')]
+() => [...document.querySelectorAll('#meta-panel .meta-section > .meta-section-top')]
   .filter(hdr => hdr.getBoundingClientRect().height > 0)
-  .map(hdr => {
-    const expand = hdr.querySelector(':scope > .kiss-expand-btn').getBoundingClientRect();
-    return {
-      id: hdr.parentElement.id,
-      hasButton: [...hdr.querySelectorAll('button:not(.meta-section-toggle, .kiss-expand-btn)')]
-        .some(button => button.getClientRects().length > 0),
-      expand: [expand.width, expand.height],
-      row: hdr.getBoundingClientRect().height,
-      band: hdr.getBoundingClientRect().height
-        + parseFloat(getComputedStyle(hdr).marginBottom),
-    };
-  })
+  .map(hdr => ({
+    id: hdr.parentElement.id,
+    buttons: [...hdr.querySelectorAll('button')].map(button => {
+      const box = button.getBoundingClientRect();
+      return [button.id || button.className, box.width, box.height];
+    }),
+    row: hdr.getBoundingClientRect().height,
+    band: hdr.getBoundingClientRect().height
+      + parseFloat(getComputedStyle(hdr).marginBottom),
+  }))
 """
 
 
@@ -295,10 +303,8 @@ def test_settings_open_in_the_flow_of_the_chat_pane(browser, harness, layout):
         assert composer["bottom"] == pytest.approx(pane_bottom, abs=1), (composer, pane_bottom)
         beside = ["#output", "#task-input", "#send-btn"]
         if desktop:
-            # A Chats row, the Apps toggle and the right sidebar's refresh button.
-            beside += [
-                "#new-chat-row", "#meta-launcher-section .meta-section-toggle", "#app-refresh-btn",
-            ]
+            # A Chats row, the Apps' search box and the right sidebar's refresh button.
+            beside += ["#new-chat-row", "#meta-launcher-query", "#app-refresh-btn"]
         else:
             # The buttons of the two drawers that the panels are here.
             beside += ["#menu-btn", "#meta-drawer-btn"]
@@ -395,51 +401,79 @@ def test_closed_drawers_are_out_of_the_tab_order(browser, harness):
         context.close()
 
 
-def test_side_panel_section_headers_are_bars_of_one_height_their_buttons_add_nothing_to(
+def test_the_apps_start_with_the_panels_one_bar_and_a_folded_card_is_one_line(
     browser, harness,
 ):
     context, page, _ = _open_page(browser, harness)
     try:
         page.wait_for_selector("#meta-recommendations", state="visible", timeout=30000)
-        bands = page.evaluate(_HEADER_BANDS_JS)
-        ids = {b["id"] for b in bands}
-        assert ids == {"meta-launcher-section", "meta-recommendations"}, bands
-        # The apps' tools moved to their windows. Both section headers
-        # have just the toggle and the expand button.
-        assert not any(b["hasButton"] for b in bands), bands
-        for band in bands:
-            assert band["row"] == pytest.approx(_HEADER_BAR_PX, abs=0.01), (
-                f"{band['id']}: the header is not the {_HEADER_BAR_PX}px bar every "
-                f"section has, with icon buttons or without: {band}"
-            )
-            assert band["band"] - band["row"] == pytest.approx(_HEADER_GAP_PX, abs=0.01), band
-            # The expand button is one of the row's small icon buttons.
-            assert band["expand"] == pytest.approx([_ICON_BUTTON_PX] * 2, abs=0.01), band
-        # Collapsed, Apps keeps no gap under its header: only the header
-        # bar and the 9px separator precede Recommendations.
-        page.locator("#meta-launcher-section .meta-section-toggle").click()
-        page.wait_for_selector("#meta-launcher-section.collapsed", state="attached", timeout=5000)
-        # The headers under the card glide to their places (main.js
-        # settleSidePanel): the next one is measured at rest.
+        # Neither section has a header.  The Apps start with their
+        # search row, the one bar of the panel; Recommendations start
+        # with what they show.  The apps' tools are in the apps' own
+        # bars.  The search row holds three buttons and no expand
+        # button: the back button of an open app, not displayed while
+        # the tiles show, the button that clears the search box, not
+        # displayed while the box is empty, and the "_" that collapses
+        # the panel, as large as an expand button, which ends the row.
+        assert page.locator("#meta-panel :is(.meta-section-hdr, .sidebar-hdr)").count() == 0
+        (apps,) = page.evaluate(_HEADER_BANDS_JS)
+        assert apps["id"] == "meta-launcher-section", apps
+        large = pytest.approx(_EXPAND_BUTTON_PX, abs=0.01)
+        assert apps["buttons"] == [
+            ["meta-app-back", 0, 0],
+            ["meta-launcher-query-clear", 0, 0],
+            ["meta-collapse-btn", large, large],
+        ], apps
+        assert apps["row"] == pytest.approx(_HEADER_BAR_PX, abs=0.01), apps
+        assert apps["band"] - apps["row"] == pytest.approx(_HEADER_GAP_PX, abs=0.01), apps
+        # An app opens in the place of the tiles: its back button takes
+        # the search box's place, before the same two buttons, in a bar
+        # that is as high and keeps the same gap below itself.
+        _show_view(page, "explorer")
+        (opened,) = page.evaluate(_HEADER_BANDS_JS)
+        back, *others = opened["buttons"]
+        assert (back[0], others) == ("meta-app-back", apps["buttons"][1:]), opened
+        assert back[1] > 0 and 0 < back[2] <= _HEADER_BAR_PX, opened
+        for measure in ("id", "row", "band"):
+            assert opened[measure] == apps[measure], (measure, opened)
+        _show_view(page, "launcher")
+        # Folded, the card of a suggested task is one line, as high as
+        # its icon inside its padding and border: only the 9px
+        # separator, the pixel it keeps under itself and that line lie
+        # between the Apps grid and the panel's strip.
+        _suggest_a_task(page)
+        page.locator("#meta-recommendations .meta-section-toggle").click()
+        page.wait_for_selector("#meta-recommendations.collapsed", state="attached", timeout=5000)
+        # The card changes where it stands (main.js settleSidePanel):
+        # it is measured at rest.
         page.wait_for_function(
-            "() => !document.querySelector('#meta-recommendations .meta-section-hdr')"
-            ".getAnimations().length",
+            "() => !document.getElementById('meta-recommendations-body')"
+            ".getAnimations({subtree: true}).length",
             timeout=5000,
         )
         collapsed = page.evaluate(
-            "() => { const hdr = document.querySelector("
-            "'#meta-launcher-section .meta-section-hdr');"
-            " const next = document.querySelector('#meta-recommendations .meta-section-hdr');"
-            " return {row: hdr.getBoundingClientRect().height,"
-            " gap: parseFloat(getComputedStyle(hdr).marginBottom),"
-            " pitch: next.getBoundingClientRect().top - hdr.getBoundingClientRect().top}; }"
+            "() => { const card = document.querySelector("
+            "'#meta-recommendations .recommendation-row:not([inert])');"
+            " const style = getComputedStyle(card);"
+            " const edges = ['paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth']"
+            ".reduce((sum, side) => sum + parseFloat(style[side]), 0);"
+            " const icon = card.querySelector('.recommendation-icon');"
+            " const grid = document.getElementById('meta-launcher');"
+            " const strip = document.getElementById('meta-footer');"
+            " return {card: card.getBoundingClientRect().height,"
+            " line: icon.getBoundingClientRect().height + edges,"
+            " above: card.getBoundingClientRect().top - grid.getBoundingClientRect().bottom,"
+            " pitch: strip.getBoundingClientRect().top - grid.getBoundingClientRect().bottom}; }"
         )
-        assert collapsed["gap"] == 0, collapsed
-        assert collapsed["row"] == pytest.approx(_HEADER_BAR_PX, abs=0.01), collapsed
-        assert collapsed["pitch"] == pytest.approx(collapsed["row"] + 9, abs=1), collapsed
-        page.locator("#meta-launcher-section .meta-section-toggle").click()
+        assert collapsed["card"] == pytest.approx(collapsed["line"], abs=0.5), collapsed
+        assert collapsed["above"] == pytest.approx(10, abs=0.5), collapsed
+        assert collapsed["pitch"] == pytest.approx(collapsed["card"] + 10, abs=0.5), collapsed
+        # The Apps have no chevron to fold them by and stayed open.
+        assert page.locator("#meta-launcher-section .meta-section-toggle").count() == 0
+        assert page.locator("#meta-launcher-section.collapsed").count() == 0
+        page.locator("#meta-recommendations .meta-section-toggle").click()
         page.wait_for_selector(
-            "#meta-launcher-section:not(.collapsed)", state="attached", timeout=5000
+            "#meta-recommendations:not(.collapsed)", state="attached", timeout=5000
         )
     finally:
         context.close()

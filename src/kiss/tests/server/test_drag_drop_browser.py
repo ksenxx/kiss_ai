@@ -365,7 +365,7 @@ def _chat_page(
             )
             page.wait_for_function("document.getElementById('app').style.display === ''")
             _open_explorer(page)
-            # Wait for the new content pane to settle before measuring rows.
+            # Wait for the Explorer's window to come to rest before measuring rows.
             page.locator(_row(live.tmp_path / "notes.txt")).hover()
             yield page
             assert errors == []
@@ -381,10 +381,10 @@ def page(request: pytest.FixtureRequest, live: _LiveServer) -> Iterator[Page]:
 
 
 def _open_explorer(page: Page) -> None:
-    """Open the Explorer app or return to it from a file or terminal."""
-    if not page.locator(".kapp-tab-view #explorer-app").is_visible():
+    """Open the Explorer in the side panel, in the place of the Apps grid, unless it is open."""
+    if not page.locator("#meta-app-host #explorer-app").is_visible():
         page.click("#explorer-app-btn")
-        page.wait_for_selector(".kapp-tab-view #explorer-app")
+        page.wait_for_selector("#meta-app-host #explorer-app")
 
 
 def _row(path: Path) -> str:
@@ -747,24 +747,31 @@ def test_files_of_the_computer(page: Page, live: _LiveServer) -> None:
 def test_terminal_takes_the_paths_dropped_on_it(page: Page, live: _LiveServer) -> None:
     """A dropped file or folder is typed into the shell as a word; a tab opens under a drag."""
     root = live.tmp_path
+    # The Terminal's tile is in the Apps grid, which the back button brings back.
+    page.click("#meta-app-back")
     page.click("#terminal-btn")
     page.wait_for_selector(".terminal-view .xterm")
     terminal_tab = '#content-tab-bar .chat-tab:has-text("Terminal")'
     page.click(".terminal-view")
     page.keyboard.type("cat ")
     _open_explorer(page)
-    _drag(page, _row(root / "notes.txt"), ".terminal-view", rest_on=terminal_tab)
+    # The Explorer stands beside the terminal: its row is dropped straight on it.
+    _drag(page, _row(root / "notes.txt"), ".terminal-view")
     _wait_for_terminal(page, f"cat {root / 'notes.txt'}")
     page.keyboard.press("Enter")
     _wait_for_terminal(page, "hello notes, changed")
     page.keyboard.type("ls -d ")
-    _open_explorer(page)
+    # With a file on show in the terminal's place, the terminal's tab
+    # opens under a drag that rests on it, and takes the drop.
+    page.click(_row(root / "pic.png"))
+    page.wait_for_selector("img.content-image")
+    assert page.get_attribute(terminal_tab, "aria-selected") == "false"
     _drag(page, _row(root / "my folder"), ".terminal-view", rest_on=terminal_tab)
+    assert page.get_attribute(terminal_tab, "aria-selected") == "true"
     _wait_for_terminal(page, f"ls -d '{root / 'my folder'}'")
     page.keyboard.press("Enter")
 
     # A file on show can also be dragged by its tab over the terminal tab.
-    _open_explorer(page)
     page.click(_row(root / "pic.png"))
     page.wait_for_selector("img.content-image")
     assert page.get_attribute(terminal_tab, "aria-selected") == "false"
@@ -786,8 +793,10 @@ def test_pictures_tabs_and_changed_files_dropped_on_the_chat(
     _wait_for_chips(page, [picture])
     _drag(page, '#content-tab-bar .chat-tab:has-text("pic.png")', "#task-input")
     _wait_for_chips(page, [picture, picture])
+    # Source Control opens in the Explorer's place, from the Apps grid.
+    page.click("#meta-app-back")
     page.click("#source-control-app-btn")
-    page.wait_for_selector(".kapp-tab-view #source-control-app")
+    page.wait_for_selector("#meta-app-host #source-control-app")
     page.wait_for_selector('.scm-row[data-scm-path$="notes.txt"]')
     _drag(page, '.scm-row[data-scm-path$="notes.txt"]', "#task-input")
     _wait_for_chips(page, [picture, picture, str(root / "notes.txt")])
@@ -837,16 +846,12 @@ def test_pictures_and_links_of_a_preview_are_dragged_out(page: Page, live: _Live
     page.mouse.click(*_in_preview(page, "#site"))
     assert frame.evaluate("window.clicks") == 2
 
-    # Resting the picture on the Explorer tab reveals the folder that takes it.
-    _pick_up(page, _in_preview(page, "#chart"))
-    _rest_on_tab(page, '#content-tab-bar .chat-tab:has-text("Explorer")')
-    page.mouse.move(*_centre(page, _row(root / "docs")), steps=12)
-    page.mouse.up()
+    # A folder of the Explorer, which stands beside the preview, takes the picture as a file.
+    _drag_between(page, _in_preview(page, "#chart"), _centre(page, _row(root / "docs")))
     _until(lambda: (root / "docs" / "pic.png").exists(), "the picture was not uploaded")
     assert (root / "docs" / "pic.png").read_bytes() == (root / "pic.png").read_bytes()
 
     # Escape calls the drag off: nothing is dropped where the button is let go.
-    page.click('#content-tab-bar .chat-tab:has-text("report.html")')
     _pick_up(page, _in_preview(page, "#inline"))
     page.mouse.move(*composer, steps=12)
     page.wait_for_selector(_GHOST)
@@ -894,8 +899,6 @@ def test_a_hostile_preview_cannot_make_up_a_drag_or_move_its_drop(
 ) -> None:
     """Made-up events and messages drop nothing; a real drag is dropped where the mouse is."""
     root = live.tmp_path
-    # Measure the folder before the preview hides the Explorer tab.
-    docs = _centre(page, _row(root / "docs"))
     frame = _open_preview(page, root / "hostile.html")
     composer = _centre(page, "#task-input")
     # The file can be edited, so its preview holds both bridges: the
@@ -916,6 +919,7 @@ def test_a_hostile_preview_cannot_make_up_a_drag_or_move_its_drop(
     # own scripts, as being over a folder of the Explorer.
     box = page.locator(_PREVIEW).bounding_box()
     assert box
+    docs = _centre(page, _row(root / "docs"))
     frame.evaluate("lie => { window.lie = lie; window.realDrag = true; }", {
         "clientX": docs[0] - box["x"],
         "clientY": docs[1] - box["y"],
@@ -931,7 +935,6 @@ def test_a_hostile_preview_cannot_make_up_a_drag_or_move_its_drop(
 def test_a_preview_that_leaves_its_document_gets_no_port(page: Page, live: _LiveServer) -> None:
     """A page that puts a document of its own in its frame has nothing to make up a drag on."""
     root = live.tmp_path
-    docs = _centre(page, _row(root / "docs"))
     for name in ("leaves.html", "rewrites.html"):
         frame = _show(page, root / name)
         frame.wait_for_selector("h1:has-text('Gone')")
@@ -943,7 +946,7 @@ def test_a_preview_that_leaves_its_document_gets_no_port(page: Page, live: _Live
         )
         aims = [
             {"x": x - left, "y": y - top}
-            for x, y in (_centre(page, "#task-input"), docs)
+            for x, y in (_centre(page, "#task-input"), _centre(page, _row(root / "docs")))
         ]
         frame.evaluate("aims => { window.aims = aims; }", aims)
         # Some twenty rounds of made-up hellos and drags.
@@ -1082,6 +1085,8 @@ def test_a_drag_out_of_a_preview_goes_on_when_its_tab_is_left(
 ) -> None:
     """A tab opens under the drag and hides the preview: the drop still lands where it is let go."""
     root = live.tmp_path
+    # The Terminal's tile is in the Apps grid, which the back button brings back.
+    page.click("#meta-app-back")
     page.click("#terminal-btn")
     page.wait_for_selector(".terminal-view .xterm")
     frame = _open_preview(page, root / "report.html")

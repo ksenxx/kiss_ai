@@ -44,7 +44,6 @@ from __future__ import annotations
 
 import atexit
 import gc
-import itertools
 import json
 import logging
 import math
@@ -8053,8 +8052,9 @@ def _delete_chat(chat_id: str, gone: list[str] | None = None) -> int:
 #: afterwards, so a writer that dies mid-batch leaves the batch for its
 #: replacement, and an event is persisted exactly when it has left the
 #: deque.  Producers append without ``_pending_cond``: a reader takes a
-#: snapshot in one C call (``list(_event_deque)``) rather than iterating
-#: the live deque, which an append would invalidate.
+#: snapshot in one C call (``list(_event_deque)``) or reads the head by
+#: index (:func:`_take_batch_locked`) rather than iterating the live
+#: deque, which an append would invalidate.
 _event_deque: deque[tuple[str, str, float, str]] = deque()
 #: Events the writer has popped off ``_event_deque``, counted right after
 #: each pop, under ``_pending_cond``.  A flusher waits for the count at
@@ -8196,6 +8196,15 @@ def _take_batch_locked() -> list[tuple[str, str, float, str]]:
     inside the window, which are nearly all of them, wake nobody: a
     wake-up for each took the interpreter from the thread that was
     sending that very event to its viewers.
+
+    The head is read by index, one atomic C call for each event.  An
+    iterator over the deque (``islice``) is made in one call and read
+    in the next: a producer that appended between the two, which it does
+    without ``_pending_cond``, made the read raise ``RuntimeError: deque
+    mutated during iteration``, and that ended the writer thread; the
+    queue then stood unwritten until the next event started another
+    writer.  Appends leave the head where it is, and nothing but the
+    writer pops it, under ``_pending_cond``.
     """
     global _writer_wakes_at
     _writer_wakes_at = 1
@@ -8211,7 +8220,7 @@ def _take_batch_locked() -> list[tuple[str, str, float, str]]:
             break
         _pending_cond.wait(remaining)
     _writer_wakes_at = sys.maxsize
-    return list(itertools.islice(_event_deque, _BATCH_MAX))
+    return [_event_deque[at] for at in range(min(len(_event_deque), _BATCH_MAX))]
 
 
 def _release_batch_locked(n: int) -> None:

@@ -68,7 +68,7 @@ from kiss.tests.agents.sorcar.test_web_use_tool_attach_stop_wave2 import (  # no
 )
 from kiss.tests.conftest import IS_WINDOWS, posix_only
 from kiss.tests.server._memory_printer import MemoryPrinter
-from kiss.tests.server.pause import Pause, logged, stop_once
+from kiss.tests.server.pause import Pause, Pauses, logged, stop_once
 
 SESSION_COOKIE = "sid=only-in-memory"
 TAB_COOKIE = "tab=set-in-the-browser-tab"
@@ -391,6 +391,50 @@ def _in_service(svc: BrowserTabService, tab_id: str, expression: str) -> Any:
     return asyncio.run_coroutine_threadsafe(rec.page.evaluate(expression), svc._loop).result(10)
 
 
+class _LatePort:
+    """A profile that the browser's ``DevToolsActivePort`` reaches after the service looked for it.
+
+    Two *matching* of :class:`Pause` that hold nobody and act on the
+    service's own thread.  What the browser writes is taken back between
+    two steps of the launch, so the profile is as it was before the
+    launch (no file, or the one a previous browser left) when the
+    service first looks at it, and is written again when the service
+    looks for the second time: the order of a busy machine, where the
+    thread of Chrome that writes the file runs late.
+    """
+
+    def __init__(self, port_file: Path, before: str | None) -> None:
+        self._port_file = port_file
+        self._before = before
+        self.written = ""  # by the browser: empty until it is taken back
+        self.looks = 0  # of the service at the file, since it was taken back
+
+    def take_back(self, _frame_locals: dict[str, Any]) -> bool:
+        """On ``_launch_context``, each time the service's loop resumes the launch."""
+        if self.written:
+            return False
+        try:
+            written = self._port_file.read_text()
+            if written in ("", self._before):
+                return False
+            if self._before is None:
+                self._port_file.unlink()
+            else:
+                self._port_file.write_text(self._before)
+        except OSError:  # not written yet, or (Windows) not yet closed by the browser
+            return False
+        self.written = written
+        return False
+
+    def looked(self, _frame_locals: dict[str, Any]) -> bool:
+        """On ``_cdp_url``: the file is there again when the service looks for the second time."""
+        if self.written:
+            self.looks += 1
+            if self.looks == 2:
+                self._port_file.write_text(self.written)
+        return False
+
+
 def test_show_browser_opens_the_page_in_a_focused_tab_on_every_surface(tool, service, server):
     """The headless page reopens as a Browser tab that every surface switches to,
     with its session cookie, and the tool keeps driving that same page."""
@@ -427,6 +471,52 @@ def test_show_browser_opens_the_page_in_a_focused_tab_on_every_surface(tool, ser
     _wait(lambda: _events(printer, "browserState", tab_id=tab_id, url=f"{server}/cookies"), "state")
 
     assert tool.show_browser() == "Browser is already visible."
+
+
+@pytest.mark.parametrize(
+    "left_behind",
+    [None, "9\n/devtools/browser/of-a-browser-that-is-gone"],
+    ids=["no-file", "a-previous-browsers-file"],
+)
+def test_show_browser_waits_for_the_browser_to_publish_its_endpoint(
+    tool, service, server, left_behind
+):
+    """A browser that writes its ``DevToolsActivePort`` late is attached to all the same.
+
+    Until then the profile holds no file, or the one a previous browser
+    left (Chrome does not remove it when it exits): the launch waits
+    for this browser's, where the tool was told "No such file" for the
+    one and sent to the endpoint of the browser that is gone for the
+    other.
+    """
+    svc, _printer = service
+    port_file = svc._profile_dir / "DevToolsActivePort"
+    if left_behind is not None:
+        port_file.parent.mkdir(parents=True)
+        port_file.write_text(left_behind)
+    late = _LatePort(port_file, left_behind)
+    with Pauses(
+        Pause(BrowserTabService._launch_context.__code__, late.take_back),
+        Pause(BrowserTabService._cdp_url.__code__, late.looked),
+    ):
+        tool.show_browser()
+
+    assert tool._live and tool._live_tab in svc._pages
+    assert late.looks >= 2, "the service never looked at the profile before the browser's file came"
+    assert tool.go_to_url(f"{server}/form").startswith("Page: Form")
+    assert svc._pages[tool._live_tab].page.url == f"{server}/form"
+
+
+def test_a_browser_that_publishes_no_endpoint_still_shows_the_users_tab(service, server, caplog):
+    """The launch waits ``_PORT_FILE_TIMEOUT`` for the file and goes on: only agents need it."""
+    svc, printer = service
+    late = _LatePort(svc._profile_dir / "DevToolsActivePort", None)
+    with Pause(BrowserTabService._launch_context.__code__, late.take_back):
+        svc.open(f"{server}/inert", "user")
+        _wait(lambda: _events(printer, "openBrowserTab"), "the user's tab", timeout=60)
+
+    assert late.written and not (svc._profile_dir / "DevToolsActivePort").exists()
+    assert "the browser published no DevTools endpoint" in caplog.text
 
 
 def test_user_closing_the_tab_gets_a_fresh_tab_on_the_next_call(tool, service, server):

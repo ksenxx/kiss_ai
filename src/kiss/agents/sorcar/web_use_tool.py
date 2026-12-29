@@ -230,8 +230,9 @@ _PAGE_READ_TIMEOUT_MS = 10000
 # page, which then redirects once more, is the longest chain seen live.
 _PAGE_READ_NAVIGATIONS = 3
 
-# How long to wait for a tab the daemon opened in the Browser tab's
-# browser to show up in this tool's own CDP client.
+# How long to wait for a tab the browser has to show up in this tool's
+# own CDP client: one the daemon opened in the Browser tab's browser,
+# and one an action of the tool opened (``WebUseTool._adopt_new_tab``).
 _LIVE_PAGE_TIMEOUT = 15.0
 
 # How long a dead-driver cleanup waits for the daemon to register a popup
@@ -278,6 +279,16 @@ _AX_TREE_MAX_CHARS = 50000
 # and then blocks the input call forever; a watchdog kills Chromium at
 # this deadline so the pending call raises instead of hanging the task.
 _INPUT_WATCHDOG_SECS = _PAGE_READ_TIMEOUT_MS / 1000 + 5.0
+
+# How long the browser gets to say which tabs a page has opened
+# (``WebUseTool._popups``): it is asked before each click and key press,
+# and while a tab that one of them opened is waited for.  Far more than
+# the round trip it takes, so that the question ends no browser that
+# the action itself would have let live: a driver that takes no
+# cancelled call back is killed a round trip after the call's deadline
+# (:func:`_cdp_call`), and that is the input watchdog's own deadline
+# then, not the six seconds of a plain round trip.
+_POPUPS_TIMEOUT_SECS = _INPUT_WATCHDOG_SECS - _CDP_CALL_TIMEOUT_SECS
 
 # How long after the input watchdog's deadline the Node driver is killed as
 # well.  The watchdog's recovery ends the pending call only through a
@@ -1539,7 +1550,12 @@ def _round_trip_secs(deadline: float) -> float:
         :data:`_CDP_CALL_TIMEOUT_SECS`, or what is left until *deadline*
         when that is less (0 once it has passed).
     """
-    return max(0.0, min(_CDP_CALL_TIMEOUT_SECS, deadline - time.monotonic()))
+    return min(_CDP_CALL_TIMEOUT_SECS, _secs_until(deadline))
+
+
+def _secs_until(deadline: float) -> float:
+    """The seconds left until the ``time.monotonic()`` instant *deadline*: 0 once it has passed."""
+    return max(0.0, deadline - time.monotonic())
 
 
 def _page_read(sync_obj: Any, call: Any, timeout_ms: float) -> Any:
@@ -5140,7 +5156,7 @@ class WebUseTool:
         tree = self._get_ax_tree()
         return f"{notice}\n\n{tree}" if notice else tree
 
-    def _adopt_new_tab(self, pages_before: list[Any]) -> None:
+    def _adopt_new_tab(self, pages_before: list[Any], popups_before: set[str] | None) -> None:
         """Switch to the tab the last action opened, if it opened one.
 
         A click on, or Enter over, a ``target="_blank"`` link (or a form
@@ -5151,17 +5167,95 @@ class WebUseTool:
         attached Chrome), and one of theirs appearing meanwhile is not
         this action's.
 
+        The driver tells this client of a new tab (a ``page`` event)
+        only once it has prepared the page and the tab's site has
+        answered.  A site slower than the pause after the action, or a
+        busy machine (2 of 25 clicks at a time on such a link), left
+        the agent in the page it was on.  So a tab the browser lists by
+        now (:meth:`_popups`) is waited for until the driver hands it
+        over, it has closed, or ``_LIVE_PAGE_TIMEOUT`` is up.  Past
+        that the browser is asked nothing more and the driver is not
+        waited for; a question under way then is cancelled, and a
+        driver that stands still takes the cancellation back, or is
+        killed, a round trip later (:func:`_cdp_call`): that is how
+        far past its time the wait can end.
+
         Args:
             pages_before: The tabs the context had before the action.
+            popups_before: What :meth:`_popups` said before the action.
         """
-        opened = [
-            page
-            for page in self._context.pages
-            if page not in pages_before and page.opener() is self._page
-        ]
+        deadline = time.monotonic() + _LIVE_PAGE_TIMEOUT
+        while True:
+            opened = [
+                page
+                for page in self._context.pages
+                if page not in pages_before and page.opener() is self._page
+            ]
+            if (
+                opened
+                or time.monotonic() > deadline
+                or not self._popup_pending(popups_before, deadline)
+            ):
+                break
+            left_ms = 1000 * (deadline - time.monotonic())
+            try:
+                # Never 0, which waits without limit.
+                self._context.wait_for_event("page", timeout=max(1.0, min(200.0, left_ms)))
+            except Exception:  # noqa: BLE001 - timed out: look again
+                self._log_failure(logging.DEBUG, "Exception caught")
         if opened:
             self._adopt_page(opened[-1])
             self._wait_for_stable()
+
+    def _popups(self, deadline: float = float("inf")) -> set[str] | None:
+        """The target ids of the tabs the browser says the current page opened.
+
+        The browser lists a tab as soon as it exists, and is asked over
+        the page's CDP session, as for the page's own target id
+        (:meth:`_target_id`): for that id, then for its targets.  Best
+        effort: None when it does not say (the page closed, no answer
+        in time), and no tab is waited for.  The attach and the two
+        questions share ``_POPUPS_TIMEOUT_SECS``, not a round trip
+        each: the answers take milliseconds, and a driver that stood
+        still for seconds on a busy machine, which the click or the
+        key press that follows would have waited for, is not killed
+        for the question (:func:`_cdp_call`).
+
+        Args:
+            deadline: The ``time.monotonic()`` instant a caller with a
+                budget of its own must be done by.
+        """
+        deadline = min(deadline, time.monotonic() + _POPUPS_TIMEOUT_SECS)
+        try:
+            session = self._page_session(self._page, _secs_until(deadline))
+            own = _cdp_call(
+                self._page, partial(session.send, "Target.getTargetInfo"), _secs_until(deadline)
+            )
+            reply = _cdp_call(
+                self._page, partial(session.send, "Target.getTargets"), _secs_until(deadline)
+            )
+        except Exception:  # noqa: BLE001 - the page closed under us
+            self._log_failure(logging.DEBUG, "Exception caught")
+            return None
+        opener = own["targetInfo"]["targetId"]
+        return {
+            info["targetId"]
+            for info in reply["targetInfos"]
+            if info["type"] == "page" and info.get("openerId") == opener
+        }
+
+    def _popup_pending(self, popups_before: set[str] | None, deadline: float) -> bool:
+        """Whether the browser lists a tab the current page opened since *popups_before*.
+
+        Args:
+            popups_before: What :meth:`_popups` said before the action.
+            deadline: The ``time.monotonic()`` instant the browser is asked until.
+        """
+        return (
+            popups_before is not None
+            and (popups := self._popups(deadline)) is not None
+            and not popups <= popups_before
+        )
 
     def _user_sees_page(self) -> bool:
         """Whether the user can see the page: the Browser tab, a window, their own Chrome."""
@@ -5387,10 +5481,11 @@ class WebUseTool:
                 return self._get_ax_tree()
 
             pages_before = self._context.pages
+            popups_before = self._popups()
             self._human_click(locator)
             self._pause(500)
             self._wait_for_stable()
-            self._adopt_new_tab(pages_before)
+            self._adopt_new_tab(pages_before, popups_before)
             return self._settled_tree()
         except Exception as e:
             self._log_failure(logging.DEBUG, "Exception caught")
@@ -5414,6 +5509,7 @@ class WebUseTool:
             locator = self._resolve_locator(element_id)
             select_all = "Meta+a" if sys.platform == "darwin" else "Control+a"
             pages_before = self._context.pages
+            popups_before = self._popups() if press_enter else None
             self._human_click(locator)
             # Typing spends up to 115 ms per character (260 ms per space)
             # legitimately, so the deadline scales with the text.
@@ -5434,7 +5530,7 @@ class WebUseTool:
             if press_enter:
                 self._pause(500)
                 self._wait_for_stable()
-                self._adopt_new_tab(pages_before)
+                self._adopt_new_tab(pages_before, popups_before)
                 return self._settled_tree()
             return self._get_ax_tree()
         except Exception as e:
@@ -5456,11 +5552,12 @@ class WebUseTool:
         try:
             self._require_responsive_renderer()
             pages_before = self._context.pages
+            popups_before = self._popups()
             self._input_hang_watchdog(lambda: self._page.keyboard.press(key))
             self._pause(300)
             # Enter on a focused link or form submits: the key may have
             # navigated (or opened a tab), and onto an interstitial.
-            self._adopt_new_tab(pages_before)
+            self._adopt_new_tab(pages_before, popups_before)
             return self._settled_tree()
         except Exception as e:
             self._log_failure(logging.DEBUG, "Exception caught")

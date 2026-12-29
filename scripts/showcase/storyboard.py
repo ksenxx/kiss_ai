@@ -47,7 +47,7 @@ class Scene:
 def pose(film: Film) -> None:
     """Show the welcome page with the Connectors app beside it for the still picture."""
     film.app.locator("#connectors-app-btn").click()
-    film.app.locator(".kapp-tab-view #meta-apps-pane").wait_for(state="visible")
+    film.app.locator("#meta-app-host #meta-apps-pane").wait_for(state="visible")
     film.hold(500)
 
 
@@ -173,30 +173,36 @@ def check_in(film: Film) -> None:
     film.zoom(stage.home(FILM), 300)
 
 
-def unfold(film: Film, header: Locator) -> None:
-    """Press the header of a folded section of the right sidebar, which opens the section.
+def unfold(film: Film, fold: Locator) -> None:
+    """Press the fold button of a folded section of the right sidebar, which unfolds the section.
 
-    If the close-up leaves the header below the picture, move the camera
+    If the close-up leaves the button below the picture, move the camera
     down to the foot (``RIGHT_FOOT``) for the press, and back.
 
     Args:
         film: The film.
-        header: The section's ``.meta-section-toggle``.
+        fold: The section's ``.meta-section-toggle``.
     """
-    header.scroll_into_view_if_needed()
-    box = header.bounding_box()
-    assert box is not None, "the section's header is not on the page"
+    fold.scroll_into_view_if_needed()
+    box = fold.bounding_box()
+    assert box is not None, "the section's fold button is not on the page"
     if box["y"] + box["height"] <= film.layout.height:
-        film.click(header)
+        film.click(fold)
         return
     close = film.camera
     film.zoom(RIGHT_FOOT, 200)
-    film.click(header)
+    film.click(fold)
     film.zoom(close, 200)
 
 
 def show_view(film: Film, name: str) -> Locator:
-    """Show the Apps grid, Recommendations or an app's pane in its content tab.
+    """Show the Apps grid, Recommendations or an app's pane in the right sidebar.
+
+    An app opens in the place of the Apps grid (its section has no fold
+    button), one at a time: the back button of the app that is open
+    brings the grid back, for the grid itself and for the tile of
+    another app.  The card of Recommendations is unfolded when it is
+    folded to one line.
 
     Args:
         film: The film.
@@ -204,15 +210,19 @@ def show_view(film: Film, name: str) -> Locator:
             Connectors, ``scm`` for Source Control).
     """
     app = film.app
-    section = "#meta-recommendations" if name == "recommendations" else "#meta-launcher-section"
-    header = app.locator(f"{section} .meta-section-toggle")
-    if header.get_attribute("aria-expanded") == "false":
-        unfold(film, header)
-    if name in ("launcher", "recommendations"):
-        return app.locator(f"#meta-{name}")
+    if name == "recommendations":
+        fold = app.locator("#meta-recommendations .meta-section-toggle")
+        if fold.get_attribute("aria-expanded") == "false":
+            unfold(film, fold)
+        return app.locator("#meta-recommendations")
+    back = app.locator("#meta-app-back")
+    if back.is_visible():
+        film.click(back)
+    if name == "launcher":
+        return app.locator("#meta-launcher")
     app_id = {"apps": "connectors", "scm": "source-control"}.get(name, name)
     film.click(app.locator(f"#meta-launcher #{app_id}-app-btn"))
-    pane = app.locator(f".kapp-tab-view #meta-{name}-pane")
+    pane = app.locator(f"#meta-app-host #meta-{name}-pane")
     pane.wait_for(state="visible")
     return pane
 
@@ -427,7 +437,9 @@ def view(film: Film, name: str, detail: str, ms: int) -> None:
         ms: The film time the pointer rests there.
     """
     shown = show_view(film, name)
-    # The whole view is on show before a tooltip covers part of it.
+    # The whole view is on show before a tooltip covers part of it: the pointer goes to
+    # the app's name, off the row that took the tile's place under it.
+    film.point(film.app.locator("#meta-app-host .kapp:not([hidden]) .kapp-title"))
     film.hold(400)
     film.point(shown.locator(detail))
     film.hold(ms)
@@ -565,9 +577,9 @@ def build(film: Film) -> None:
     film: Task Info then tells the build's own time to the minute.
     """
     app = film.app
-    # Without the tabs of the apps their pane goes: the chat has the room, and
-    # the build's page will be the only tab beside it.
-    close_tabs(film)
+    # The Apps grid again, in the place of the app that ``panels`` left open: the
+    # tour ends on the picture it began with.
+    show_view(film, "launcher")
     film.click(app.locator("#new-chat-btn"))
     film.hold(300)
     pick_machine(film, world.BUILD_MACHINE)

@@ -8,13 +8,15 @@
 // `:hover` rule is not checked: jsdom's cascade cannot evaluate
 // `:hover`).  main.css used to spell each of them out as its own copy
 // of the same declarations; they are grouped now, and this test pins
-// that every sibling still computes to the same style -- so a future
-// edit to one panel's look must be a deliberate un-grouping, not an
-// accidental drift.  The rules are applied through jsdom's real
-// stylesheet cascade on the real chat.html markup, not by reading the
-// source text.  No panel has a dimming backdrop: the chats and the
-// task info are cards that fill a phone's screen, and the settings and
-// the promptlets open in the flow of the page.
+// that every sibling still computes to the same look, and the two in
+// their panel's corner (the settings' and the promptlets') to the
+// same place -- so a future edit to one panel's look must be a
+// deliberate un-grouping, not an accidental drift.  The "x" of the
+// Chats drawer ends a row of its own.  The rules are applied through
+// jsdom's real stylesheet cascade on the real chat.html markup, not by
+// reading the source text.  No panel has a dimming backdrop: the chats
+// and the task info are cards that fill a phone's screen, and the
+// settings and the promptlets open in the flow of the page.
 
 'use strict';
 
@@ -85,10 +87,7 @@ function testNoPanelHasABackdrop() {
 
 function testCloseButtonsAgree() {
   const win = makeDom();
-  const props = [
-    'position',
-    'top',
-    'right',
+  const look = [
     'background',
     'border',
     'color',
@@ -97,7 +96,18 @@ function testCloseButtonsAgree() {
     'padding',
     'border-radius',
   ];
-  assertSiblingsAgree(win, CLOSE_BTNS, props, 'panel close buttons');
+  assertSiblingsAgree(win, CLOSE_BTNS, look, 'panel close buttons');
+  // The two sheets have their "x" in their corner; that of the Chats
+  // drawer is in the flow, at the right end of a row of its own.
+  const corner = ['position', 'top', 'right'];
+  assertSiblingsAgree(win, CLOSE_BTNS.slice(1), corner, 'corner buttons');
+  assert.deepStrictEqual(
+    styleOf(win, win.document.getElementById('sidebar-close'), [
+      'position',
+      'align-self',
+    ]),
+    {position: 'static', 'align-self': 'flex-end'},
+  );
   // The bottom sheet's close button sits above its own list pane.
   assert.strictEqual(
     styleOf(win, win.document.getElementById('tricks-panel-close'), [
@@ -107,7 +117,7 @@ function testCloseButtonsAgree() {
     '#tricks-panel-close stacks above its list',
   );
   win.close();
-  console.log('  ok - the three panel close buttons compute the same style');
+  console.log('  ok - the three panel close buttons compute the same look');
 }
 
 function main() {

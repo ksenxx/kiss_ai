@@ -59,6 +59,16 @@
 # read stops the deploy (test 13).  A key store this machine keeps sealed is
 # read through its bin/kiss-keys and travels as the plain file (test 14); one
 # that cannot be printed stops the deploy before a key file is copied (test 15).
+# ./rsorcar --customer (test 17) runs for real through the stubs: the real
+# scripts/build-linux-run.sh builds the installer of the test checkout (a
+# tiny app and the recorder as its install.sh), the ssh stub runs the command
+# that receives it with HOME set to the fake remote home, so the real header
+# of the installer unpacks it there and runs the recorder, and the test sees
+# what a customer's machine gets (the app, without the private package, run
+# from the home directory with no install mode) and what it does not (any
+# other step of the deploy), how the deploy ends on a remote with and without
+# a public URL, and where it stops: no room, no installer, a failed install,
+# a web app that published no address.
 set -e
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -89,17 +99,31 @@ populate_checkout() {
     echo "self=\$0"
     echo "args=\$*"
     echo "skip_launch=\${KISS_SKIP_LAUNCH:-}"
+    echo "pwd=\$PWD"
+    echo "installers=\$(ls "\${TMPDIR:-/tmp}"/kiss-installer.*/KISS-Sorcar-Linux.run 2>/dev/null | wc -l | tr -d ' ')"
 } > "$fix/install-marker.txt"
 exit $install_rc
 EOF
     chmod +x "$dir/install.sh"
+    # What the installer of a customer's machine (--customer) is built from:
+    # the real builder, a tiny app with a private package beside it, and
+    # install.sh's own list of the app's files, which the builder evaluates
+    # out of install.sh (the recorder above has exited before that block).
+    sed -n '/^# BEGIN: kiss-app-files/,/^# END: kiss-app-files/p' "$REPO_ROOT/install.sh" >> "$dir/install.sh"
+    mkdir -p "$dir/scripts/linux-run" "$dir/src/kiss/core" "$dir/singularity"
+    cp "$REPO_ROOT/scripts/build-linux-run.sh" "$REPO_ROOT/scripts/installer-payload.sh" "$dir/scripts/"
+    cp "$REPO_ROOT/scripts/linux-run/header.sh" "$dir/scripts/linux-run/"
+    : > "$dir/src/kiss/__init__.py"
+    echo '__version__ = "1.2.3"' > "$dir/src/kiss/core/_version.py"
+    : > "$dir/singularity/__init__.py"
 
     # The deploy helpers rsorcar insists on: the two it runs locally are
     # no-ops, the rest only need to exist (they travel to the "remote").
     # The git sync (step 3) records the ssh-key switch it was handed.
     printf '#!/bin/bash\nprintf "SORCAR_SKIP_SSH_COPY=%%s\\nbranch=%%s\\n" "${SORCAR_SKIP_SSH_COPY-unset}" "$4" >> "%s/sync-repo-env.txt"\nexit 0\n' "$fix" \
         > "$dir/scripts/sync-repo.sh"
-    printf '#!/bin/bash\nexit 0\n' > "$dir/scripts/sync-task-db.sh"
+    printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "%s/sync-task-db-args.txt"\nexit 0\n' "$fix" \
+        > "$dir/scripts/sync-task-db.sh"
     # The GitHub credentials (step 8, run only when a test asks for it)
     # come from this stub as one fake account.
     printf '#!/bin/bash\necho "account bob faketoken"\n' > "$dir/scripts/collect-github-auth.sh"
@@ -144,7 +168,7 @@ EOF
 # $1: fixture dir
 make_env() {
     local fix="$1"
-    mkdir -p "$fix/home/.kiss" "$fix/home/.ssh/agent" "$fix/rhome/.ssh" "$fix/rhome/.kiss" "$fix/bin"
+    mkdir -p "$fix/home/.kiss" "$fix/home/.ssh/agent" "$fix/rhome/.ssh" "$fix/rhome/.kiss" "$fix/bin" "$fix/rtmp"
     # The key store the deploy ships (no ~/*rc file in the fake HOME).
     echo 'export FAKE_API_KEY=x' > "$fix/home/.kiss/api_keys.env"
     # The ssh identity the deploy copies (step 2), with the files it must
@@ -185,6 +209,12 @@ case "\$cmd" in
         pw="\$(printf '%s\n' "\$cmd" | sed -n "s/.*PASSWORD='\([^']*\)'.*/\1/p" | head -1)"
         printf '{"remote_password": "%s"}\n' "\$pw" > "$fix/rhome/.kiss/config.json"
         echo "SORCAR_PUBLIC_URL=$FAKE_URL" ;;
+    *'.kiss/.dev-install'*)                     # --customer: the ssh check, which looks for a developer's install, for real
+        [[ -z "\${FAKE_SSH_DOWN:-}" ]] || exit 255
+        HOME="$fix/rhome" bash -c "\$cmd" ;;
+    *KISS-Sorcar-Linux.run*) TMPDIR="$fix/rtmp" HOME="$fix/rhome" bash -c "\$cmd" ;;   # --customer: receive the installer and run it, for real
+    'cat "\$HOME/.kiss/remote-url.json"'*)       # --customer: the addresses the web app published (and an ssh that fails after it)
+        HOME="$fix/rhome" bash -c "\$cmd"; exit "\${FAKE_URL_READ_RC:-0}" ;;
     *remote-url.json*) echo "$FAKE_URL" ;;
     *'config.json'*) HOME="$fix/rhome" bash -c "\$cmd" ;;   # step 9's password re-read, run for real
     *'git log -1'*) printf 'abc123 fake commit\n0\n' ;;
@@ -211,20 +241,20 @@ printf '%s\n' "\$*" >> "$fix/scp-args.txt"
 [[ "\$1" != */api_keys.env ]] || cp "\$1" "$fix/shipped-keys.env"
 exit 0
 SCP
-    printf '#!/bin/bash\nprintf 200\n' > "$fix/bin/curl"
+    printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "%s/curl-args.txt"\nprintf 200\n' "$fix" > "$fix/bin/curl"
     # ssh-add stub: an agent with keys (0), unless the test says otherwise
     # (1: an agent without keys, 2: no agent), as the real one answers -l.
     printf '#!/bin/bash\nexit "${FAKE_SSH_ADD_RC:-0}"\n' > "$fix/bin/ssh-add"
     chmod +x "$fix/bin/"*
 }
 
-# $1: fixture dir, $2: the rsorcar to run
+# $1: fixture dir, $2: the rsorcar to run, the rest: its options
 run_rsorcar() {
     local fix="$1" rsorcar="$2"
     HOME="$fix/home" KISS_HOME='' PATH="$fix/bin:$PATH" \
     SORCAR_NO_BROWSER=1 SORCAR_SKIP_GITHUB_AUTH="${SORCAR_SKIP_GITHUB_AUTH:-1}" \
     SORCAR_PASSWORD="$FAKE_PW" \
-        bash "$rsorcar" user@fakehost 2>&1
+        bash "$rsorcar" "${@:3}" user@fakehost 2>&1
 }
 
 # Seal $2 as the key store of the KISS home $1, as the kiss-web daemon does:
@@ -902,6 +932,235 @@ $OUT"
 grep -q "KEY_ORDER=''" "$WORK/twin/ssh-args.txt" \
     || fail "the remote install was given a word about the keys that nobody said: $(grep REMOTE_DIR= "$WORK/twin/ssh-args.txt")"
 pass "a deploy that cannot look for the remote's keys on other machines says so and goes on, with no word about the keys"
+
+# --- Test 17: --customer installs the app on the remote, and nothing else -------
+# Fail if the deploy recorded in fixture $1 ran a step of a developer's deploy
+# or an ssh command that does not turn agent forwarding off (-a).
+no_developer_step() {
+    local fix="$1" left
+    for left in sync-repo-env.txt sync-task-db-args.txt scp-args.txt shipped-keys.env \
+                sync-memory-args.txt sync-notes-args.txt; do
+        [[ ! -e "$fix/$left" ]] || fail "a customer's machine got a step of a developer's deploy ($left): $(cat "$fix/$left")"
+    done
+    grep -q "REMOTE_DIR=" "$fix/ssh-args.txt" && fail "the developer's install ran on a customer's machine"
+    grep -q "install-remote-prereqs.sh" "$fix/bash-s-stdin.txt" 2>/dev/null \
+        && fail "a customer's machine was asked for the tools of a developer's deploy"
+    grep -qvE '^-a ' "$fix/ssh-args.txt" \
+        && fail "an ssh command of a customer's deploy left agent forwarding on: $(grep -vE '^-a ' "$fix/ssh-args.txt")"
+    return 0
+}
+CUST="$WORK/cust"
+make_env "$CUST"
+populate_checkout "$CUST/checkout" 0 "$CUST"
+# The remote's web app has no Internet tunnel, and answers there on a port
+# that is taken on this machine (by the listener below, as this machine's own
+# kiss-web has the port a remote one listens on).
+python3 -c 'import socket, time
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(); print(s.getsockname()[1], flush=True); time.sleep(300)' \
+    > "$CUST/port.txt" &
+LISTENER=$!
+trap 'kill "$LISTENER" 2>/dev/null; rm -rf "$WORK"' EXIT
+while [[ ! -s "$CUST/port.txt" ]]; do sleep 0.1; done
+PORT="$(cat "$CUST/port.txt")"
+printf '{\n  "local": "http://localhost:%s",\n  "loopback": "http://127.0.0.1:%s",\n  "lan": [\n    "https://10.0.0.5:%s"\n  ]\n}\n' \
+    "$PORT" "$PORT" "$PORT" > "$CUST/rhome/.kiss/remote-url.json"
+OUT=$(run_rsorcar "$CUST" "$CUST/checkout/rsorcar" --customer) || fail "rsorcar --customer failed:
+$OUT"
+finished || fail "rsorcar --customer did not run to its end:
+$OUT"
+[[ "$(cat "$CUST/install-marker.txt")" == "self=$CUST/rhome/.kiss/kiss_pkg/install.sh
+args=--non-interactive
+skip_launch=
+pwd=$CUST/rhome
+installers=1" ]] \
+    || fail "the installer did not run on the remote out of a directory of its own, from the home directory and with no install mode: $(cat "$CUST/install-marker.txt" 2>&1)"
+[[ -f "$CUST/rhome/.kiss/kiss_pkg/src/kiss/core/_version.py" && -f "$CUST/rhome/.kiss/kiss_pkg/singularity/__init__.py" ]] \
+    || fail "the remote did not get the app with the private package: $(ls -A "$CUST/rhome/.kiss/kiss_pkg" 2>&1)"
+[[ -z "$(ls -A "$CUST/rtmp")" ]] || fail "the installer was left on the remote: $(ls -AR "$CUST/rtmp")"
+no_developer_step "$CUST"
+grep -q "check-remote-disk-space.sh" "$CUST/bash-s-stdin.txt" || fail "the room of the remote was not checked"
+pass "rsorcar --customer runs the installer of this checkout on the remote, from its home, and no other step of a deploy"
+
+LOCAL_PORT="$(echo "$OUT" | sed -n "s/.*ssh -N -L \([0-9]*\):127\.0\.0\.1:$PORT user@fakehost\$/\1/p")"
+[[ -n "$LOCAL_PORT" ]] && ((LOCAL_PORT > PORT && LOCAL_PORT <= 65535)) \
+    && ! (exec 3<>"/dev/tcp/127.0.0.1/$LOCAL_PORT") 2>/dev/null \
+    || fail "the ssh tunnel to the remote's web app is not named, or not on a port that is free here (the remote's, $PORT, is taken):
+$OUT"
+echo "$OUT" | grep -q "open http://127.0.0.1:$LOCAL_PORT in a browser" \
+    || fail "the address the tunnel brings the web app to is not named:
+$OUT"
+[[ ! -e "$CUST/curl-args.txt" ]] || fail "a public URL was asked for although the remote has none: $(cat "$CUST/curl-args.txt")"
+pass "a remote without an Internet tunnel ends with the ssh tunnel to its web app, on a port that is free here"
+
+# The same remote once it has a public URL: an update, checked from here, of
+# the customer's install that the first deploy made.
+mkdir -p "$CUST/rhome/.kiss/kiss/singularity" "$CUST/rhome/.kiss/kiss/src/kiss/agents/seas"
+: > "$CUST/rhome/.kiss/kiss/src/kiss/agents/seas/__init__.pyc"
+printf '{\n  "local": "http://localhost:8787",\n  "tunnel": "%s",\n  "loopback": "http://127.0.0.1:8787"\n}\n' \
+    "$FAKE_URL" > "$CUST/rhome/.kiss/remote-url.json"
+OUT=$(run_rsorcar "$CUST" "$CUST/checkout/rsorcar" --customer) || fail "rsorcar --customer failed on a remote with a public URL:
+$OUT"
+finished || fail "rsorcar --customer did not run to its end on a remote with a public URL:
+$OUT"
+grep -q " $FAKE_URL/\$" "$CUST/curl-args.txt" \
+    && echo "$OUT" | grep -q "The web app of user@fakehost is at $FAKE_URL" \
+    || fail "the public URL of the remote was not asked for from this machine, or not named:
+$OUT"
+echo "$OUT" | grep -q "ssh -N -L" && fail "an ssh tunnel was suggested for a remote with a public URL:
+$OUT"
+pass "a remote with a public URL has it verified from this machine and named"
+
+# The settings of a developer's deploy are not read, however wrong, and a room
+# with a leading zero is a decimal number (bash reads 08 as octal, gives up on
+# the command and, on bash 3.2, went on into the developer's deploy).
+rm "$CUST"/ssh-args.txt "$CUST"/install-marker.txt
+OUT=$(SORCAR_WEB_PORT=bad SORCAR_REMOTE_DIR=some/dir SORCAR_DISK_HEADROOM_GB=08 \
+    run_rsorcar "$CUST" "$CUST/checkout/rsorcar" --customer) || fail "rsorcar --customer failed over settings it does not use:
+$OUT"
+finished || fail "rsorcar --customer did not run to its end with SORCAR_DISK_HEADROOM_GB=08:
+$OUT"
+echo "$OUT" | grep -q "has room for the install (8192 MiB)" || fail "08 GB of room is not 8192 MiB:
+$OUT"
+[[ -f "$CUST/install-marker.txt" ]] || fail "the installer did not run with SORCAR_DISK_HEADROOM_GB=08"
+no_developer_step "$CUST"
+pass "a room of 08 GB and broken settings of a developer's deploy leave a --customer deploy a customer's"
+
+# What rsorcar is given: an unknown option and a second host are refused.
+if OUT=$(run_rsorcar "$CUST" "$CUST/checkout/rsorcar" --costumer); then fail "an unknown option was accepted: $OUT"; fi
+echo "$OUT" | grep -q "Unknown option '--costumer'" || fail "no clear error for an unknown option: $OUT"
+if OUT=$(run_rsorcar "$CUST" "$CUST/checkout/rsorcar" other@host); then fail "two hosts were accepted: $OUT"; fi
+echo "$OUT" | grep -q "One user@ip-address at a time, got 'other@host' and 'user@fakehost'" \
+    || fail "no clear error for a second host: $OUT"
+OUT=$(run_rsorcar "$CUST" "$CUST/checkout/rsorcar" --help) || fail "--help failed: $OUT"
+echo "$OUT" | grep -q "^Usage:  ./rsorcar user@ip-address" && echo "$OUT" | grep -q "./rsorcar --customer user@ip-address" \
+    || fail "--help does not print the usage with --customer: $OUT"
+pass "an unknown option and a second host are refused, and --help names --customer"
+kill "$LISTENER"
+wait "$LISTENER" 2>/dev/null || true
+trap 'rm -rf "$WORK"' EXIT
+
+# --- Test 18: where a --customer deploy stops ------------------------------------
+# An install that fails on the remote (a developer's install is there, say).
+make_env "$WORK/custfail"
+populate_checkout "$WORK/custfail/checkout" 1 "$WORK/custfail"
+if OUT=$(SORCAR_SKIP_DISK_CHECK=1 run_rsorcar "$WORK/custfail" "$WORK/custfail/checkout/rsorcar" --customer); then
+    fail "rsorcar --customer succeeded although the install failed on the remote:
+$OUT"
+fi
+echo "$OUT" | grep -q "The install on user@fakehost did not finish" || fail "a failed install was not reported:
+$OUT"
+[[ -z "$(ls -A "$WORK/custfail/rtmp")" ]] || fail "the installer of a failed install was left on the remote"
+[[ ! -e "$WORK/custfail/bash-s-stdin.txt" ]] || fail "the room check ran although SORCAR_SKIP_DISK_CHECK=1"
+pass "an install that fails on the remote fails the deploy and leaves no installer there (SORCAR_SKIP_DISK_CHECK=1 skips the room check)"
+
+# No room: nothing is built or sent, and the message names no task database.
+make_env "$WORK/custfull"
+populate_checkout "$WORK/custfull/checkout" 0 "$WORK/custfull"
+if OUT=$(SORCAR_DISK_HEADROOM_GB=1000000 run_rsorcar "$WORK/custfull" "$WORK/custfull/checkout/rsorcar" --customer); then
+    fail "rsorcar --customer went on although the remote has no room:
+$OUT"
+fi
+echo "$OUT" | grep -q "user@fakehost does not have room for the install" && echo "$OUT" | grep -q "for the app," \
+    || fail "a remote without room was not refused in the words of a customer's install:
+$OUT"
+echo "$OUT" | grep -q "task database" && fail "a task database is named although none travels to a customer's machine:
+$OUT"
+grep -q "KISS-Sorcar-Linux.run" "$WORK/custfull/ssh-args.txt" && fail "the installer was sent to a remote without room"
+[[ ! -e "$WORK/custfull/install-marker.txt" && ! -e "$WORK/custfull/rhome/.kiss/kiss_pkg" ]] \
+    || fail "the installer reached a remote without room"
+pass "a remote without room for the app stops a --customer deploy before anything is sent"
+
+# The install ran, but the web app published no address.
+if OUT=$(run_rsorcar "$WORK/custfull" "$WORK/custfull/checkout/rsorcar" --customer); then
+    fail "rsorcar --customer succeeded although the remote's web app published no address:
+$OUT"
+fi
+[[ -f "$WORK/custfull/install-marker.txt" ]] || fail "the installer did not run: $OUT"
+echo "$OUT" | grep -q "The web app of user@fakehost has published no address" \
+    || fail "a web app without an address was not reported:
+$OUT"
+# ... or published one that an ssh command which then failed brought here.
+printf '{"tunnel": "%s"}\n' "$FAKE_URL" > "$WORK/custfull/rhome/.kiss/remote-url.json"
+if OUT=$(FAKE_URL_READ_RC=255 run_rsorcar "$WORK/custfull" "$WORK/custfull/checkout/rsorcar" --customer); then
+    fail "rsorcar --customer succeeded although the ssh command that reads the addresses failed:
+$OUT"
+fi
+echo "$OUT" | grep -q "Could not read the addresses of the web app from user@fakehost" \
+    || fail "a failed read of the addresses was not reported:
+$OUT"
+[[ ! -e "$WORK/custfull/curl-args.txt" ]] || fail "an address from a failed ssh command was used"
+pass "a web app whose addresses are missing, or cannot be read, fails a --customer deploy"
+
+# Every port from the remote's on is taken here, by this listener (which
+# shares the last port with that of another run of this suite) or by whatever
+# had the port before it: the hint names no port, and says so.
+python3 -c 'import socket, time
+s = socket.socket()
+for option in (socket.SO_REUSEADDR, socket.SO_REUSEPORT):
+    s.setsockopt(socket.SOL_SOCKET, option, 1)
+s.bind(("127.0.0.1", 65535)); s.listen(); time.sleep(300)' 2>/dev/null &
+LISTENER=$!
+trap 'kill "$LISTENER" 2>/dev/null; rm -rf "$WORK"' EXIT
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/65535) 2>/dev/null && break; sleep 0.1; done
+(exec 3<>/dev/tcp/127.0.0.1/65535) 2>/dev/null || fail "port 65535 could not be taken for the test"
+printf '{"loopback": "http://127.0.0.1:65535"}\n' > "$WORK/custfull/rhome/.kiss/remote-url.json"
+OUT=$(run_rsorcar "$WORK/custfull" "$WORK/custfull/checkout/rsorcar" --customer) || fail "rsorcar --customer failed on a remote whose web app has the last port:
+$OUT"
+echo "$OUT" | grep -q "ssh -N -L PORT:127.0.0.1:65535 user@fakehost" \
+    && echo "$OUT" | grep -q "open http://127.0.0.1:PORT in a browser (PORT: any port that is free on this machine)" \
+    || fail "the ssh tunnel was given a port that is taken, or that is none:
+$OUT"
+kill "$LISTENER" 2>/dev/null || true
+wait "$LISTENER" 2>/dev/null || true
+trap 'rm -rf "$WORK"' EXIT
+pass "the ssh tunnel is given no port when every port from the remote's on is taken"
+
+# A checkout no installer can be built from: nothing is sent to the remote.
+rm "$WORK/custfull/checkout/src/kiss/core/_version.py" "$WORK/custfull/install-marker.txt" "$WORK/custfull/ssh-args.txt"
+if OUT=$(run_rsorcar "$WORK/custfull" "$WORK/custfull/checkout/rsorcar" --customer); then
+    fail "rsorcar --customer succeeded without an installer:
+$OUT"
+fi
+echo "$OUT" | grep -q "Could not build the Linux installer of this checkout" \
+    || fail "an installer that cannot be built was not reported:
+$OUT"
+grep -q "KISS-Sorcar-Linux.run" "$WORK/custfull/ssh-args.txt" && fail "something was sent to the remote without an installer"
+[[ ! -e "$WORK/custfull/install-marker.txt" ]] || fail "an install ran on the remote without an installer"
+pass "a checkout no installer can be built from stops a --customer deploy before anything is sent to the remote"
+
+# A remote that has a developer's install, by its mark or, from before the
+# mark, by the private package beside SEAs that are Python scripts, is refused
+# by the first ssh command; so is one that does not answer.  (The deploy above
+# on a remote with a public URL went on over a customer's install, which has
+# the package and compiled SEAs.)
+make_env "$WORK/custdev"
+populate_checkout "$WORK/custdev/checkout" 0 "$WORK/custdev"
+mkdir -p "$WORK/custdev/rhome/.kiss/kiss/singularity"
+for sign in .kiss/.dev-install .kiss/kiss/src/kiss/agents/seas/__init__.py; do
+    mkdir -p "$WORK/custdev/rhome/$sign"
+    if OUT=$(run_rsorcar "$WORK/custdev" "$WORK/custdev/checkout/rsorcar" --customer); then
+        fail "rsorcar --customer went on although the remote has a developer's install (~/$sign):
+$OUT"
+    fi
+    echo "$OUT" | grep -q "user@fakehost has a developer's install, which --customer does not replace" \
+        || fail "a developer's install (~/$sign) was not named:
+$OUT"
+    rm -r "$WORK/custdev/rhome/$sign"
+done
+if OUT=$(FAKE_SSH_DOWN=1 run_rsorcar "$WORK/custdev" "$WORK/custdev/checkout/rsorcar" --customer); then
+    fail "rsorcar --customer went on although the remote does not answer:
+$OUT"
+fi
+echo "$OUT" | grep -q "Cannot SSH into user@fakehost" || fail "a remote that does not answer was not reported:
+$OUT"
+[[ "$(wc -l < "$WORK/custdev/ssh-args.txt" | tr -d ' ')" == 3 && ! -e "$WORK/custdev/bash-s-stdin.txt" \
+    && ! -e "$WORK/custdev/install-marker.txt" ]] \
+    || fail "more than the first ssh command reached a remote that was refused: $(cat "$WORK/custdev/ssh-args.txt")"
+pass "a remote with a developer's install, or one that does not answer, is refused by the first ssh command"
+
+# The line after the call of deploy_customer in rsorcar ("... was cut short")
+# has no test: it runs only if bash gives up on a command of the function, and
+# the one input that made it do so (the room of 08 GB above) is now a decimal.
 
 echo
 echo "ALL TESTS PASSED"

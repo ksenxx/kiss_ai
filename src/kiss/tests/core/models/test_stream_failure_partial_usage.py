@@ -21,22 +21,26 @@ nothing may be left there (no double billing).
 from __future__ import annotations
 
 import io
+import json
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import partial
-from typing import Any
+from http.server import BaseHTTPRequestHandler
+from typing import Any, ClassVar
 
 import pytest
 
 from kiss.core import stop_signal
 from kiss.core.kiss_agent import KISSAgent
+from kiss.core.kiss_error import KISSError
 from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.core.models.gemini_model import GeminiModel
 from kiss.core.models.model import Model
 from kiss.core.models.model_info import calculate_cost
-from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
+from kiss.core.models.openai_compatible_model import OpenAICompatibleBase, OpenAICompatibleModel
+from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
 from kiss.core.print_to_console import ConsolePrinter
 from kiss.server.json_printer import JsonPrinter
 from kiss.tests.core.models.anthropic_sse_harness import sse, text_message_stream
@@ -50,6 +54,8 @@ from kiss.tests.core.models.openai_sse_harness import (
     Request,
     ScriptedOpenAIServer,
     chat_chunk,
+    responses_event,
+    serve_loopback,
 )
 
 _STALL_TIMEOUT = 1.0
@@ -471,3 +477,292 @@ def test_stop_before_usage_emits_no_stale_llm_call() -> None:
     assert (call["input_tokens"], call["output_tokens"]) == (20, 5)
     assert agent.budget_used == pytest.approx(calculate_cost(_PRICED_MODEL, 20, 5))
     assert agent.last_call_usage is None
+
+
+# ------------------------------------------- OpenRouter's generation record
+
+_OPENROUTER_MODEL = "openrouter/moonshotai/kimi-k3.2-flash"
+_FINISH = _chat([{"index": 0, "delta": {}, "finish_reason": "stop"}])
+_NOT_YET = (404, b"{}")
+_RECORD = (
+    200,
+    b'{"data": {"total_cost": 0.0125, "native_tokens_prompt": 3000,'
+    b' "native_tokens_completion": 4}}',
+)
+_USAGE = {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}
+_CREATED = responses_event(
+    "response.created", {"response": {"id": "gen-2", "status": "in_progress", "output": []}}
+)
+_RESPONSE = {
+    "id": "gen-2",
+    "status": "completed",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+        }
+    ],
+    "usage": _USAGE,
+}
+_COMPLETED = responses_event("response.completed", {"response": _RESPONSE})
+
+
+def _failed(usage: dict[str, int] | None) -> bytes:
+    """The ``response.failed`` event of generation ``gen-2``, with or without usage."""
+    failed: dict[str, Any] = {"id": "gen-2", "status": "failed", "output": [], "usage": usage}
+    return responses_event("response.failed", {"response": failed})
+
+
+class _OpenRouter(BaseHTTPRequestHandler):
+    """A loopback OpenRouter: scripted replies and generation records.
+
+    A reply is an event stream, or JSON when the request asks for no
+    stream, and is closed after its last chunk; a record is answered once
+    ``record_gate``, if any, is set, and a ``None`` record drops the
+    connection unanswered.
+    """
+
+    streams: ClassVar[list[list[bytes]]] = []
+    records: ClassVar[list[tuple[int, bytes] | None]] = []
+    asked: ClassVar[list[str]] = []
+    keys: ClassVar[set[str | None]] = set()
+    record_gate: ClassVar[threading.Event | None] = None
+
+    def log_message(self, format: str, *args: Any) -> None:
+        """Keep the test output quiet."""
+
+    def do_POST(self) -> None:
+        """Send the next scripted reply."""
+        asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        kind = "text/event-stream" if asked.get("stream") else "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.end_headers()
+        for data in self.streams.pop(0):
+            self.wfile.write(data)
+            self.wfile.flush()
+
+    def do_GET(self) -> None:
+        """Answer the next request for a generation record."""
+        if self.record_gate is not None:
+            self.record_gate.wait(10.0)
+        self.asked.append(self.path)
+        self.keys.add(self.headers["Authorization"])
+        reply = self.records.pop(0) if self.records else _NOT_YET
+        if reply is not None:
+            self.send_response(reply[0])
+            self.send_header("Content-Length", str(len(reply[1])))
+            self.end_headers()
+            self.wfile.write(reply[1])
+
+
+def _ignore_token(_token: str) -> None:
+    """A token callback, so the adapter streams."""
+
+
+@contextmanager
+def _openrouter(
+    streams: list[list[bytes]],
+    records: list[tuple[int, bytes] | None],
+    model_name: str = _OPENROUTER_MODEL,
+    transport: type[OpenAICompatibleBase] = OpenAICompatibleModel,
+) -> Iterator[OpenAICompatibleBase]:
+    """Serve *streams* and *records* on loopback and yield a model that streams from there."""
+    _OpenRouter.streams, _OpenRouter.records, _OpenRouter.asked = list(streams), list(records), []
+    _OpenRouter.keys.clear()
+    _OpenRouter.record_gate = None
+    with serve_loopback(_OpenRouter) as base_url:
+        model = transport(
+            model_name,
+            base_url=base_url,
+            api_key="test-key",
+            model_config={"stream_stall_timeout": 10.0},
+            token_callback=_ignore_token,
+        )
+        model.generation_record_waits = (0.01,) * 4
+        model.initialize("Say hi.")
+        yield model
+
+
+def _record_billed(model: Model) -> tuple[float, int]:
+    """What generation records credited to *model*, once every lookup has ended."""
+    for thread in threading.enumerate():
+        if thread.name == "openrouter-generation-record":
+            thread.join(timeout=10.0)
+            assert not thread.is_alive(), "a generation record lookup did not end"
+    _, cost, tokens = model.helper_usage()
+    return cost, tokens
+
+
+@pytest.mark.parametrize(
+    ("records", "billed", "asked"),
+    [
+        # Not there yet, a dropped connection, a busy gateway, then the record.
+        ([_NOT_YET, None, (503, b"{}"), _RECORD], (0.0125, 3004), 4),
+        # Refused, or a reply that is no record: asked once, nothing billed.
+        ([(403, b"{}")], (0.0, 0), 1),
+        ([(200, b"[]")], (0.0, 0), 1),
+        # Never there: asked once per wait.
+        ([], (0.0, 0), 4),
+        # Another generation's record, one without a cost, one with a negative count.
+        ([(200, b'{"data": {"id": "gen-other", "total_cost": 0.99}}')], (0.0, 0), 1),
+        ([(200, b'{"data": {"total_cost": "0.99", "native_tokens_prompt": 2000}}')], (0.0, 0), 1),
+        ([(200, b'{"data": {"total_cost": 0.99, "native_tokens_prompt": -0.5}}')], (0.0, 0), 1),
+    ],
+)
+def test_openrouter_stream_cut_before_usage_is_billed_from_its_generation_record(
+    records: list[tuple[int, bytes] | None], billed: tuple[float, int], asked: int
+) -> None:
+    """A stream that ends before its usage chunk costs what OpenRouter's record of it says."""
+    with _openrouter([[_CHAT_CHUNKS[0]]], records) as model:
+        with pytest.raises(KISSError, match="without a finish_reason"):
+            model.generate()
+        assert model.take_partial_usage_response() is None
+        # The record is asked of the endpoint the stream ran on, whatever
+        # the adapter is bound to by then.
+        model.base_url, model.api_key = "http://127.0.0.1:9/v1", "another-key"
+        assert _record_billed(model) == pytest.approx(billed)
+        assert _OpenRouter.asked == ["/v1/generation?id=chatcmpl-usage"] * asked
+
+
+@pytest.mark.parametrize(
+    ("model_name", "transport", "stream", "billed"),
+    [
+        # A complete answer whose usage chunk was lost with the connection.
+        (_OPENROUTER_MODEL, OpenAICompatibleModel, [_CHAT_CHUNKS[0], _FINISH], (0.0125, 3004)),
+        # Reported usage is the bill, and only OpenRouter keeps such records.
+        (
+            _OPENROUTER_MODEL,
+            OpenAICompatibleModel,
+            [_CHAT_CHUNKS[0], _FINISH, _CHAT_CHUNKS[1]],
+            (0.0, 0),
+        ),
+        (_OPENROUTER_MODEL, OpenAICompatibleModel2, [_CREATED, _COMPLETED], (0.0, 0)),
+        (_OPENAI_MODEL, OpenAICompatibleModel, [_CHAT_CHUNKS[0], _FINISH], (0.0, 0)),
+        # Usage that came first is the bill, whatever follows it.
+        (
+            _OPENROUTER_MODEL,
+            OpenAICompatibleModel,
+            [_CHAT_CHUNKS[1], _CHAT_CHUNKS[0], _FINISH],
+            (0.0, 0),
+        ),
+    ],
+)
+def test_generation_record_bills_only_an_openrouter_answer_without_usage(
+    model_name: str,
+    transport: type[OpenAICompatibleBase],
+    stream: list[bytes],
+    billed: tuple[float, int],
+) -> None:
+    """An answer that finished is billed from the record only when its usage never came."""
+    with _openrouter([stream], [_RECORD], model_name, transport) as model:
+        assert model.generate()[0] == "hi"
+        assert _record_billed(model) == pytest.approx(billed)
+        # A later drain (the next call failing) finds no generation left to look up.
+        assert model.take_partial_usage_response() is None
+        assert _record_billed(model) == pytest.approx(billed)
+        assert len(_OpenRouter.asked) == (1 if billed[0] else 0)
+
+
+@pytest.mark.parametrize(
+    ("ending", "asked"),
+    [
+        # Cut after its first event, or failed without saying what it used.
+        ([], ["/v1/generation?id=gen-2"]),
+        ([_failed(None)], ["/v1/generation?id=gen-2"]),
+        # A failure that reports its usage is billed from that, also when
+        # the SDK hands its payload over as a plain dict (a bare ``error``).
+        ([_failed(_USAGE)], []),
+        ([responses_event("error", {"message": "cut", "response": {"usage": _USAGE}})], []),
+    ],
+)
+def test_openrouter_responses_stream_without_usage_is_billed_from_its_record(
+    ending: list[bytes], asked: list[str]
+) -> None:
+    """The Responses transport, which serves most OpenRouter models, bills a cut stream too."""
+    with _openrouter([[_CREATED, *ending]], [_RECORD], transport=OpenAICompatibleModel2) as model:
+        with pytest.raises(KISSError):
+            model.generate()
+        partial_response = model.take_partial_usage_response()
+        if isinstance(partial_response, dict):
+            reported = partial_response.get("usage")
+        else:
+            reported = getattr(partial_response, "usage", None)
+        assert (reported is None) == bool(asked)
+        assert _record_billed(model) == pytest.approx((0.0125, 3004) if asked else (0.0, 0))
+        assert _OpenRouter.asked == asked
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+def test_undrained_cut_stream_is_never_charged_to_the_next_conversation(streamed: bool) -> None:
+    """A cut stream nobody drained is looked up when the next request starts, for its own run."""
+    answer = [_CREATED, _COMPLETED] if streamed else [json.dumps(_RESPONSE).encode()]
+    with _openrouter([[_CREATED], answer], [_RECORD], transport=OpenAICompatibleModel2) as model:
+        with pytest.raises(KISSError):
+            model.generate()
+        # The next run of an agent that keeps this adapter: a record of its
+        # own and another key; without a token callback its request opens
+        # no stream.
+        model.reset_conversation()
+        model.api_key = "another-key"
+        if not streamed:
+            model.rebind_callbacks(None, None)
+        model.initialize("Say hi again.")
+        assert model.generate()[0] == "hi"
+        assert _record_billed(model) == (0.0, 0)
+        assert _OpenRouter.asked == ["/v1/generation?id=gen-2"]
+        assert _OpenRouter.keys == {"Bearer test-key"}
+
+
+def test_cut_stream_of_a_delegated_tool_turn_is_billed_to_the_model_the_agent_holds() -> None:
+    """A Chat adapter that sends a tool turn through Responses gets its delegate's bill."""
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "hello",
+            "description": "Say hello.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+    with _openrouter([[_CREATED]], [_RECORD]) as model:
+        model.model_config.update(use_responses_api=True, reasoning_effort="high")
+        with pytest.raises(KISSError, match="without a terminal response.completed"):
+            model.generate_and_process_with_tools({}, [tool])
+        assert _record_billed(model) == pytest.approx((0.0125, 3004))
+
+
+def _note_charge(
+    charges: list[tuple[float, int, str, str]], cost: float, tokens: int, key: str, model: str
+) -> None:
+    """Record one late helper charge (``KISSAgent.late_helper_charge_hook``)."""
+    charges.append((cost, tokens, key, model))
+
+
+def test_agent_charges_a_run_its_cut_openrouter_stream_once_the_record_is_there() -> None:
+    """A run that a cut stream ended is charged what OpenRouter billed, after it ended."""
+    charges: list[tuple[float, int, str, str]] = []
+    run_ended = threading.Event()
+    with _openrouter([[_CREATED]], [_RECORD], transport=OpenAICompatibleModel2) as model:
+        _OpenRouter.record_gate = run_ended
+        agent = KISSAgent("cut-stream-is-billed")
+        agent.model = model
+        agent.late_helper_charge_hook = partial(_note_charge, charges)
+        try:
+            with pytest.raises(KISSError, match="without a terminal response.completed"):
+                agent.run(
+                    _OPENROUTER_MODEL,
+                    "Say hi.",
+                    is_agentic=False,
+                    # The adapter's own configuration, so the run keeps the adapter.
+                    model_config=dict(model.model_config),
+                    printer=ConsolePrinter(file=io.StringIO()),
+                )
+        finally:
+            run_ended.set()
+        assert agent.model is model, "the pre-built adapter was not reused"
+        _record_billed(model)
+    assert charges == [(0.0125, 3004, "gen-2", _OPENROUTER_MODEL)]
+    assert agent.budget_used == 0.0

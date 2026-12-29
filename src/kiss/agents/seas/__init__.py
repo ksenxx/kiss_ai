@@ -37,10 +37,11 @@ runs the two as a loop (write, fresh review, revise with experiments or
 ablations where the review asks for evidence) until the review says
 strong accept or the paper cannot improve further, or
 :mod:`kiss.agents.seas.git_extract_knowledge.git_extract_knowledge_sea`, which builds the
-durable memory of a git repository (a full-text block store of every
-file, chunk, symbol, commit, change, tag, branch, contributor and
-directory plus curated pages in the repository's domain memory) and
-schedules its daily refresh, or :mod:`kiss.agents.seas.remember.remember_sea`
+durable memory of a git repository or a plain folder (a store with the
+exact content of every file, its definitions, commits and data tables,
+generated pages for its files, directories and months of history, and
+curated pages, all in the source's domain memory) and schedules its
+nightly refresh, or :mod:`kiss.agents.seas.remember.remember_sea`
 and :mod:`kiss.agents.seas.forget.forget_sea`, which add the prompt to, or
 remove it from, the standing instructions in ``~/.kiss/AGENTS.md``
 (the file appended to every task's system prompt; storage in

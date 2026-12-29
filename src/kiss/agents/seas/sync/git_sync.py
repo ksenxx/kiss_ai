@@ -51,6 +51,10 @@ synced, without the credentials the remote's URL may carry.  With a
 machine's working directory) is a clone of that repository and, when
 it is not, syncs the clone among the directories the machine's daemon
 has opened (:func:`locate_checkout`) instead.
+
+A caller that syncs several checkouts of one repository in turn asks
+the remote where the branches of a sync are (:func:`remote_tips`) to
+tell whether one of them pushed after another was synced.
 """
 
 from __future__ import annotations
@@ -151,8 +155,9 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
     Raises:
         GitSyncError: When git cannot be run at all (not installed, a
-            command exceeded :data:`GIT_TIMEOUT_SECONDS`, or one that is
-            not run where another user can write), or the task
+            command exceeded :data:`GIT_TIMEOUT_SECONDS`, one that is
+            not run where another user can write, or an argument no
+            command can be given: a NUL byte in a name), or the task
             was stopped before the command started or while it ran.
         ToolCallInterrupted: When the Stop of the tool call itself was
             pressed before the command started or while it ran.
@@ -171,7 +176,7 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
             graceful=True,
             text=False,
         )
-    except (subprocess.TimeoutExpired, OSError) as exc:
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
         raise GitSyncError(f"{command} could not run: {exc}") from exc
     verbatim = "-z" in args or args[:1] == ("rev-parse",)
     return subprocess.CompletedProcess(
@@ -727,6 +732,49 @@ def locate_checkout(repo: str, remote: str, url: str) -> tuple[Path, str]:
         "once (its directory is then remembered), or send the sync with the checkout's path "
         "on this machine as the work_dir option."
     )
+
+
+def remote_tips(repo: str, ref: str = "origin/main", url: str = "") -> dict[str, str]:
+    """Return the commits the remote has for the branches a sync of the checkout reads and writes.
+
+    They are the branch *ref* names, which :func:`sync` merges, and the
+    branch the checkout is on, which it pushes and, when the push is
+    rejected, merges too.  The remote itself is asked (``git
+    ls-remote``: nothing is fetched and nothing written), through the
+    checkout :func:`sync` syncs for the same arguments.  Two answers
+    that differ mean somebody pushed to one of the branches in between,
+    which is how the sync of several checkouts in turn
+    (:mod:`kiss.agents.seas.kssync.checkout_sync`) knows that one synced
+    earlier lacks a commit.
+
+    Args:
+        repo: Absolute path of the git checkout (the run's work directory).
+        ref: The remote branch the sync merges, as ``<remote>/<branch>``.
+        url: The URL of the repository, when known; the checkout is then
+            found as :func:`sync` finds it (:func:`locate_checkout`).
+
+    Returns:
+        ``{branch: commit}`` for each of the two branches the remote has:
+        one entry when the checkout is on the branch *ref* names, and
+        none for a name that no branch of the remote has.
+
+    Raises:
+        GitSyncError: When *ref* is not ``<remote>/<branch>``, no
+            checkout of *url* is found, the checkout is on no branch, or
+            the remote cannot be asked (not a checkout with that remote,
+            no network, no access).
+    """
+    remote, branch = _split_ref(ref)
+    path = locate_checkout(repo, remote, url.strip())[0] if url.strip() else Path(repo)
+    names = {f"refs/heads/{branch}", _output(path, "symbolic-ref", "HEAD")}
+    lines = _output(path, "ls-remote", remote, *sorted(names)).splitlines()
+    # A pattern also lists a longer ref that ends like it (refs/x/refs/heads/main).
+    listed = (line.partition("\t") for line in lines)
+    return {
+        name.removeprefix("refs/heads/"): commit
+        for commit, _, name in listed
+        if name in names
+    }
 
 
 def sync(repo: str, ref: str = "origin/main", url: str = "") -> str:

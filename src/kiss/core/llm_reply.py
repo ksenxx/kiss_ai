@@ -53,6 +53,10 @@ class LLMReply:
         budget_used: USD spent by the agent so far, this call included.
         total_tokens_used: Tokens the agent has used so far, this call
             included.
+        model: The name of the model that produced the reply, the
+            agent's ``model_name`` at the call.  The reply's tool calls
+            are that model's, also when one of them (``set_model``)
+            switches the run to another model before the others run.
     """
 
     text: str
@@ -61,3 +65,4 @@ class LLMReply:
     step: int = 0
     budget_used: float = 0.0
     total_tokens_used: int = 0
+    model: str = ""

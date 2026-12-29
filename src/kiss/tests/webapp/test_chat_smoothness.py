@@ -290,14 +290,16 @@ WATCH_LOADER_JS = """() => {
 }"""
 
 # Record, after every frame from now on, the box of the transcript and
-# where its reader is in it (`gap`: how far from its end).
+# where its reader is in it (`gap`: how far from its end).  ``clock``
+# is the frame's time on the clock that the page's animations run by.
 RECORD_COLUMN_JS = """() => {
   const output = document.querySelector('#output');
   const frames = window.__column = [];
   const see = () => {
     const box = output.getBoundingClientRect();
     frames.push({
-      t: performance.now(), top: box.top, bottom: box.bottom, scrollTop: output.scrollTop,
+      clock: document.timeline.currentTime,
+      top: box.top, bottom: box.bottom, scrollTop: output.scrollTop,
       gap: output.scrollHeight - output.clientHeight - output.scrollTop,
     });
   };
@@ -742,11 +744,14 @@ FRAME_WRITES = {
 # page drags a handle with that pointer alone).  Resolves, two frames
 # later, with how often the columns of the grid were written for them
 # and the equal share of the space available to Apps and
-# Recommendations before and after the burst.
+# Recommendations before and after the burst: the Apps have two
+# bodies, their tiles and the app that is open in the tiles' place, of
+# which the one on show has the section's room.
 BURST_JS = """([selector, xs]) => new Promise(resolve => {
   const handle = document.querySelector(selector);
   const share = () => {
-    const bodies = [...document.querySelectorAll('#meta-panel .meta-section-body')];
+    const bodies = [...document.querySelectorAll(
+      '#meta-panel .meta-section-body:not([hidden])')];
     const room = bodies.reduce((sum, body) => sum + body.getBoundingClientRect().height, 0);
     return `--meta-body-share: ${(room / bodies.length).toFixed(2)}px`;
   };
@@ -1878,10 +1883,23 @@ def test_the_time_line_of_a_message_being_written_is_out_of_the_way_of_its_text(
     assert raw["follow"]["gap_frames"] == 0
 
 
+# Have the page receive what a file holds, as its daemon sends it: the
+# file opens in the content pane.
+FILE_JS = """() => window.postMessage({
+  type: 'fileContent', path: '/ws/notes.md', name: 'notes.md', content: '# notes', version: 'v1',
+}, '*')"""
+
+
+@pytest.mark.parametrize("covered", [False, True])
 def test_the_step_that_ends_a_message_styles_the_line_of_the_message_not_its_text(
-    playwright: Any, page_url: str
+    playwright: Any, page_url: str, covered: bool
 ) -> None:
-    """No style update of the step that ends a long message styles what the message holds."""
+    """No style update of the step that ends a long message styles what the message holds.
+
+    Nor where a file fills the window over the chat, the side panel beside it (*covered*):
+    what lays that pane out and hides the panes' grips looks at the pane's siblings and no
+    further (a ``:has()`` on the panes' grid would style the page again at every step).
+    """
     scenarios = _harness("scenarios")
     session = _harness("session").Session(
         playwright, page_url, "desktop", storage=scenarios.FULL_TRANSCRIPT
@@ -1895,6 +1913,10 @@ def test_the_step_that_ends_a_message_styles_the_line_of_the_message_not_its_tex
         session.press("#send-btn")
         session.page.wait_for_function("() => window.__daemon.sent > 0")
         session.page.evaluate(STREAM_JS, LONG_MESSAGE)
+        if covered:
+            session.page.evaluate(FILE_JS)
+            session.page.click("#content-tab-bar > .kiss-expand-btn")
+            session.page.wait_for_selector("#content-pane.kiss-expanded", state="attached")
         session.wait(scenarios.SETTLE_MS)
         held = session.page.evaluate(WRITING_JS)
         session.browser.start_tracing(page=session.page, categories=["-*", "devtools.timeline"])
@@ -1902,17 +1924,27 @@ def test_the_step_that_ends_a_message_styles_the_line_of_the_message_not_its_tex
         session.wait(400)
         events = json.loads(session.browser.stop_tracing())["traceEvents"]
         still_written = session.page.evaluate(WRITING_JS)
+        beside = session.page.evaluate(
+            "() => document.querySelector('#meta-panel').getBoundingClientRect().left"
+            " - document.querySelector('#content-pane').getBoundingClientRect().right"
+        )
     finally:
         session.close()
 
+    # (An update that the end of the record cut in two has no count:
+    # the file's editor styles its cursor all the while.)
     styled = [
-        event["args"]["elementCount"] for event in events if event["name"] == "UpdateLayoutTree"
+        event["args"]["elementCount"]
+        for event in events
+        if event["name"] == "UpdateLayoutTree" and "elementCount" in event["args"]
     ]
     assert session.errors == []
     # The message held its table, and the step ended it.
     assert held > 4 * MESSAGE_ROWS and held > 2 * STYLED_AT_A_STEP
     assert still_written == 0
     assert styled and max(styled) <= STYLED_AT_A_STEP, (held, sorted(styled)[-5:])
+    # The side panel begins where the file ends, its handle between them.
+    assert (0 < beside <= 8) == covered, beside
 
 
 def test_a_row_put_before_the_rows_of_a_transcript_styles_its_neighbours_not_the_transcript(
@@ -2171,14 +2203,19 @@ def _push(frames: list[dict[str, Any]], edge: str) -> tuple[float, float]:
     """Return how far the *edge* of the transcript went over *frames*, and for how long it moved.
 
     The time runs from the last frame that showed the edge at rest to
-    the last frame that showed it somewhere else than the frame before.
+    the last frame that showed it somewhere else than the frame before,
+    by the clock of the page's animations (``clock``).  The frame at
+    rest lays the change out, and a busy machine takes long over it:
+    the time of day at which a recorder sees that frame is that much
+    later than the frame's own, and a move timed from there comes out
+    shorter than the page made it.
     """
     moved = [
         index for index in range(1, len(frames))
         if abs(frames[index][edge] - frames[index - 1][edge]) > 0.5
     ]
     travel = abs(frames[-1][edge] - frames[0][edge])
-    return travel, (frames[moved[-1]]["t"] - frames[moved[0] - 1]["t"] if moved else 0.0)
+    return travel, (frames[moved[-1]]["clock"] - frames[moved[0] - 1]["clock"] if moved else 0.0)
 
 
 @pytest.mark.parametrize("profile", ["desktop", "phone"])
@@ -2912,7 +2949,11 @@ def test_a_window_widened_into_the_desktop_layout_fades_its_side_panels_in(
 def test_a_file_that_fills_the_window_stays_whole_when_the_window_widens_into_the_desktop_layout(
     playwright: Any, page_url: str
 ) -> None:
-    """A panel that fills the window was there before the layout changed: no part of it fades in."""
+    """A panel that fills the window was there before the layout changed: no part of it fades in.
+
+    The side panel, a closed drawer of the narrow window, stands beside the file in the wide
+    one from the first frame on, and fades in there as it does among the panes.
+    """
     scenarios = _harness("scenarios")
     session = _harness("session").Session(playwright, page_url, "desktop")
     try:
@@ -2924,10 +2965,22 @@ def test_a_file_that_fills_the_window_stays_whole_when_the_window_widens_into_th
         # change in the frame after the press.
         session.page.wait_for_selector("#content-pane.kiss-expanded", state="attached")
         session.page.evaluate(RECORD_FILE_JS)
-        session.page.wait_for_function("() => window.__file.length > 0")
+        session.page.evaluate(RECORD_SIDE_PANELS_JS)
+        session.page.wait_for_function(
+            "() => window.__file.length > 0 && window.__panels.length > 0"
+        )
         session.resize(920, 900)
         session.wait(600)
+        # However slow the frames were, the record ends with the side panel at rest.
+        session.page.wait_for_function(
+            "() => { const last = window.__panels.at(-1);"
+            " return last.width === 920 && last.info.opacity === 1; }"
+        )
         frames = session.page.evaluate("() => window.__file")
+        panels = session.page.evaluate("() => window.__panels")
+        file_right = session.page.evaluate(
+            "() => document.querySelector('#content-pane').getBoundingClientRect().right"
+        )
     finally:
         session.close()
 
@@ -2935,6 +2988,11 @@ def test_a_file_that_fills_the_window_stays_whole_when_the_window_widens_into_th
     assert {frame["width"] for frame in frames} == {880, 920}
     changed = [frame for frame in frames if not frame["fills"] or frame["opacities"] != [1, 1]]
     assert changed == [], changed[:3]
+    beside = [frame["info"] for frame in panels if frame["width"] == 920]
+    assert {(panel["left"], panel["right"]) for panel in beside} == {(beside[0]["left"], 920)}
+    assert 0 < file_right <= beside[0]["left"], (file_right, beside[0])
+    opacities = [panel["opacity"] for panel in beside]
+    assert opacities == sorted(opacities) and (opacities[0], opacities[-1]) == (0, 1), opacities
 
 
 # Where the composer stands: whether it is folded away, whether it is
@@ -2952,6 +3010,21 @@ COMPOSER_JS = """() => {
 
 # The page folds the composer when the daemon says that the task runs.
 FOLDED_JS = "() => document.querySelector('#input-area').classList.contains('drawer-collapsed')"
+
+# Note in `__folded`, after every frame from now on that finds the
+# composer folded away, how it stands (COMPOSER_JS), up to the first
+# frame that no longer sees it leaving.  It is seen leaving for the
+# time of the page's slow changes, which a busy machine lets pass
+# before a test asks the page how the composer stands.
+NOTE_THE_FOLD_JS = """() => {
+  const composer = """ + COMPOSER_JS + """;
+  const folded = window.__folded = [];
+  const see = () => {
+    const seen = composer();
+    if (seen.folded && (!folded.length || folded.at(-1).leaving)) folded.push(seen);
+  };
+  (""" + EVERY_FRAME_JS + """)(see);
+}"""
 
 
 @pytest.mark.parametrize("motion", ["no-preference", "reduce"])
@@ -2971,6 +3044,7 @@ def test_the_composer_of_a_phone_leaves_and_comes_back_in_steps(
         _bring_composer(session)
         session.begin()
         session.page.evaluate(RECORD_COLUMN_JS)
+        session.page.evaluate(NOTE_THE_FOLD_JS)
         before = session.page.evaluate(COMPOSER_JS)
         session.phase("type the task", moves=scenarios.COMPOSER)
         session.press("#task-input")
@@ -2980,10 +3054,10 @@ def test_the_composer_of_a_phone_leaves_and_comes_back_in_steps(
         typed = session.page.evaluate("() => window.__column.length")
         session.press("#send-btn")
         session.page.wait_for_function(FOLDED_JS)
-        leaving = session.page.evaluate(COMPOSER_JS)
         session.page.wait_for_function("() => window.__daemon.sent > 0")
         session.wait(700)
         gone = session.page.evaluate(COMPOSER_JS)
+        folded = session.page.evaluate("() => window.__folded")
         sent = session.page.evaluate("() => window.__column.length")
         session.phase("stream")
         session.daemon("release", 0)
@@ -3013,11 +3087,15 @@ def test_the_composer_of_a_phone_leaves_and_comes_back_in_steps(
             assert len([step for step in steps if step > 0.5]) == 1, (travel, lasted, steps)
         else:
             assert lasted >= FOLLOWABLE_MS, (travel, lasted)
+    # How the composer stood from the frame that found it folded away
+    # on, one way after the other.
+    stood = [seen for index, seen in enumerate(folded) if seen not in folded[:index]]
     if motion == "reduce":
-        assert leaving == gone
+        assert stood == [gone]
     else:
-        # The composer is seen leaving as it was, text field and all.
-        assert leaving == {**before, "folded": True, "leaving": True}
+        # The composer is seen leaving as it was, text field and all,
+        # until it is gone.
+        assert stood == [{**before, "folded": True, "leaving": True}, gone]
         assert run["numbers"]["jumps"] == 0, run["jumps"]
         # The browser counts little of the composer's way back as a
         # shift of the page: the composer is drawn lower on its way,
@@ -3038,7 +3116,6 @@ RECORD_COMPOSER_JS = """() => {
     pane.getClientRects().length ? pane.getBoundingClientRect().bottom : null;
   const see = () => {
     frames.push({
-      t: performance.now(),
       clock: document.timeline.currentTime,
       height: document.querySelector('#input-container').getBoundingClientRect().height,
       pane: bottom(output) ?? bottom(document.querySelector('#content-tab-area')),
@@ -3136,7 +3213,8 @@ def test_a_composer_that_keeps_its_buttons_loses_and_gets_its_text_field_in_step
                 assert len(moved) == 1, (edge, steps)
             else:
                 # It gets there in steps the eye can follow, all one way.
-                lasted = part[moved[-1] + 1]["t"] - part[moved[0]]["t"]
+                # They are timed as a push is (``_push``).
+                lasted = clocks[moved[-1] + 1] - clocks[moved[0]]
                 assert lasted >= FOLLOWABLE_MS, (edge, lasted, steps)
                 assert _hops([frame[edge] for frame in part], clocks=clocks) == [], edge
                 assert min(steps) > -0.5, (edge, steps)

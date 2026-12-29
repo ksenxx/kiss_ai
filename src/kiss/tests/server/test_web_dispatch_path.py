@@ -36,11 +36,12 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, skipUnless
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.core import config as config_module
+from kiss.core import singularity
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.config import kiss_home
 from kiss.core.models.model_info import get_available_models
@@ -258,6 +259,31 @@ class TestDispatchPath(IsolatedAsyncioTestCase):
             if path.is_file() and wanted(path.read_text()):
                 return
             await asyncio.sleep(0.05)
+
+    @skipUnless(singularity.installed(), "a release has no private package to lose")
+    async def test_run_update_keeps_the_private_package(self) -> None:
+        """Without a clone the update is the public release, which would delete the package.
+
+        It is neither offered nor run, and tasks are admitted again.
+        """
+        self.enterContext(environ(KISS_UPDATE_BOOTSTRAP_URL=""))
+        self.server._latest_version = "2099.1.1"
+        reader, writer = await self._connect()
+        await self.server._broadcast_update_available()
+        offer, _ = await self._drain_until(reader, "update_available")
+        self.assertFalse(offer["available"])
+        await self._send(writer, {"type": "runUpdate"})
+        error, seen = await self._drain_until(reader, "error")
+        self.assertEqual(error["text"], web_server.ENTERPRISE_UPDATE_REFUSED)
+        self.assertNotIn("notice", [event.get("type") for event in seen])
+        self.assertFalse(self.server._agent_server._update_installing)
+        self.assertFalse(self.server._update_log_path.exists())
+        # A clone to install from is the machine's own choice: its update is offered.
+        self.install_root.mkdir()
+        (self.install_root / "install.sh").touch()
+        await self.server._broadcast_update_available()
+        offer, _ = await self._drain_until(reader, "update_available")
+        self.assertTrue(offer["available"])
 
     async def test_run_update_missing_script_runs_curl_bootstrap(
         self,

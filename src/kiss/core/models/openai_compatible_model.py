@@ -43,6 +43,7 @@ from kiss.core.models.model import (
     _build_text_based_tools_prompt,
     _chat_tool_call_entry,
     _get_attr_or_key,
+    _HelperLedger,
     _parse_text_based_tool_calls,
     accepted_request_params,
     checked_nonempty,
@@ -1148,8 +1149,21 @@ class OpenAICompatibleBase(Model):
     :class:`~kiss.core.models.openai_compatible_model2.OpenAICompatibleModel2`
     (Responses) route the same model names to the same vendors, so the
     DeepSeek-R1 / OpenRouter-Anthropic detection and the OpenRouter
-    prompt-cache request marker live here once.
+    prompt-cache request marker live here once, as does the bill of an
+    OpenRouter stream that ended before it reported usage.
     """
+
+    #: The generation whose stream has reported no usage yet, as the
+    #: arguments of :meth:`_credit_generation_record`: its id, the helper
+    #: record of its conversation and the endpoint, key and model it ran
+    #: on (:meth:`_note_open_generation`, called by each transport's
+    #: stream loop); see :meth:`_bill_open_generation`.
+    _open_generation: tuple[str, _HelperLedger, str, str, str] | None = None
+
+    #: Seconds waited before each request for OpenRouter's record of a
+    #: generation whose stream ended early: the record of a stream the
+    #: client left appeared 1 to 16 s later (probes of 2026-12-27).
+    generation_record_waits: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 32.0)
 
     def __init__(
         self,
@@ -1417,6 +1431,8 @@ class OpenAICompatibleBase(Model):
             KeyboardInterrupt: The user pressed Stop during the request.
             TimeoutError: No reply arrived by the request's deadline.
         """
+        # A stream cut before this request and never drained is billed now.
+        self._bill_open_generation()
         # OpenAI answers ``stream_options`` without ``stream`` with HTTP 400.
         kwargs.pop("stream_options", None)
         seconds = self._request_deadline(kwargs)
@@ -2059,6 +2075,140 @@ class OpenAICompatibleBase(Model):
         extra_body["cache_control"] = {"type": "ephemeral"}
         kwargs["extra_body"] = extra_body
 
+    def take_partial_usage_response(self) -> Any:
+        """Return (and consume) usage for a generation that raised, if known.
+
+        As the base method, and a stream that ended before it reported
+        usage is billed from OpenRouter's record of it
+        (:meth:`_bill_open_generation`): that bill reaches the agent as
+        helper usage, not through the response returned here.
+
+        Returns:
+            A response object carrying the reported usage, or ``None``.
+        """
+        self._bill_open_generation()
+        return super().take_partial_usage_response()
+
+    def _note_open_generation(self, generation: str) -> None:
+        """Remember *generation* as the stream that has reported no usage yet.
+
+        Kept with what the stream ran on, for this adapter may belong to
+        another conversation or be bound to another endpoint by the time
+        the stream is billed.  Nothing is kept for a model OpenRouter
+        does not serve (as :meth:`extract_cost_from_response` tells).
+
+        Args:
+            generation: The id the stream's events carry; ``""`` once the
+                stream reported its usage, which is then its bill.
+        """
+        self._open_generation = None
+        if generation and (
+            self.model_name.startswith("openrouter/") or self._base_url_is_openrouter()
+        ):
+            url = f"{(self.base_url or '').rstrip('/')}/generation"
+            self._open_generation = (
+                generation,
+                self._helper_ledger,
+                url,
+                self.api_key or "",
+                self.model_name,
+            )
+
+    def _bill_open_generation(self) -> None:
+        """Have a stream that ended before it reported usage billed from OpenRouter's record.
+
+        OpenRouter bills a generation whose stream the client left (a
+        Stop, a stall, a lost connection) for the whole prompt and the
+        output made until then, and the usage that would say so (the
+        usage chunk of Chat Completions, ``response.completed`` of
+        Responses) never comes: a stream left after its first chunk cost
+        its 3,528 prompt tokens (probes of 2026-12-27).  The record,
+        https://openrouter.ai/docs/api-reference/get-a-generation, appears
+        seconds after the stream ends, so a thread of its own fetches it
+        (:meth:`_credit_generation_record`) and neither a Stop nor the
+        next attempt waits for it.  Nothing is done for a stream that
+        reported usage, which is its bill.  A stream nobody asked about
+        (no caller drained its usage) is billed when the next request
+        starts, to its own conversation.
+        """
+        opened, self._open_generation = self._open_generation, None
+        if opened is None:
+            return
+        threading.Thread(
+            target=self._credit_generation_record,
+            args=opened,
+            name="openrouter-generation-record",
+            daemon=True,
+        ).start()
+
+    def _credit_generation_record(
+        self, generation: str, ledger: _HelperLedger, url: str, api_key: str, model: str
+    ) -> None:
+        """Credit what OpenRouter billed for *generation* to *ledger* as helper usage.
+
+        The record is asked for after each of :attr:`generation_record_waits`
+        until it is there: it does not exist yet (404) right after the
+        stream ends.  Its ``total_cost`` is billed as a reply's
+        ``usage.cost`` is (:func:`~kiss.core.models.model.openrouter_reported_cost`),
+        with the provider's token counts, under *model* and the
+        generation's id, so the agent adds it to the run's totals once
+        (``KISSAgent._bill_helper_usage``) or, when the run has ended,
+        charges it late.  A record that never comes, that the endpoint
+        refuses or that is no record of this generation (another id, no
+        cost, a count that is no number or is negative) is logged and
+        billed to none.
+
+        Args:
+            generation: The id the stream's events carried.
+            ledger: The helper record of the conversation the stream
+                belonged to.
+            url: The generation endpoint beside the one the stream ran on.
+            api_key: The key the stream was sent with.
+            model: The model the stream ran on.
+        """
+        headers = {"Authorization": f"Bearer {api_key}"}
+        for wait in self.generation_record_waits:
+            time.sleep(wait)
+            try:
+                reply = httpx2.get(url, params={"id": generation}, headers=headers, timeout=10.0)
+            except httpx2.HTTPError:
+                continue
+            if reply.status_code == 404 or reply.status_code >= 429:
+                continue
+            if reply.status_code != 200:
+                break
+            try:
+                record = reply.json()["data"]
+                counts = [
+                    record.get(count) or 0
+                    for count in ("native_tokens_prompt", "native_tokens_completion")
+                ]
+                cost = openrouter_reported_cost(
+                    {
+                        "usage": {
+                            "cost": record.get("total_cost"),
+                            "is_byok": record.get("is_byok"),
+                            "cost_details": {
+                                "upstream_inference_cost": record.get("upstream_inference_cost")
+                            },
+                        }
+                    }
+                )
+            except (ValueError, LookupError, TypeError, AttributeError):
+                break
+            if (
+                cost is None
+                or not all(type(count) in (int, float) and count >= 0 for count in counts)
+                or record.get("id", generation) != generation
+            ):
+                break
+            self._credit_helper_usage(cost, int(sum(counts)), generation, model, ledger)
+            return
+        logger.warning(
+            "No record of OpenRouter generation %s: a stream that ended early is not billed",
+            user_context.log_value(generation),
+        )
+
 
 class OpenAICompatibleModel(OpenAICompatibleBase):
     """A model that uses an OpenAI-compatible API with a custom base URL.
@@ -2535,6 +2685,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         # there is the one the endpoint gets.
         extra_body = kwargs.get("extra_body")
         sent = {**kwargs, **extra_body} if isinstance(extra_body, Mapping) else kwargs
+        self._bill_open_generation()
         content, tool_calls_accum, response, finish_choice = self._stream_request(
             create,
             kwargs,
@@ -2547,6 +2698,8 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         # Billed: kept for ``take_partial_usage_response`` until the public
         # generation method hands the response to its caller.
         self._rejected_response = response
+        # A complete answer whose usage chunk was lost with the connection.
+        self._bill_open_generation()
         return content, tool_calls_accum, response, finish_choice
 
     def _consume_chat_stream(
@@ -2634,6 +2787,10 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
                     )
                     break
                 last_chunk = chunk
+                if response is None and self._open_generation is None:
+                    # No usage yet: should the stream end here, its bill is
+                    # the provider's record of this generation.
+                    self._note_open_generation(getattr(chunk, "id", None) or "")
                 progressed = chunk.usage is not None and (
                     response is None or chunk.usage != response.usage
                 )
@@ -2656,6 +2813,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
                     # the usage on a chunk that also carries content
                     # and a callback may raise (Stop) on it.
                     response = self._rejected_response = chunk
+                    self._note_open_generation("")
                 delta = None
                 choice = _first_alternative(chunk.choices)
                 if choice is not None:
@@ -3224,6 +3382,10 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         delegate.client = self.client
         delegate._client_inputs = self._client_inputs
         delegate.reset_conversation()
+        # ONE record of helper spend, the one the agent reads: what a cut
+        # stream of the delegate cost (``_bill_open_generation``) is this
+        # model's spend.
+        delegate._helper_ledger = self._helper_ledger
         input_items = self._chat_conversation_to_responses_input()
         delegate.conversation = list(input_items)
 

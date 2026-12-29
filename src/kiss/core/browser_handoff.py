@@ -36,6 +36,10 @@ code).  :func:`open_for_user` tries, in order:
    only from a browser on another device: a link in the chat opens
    there, where they are signed in, and steps 2 and 3 are skipped.
 
+Code that calls a connector's sign-in tool with nobody there to sign in
+(a sync in the background) runs it under :func:`no_pages`: every page
+is then step 4's, opened nowhere.
+
 :func:`open_in_default_browser` honours ``$BROWSER`` (the ``webbrowser``
 module convention: a command, with an optional ``%s`` placeholder for
 the URL) and otherwise uses the platform opener (``open`` on macOS,
@@ -53,13 +57,15 @@ program.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -148,6 +154,33 @@ _user_browser_opener: Callable[[str], Opened] | None = None
 # Registered by the kiss-web daemon: gives up a loopback port the daemon
 # listens on itself, for a sign-in's redirect listener to bind it.
 _loopback_port_releaser: Callable[[int], None] | None = None
+# Whether the calling context opens no page for the user (no_pages()).
+_no_pages: contextvars.ContextVar[bool] = contextvars.ContextVar("kiss_no_pages", default=False)
+
+
+@contextmanager
+def no_pages() -> Iterator[None]:
+    """Open no page for the user from the calling context until the block ends.
+
+    For code that calls a connector's sign-in tool where nobody is there
+    to sign in: a sync that stores, in the background, the sign-ins made
+    elsewhere, or a form of another server.  A tool that starts a
+    sign-in of its own there (a consent page, a code to scan) has it
+    cancelled by that caller at once, so its page would be opened for
+    nobody, on every round of the sync.  Inside the block
+    :func:`open_for_user` answers :data:`NOT_OPENED` without opening or
+    recording the page: the same page is opened as usual for whoever
+    signs in next.
+
+    The block covers the calling context: the calling thread, and what
+    runs with a copy of its context (an ``asyncio`` task; a thread, where
+    Python hands threads their starter's context).
+    """
+    token = _no_pages.set(True)
+    try:
+        yield
+    finally:
+        _no_pages.reset(token)
 
 
 def set_user_browser_opener(opener: Callable[[str], Opened] | None) -> None:
@@ -791,6 +824,8 @@ def open_for_user(url: str) -> str:
     the Chrome the extension reaches and this machine's default browser
     are the owner's, and the Browser tab is streamed to every surface,
     so the page is the guest's to open and the caller relays its URL.
+    Neither is a page that is asked for inside :func:`no_pages`, where
+    nobody is there to sign in.
 
     Args:
         url: An ``http(s)://`` sign-in page or a ``file://`` page this
@@ -808,7 +843,7 @@ def open_for_user(url: str) -> str:
         another caller is shared, and the surface reported is the one
         that launch used.
     """
-    if not _allowed(url) or user_context.current() is not None:
+    if not _allowed(url) or _no_pages.get() or user_context.current() is not None:
         return NOT_OPENED
     return _open_on(url, _launch_for_user)
 

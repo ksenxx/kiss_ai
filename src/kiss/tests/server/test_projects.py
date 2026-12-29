@@ -57,7 +57,7 @@ from kiss.server.commands import _PROJECTS_PUBLISH_LOCK
 from kiss.server.server import AgentServer
 from kiss.server.task_runner import inject_keyboard_interrupt
 from kiss.server.web_server import WebPrinter
-from kiss.tests.conftest import source_pinned_env, wait_for
+from kiss.tests.conftest import join_orphan_sweeps, source_pinned_env, wait_for
 from kiss.tests.core.models.anthropic_sse_harness import ScriptedAnthropicServer
 from kiss.tests.persistence_helpers import keep_leftover_worker, retire_when_drained
 from kiss.tests.server.conftest import (
@@ -629,9 +629,16 @@ def test_a_save_the_database_fails_is_answered_with_the_failure() -> None:
     The form of a new project is locked until its create is answered.
     The table is renamed away over a connection of its own, as in a
     ``history.db`` put back from a copy that predates projects.
+
+    The server's start-up threads (the orphan sweep, the machine
+    back-fill) are over before that.  Each opens connections of its
+    own, and a connection that is opened makes the tables it does not
+    find: one opened while the table was away made an empty
+    ``projects``, and the name was taken when the table came back.
     """
     server, events = make_capturing_server()
     project_id = th._save_project("", "Paper", "", {})
+    join_orphan_sweeps()
     con = sqlite3.connect(th._DB_PATH)
     con.execute("ALTER TABLE projects RENAME TO projects_away")
     con.commit()

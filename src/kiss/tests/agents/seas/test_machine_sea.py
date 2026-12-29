@@ -112,16 +112,26 @@ def _scripted_pong(
     return [{"type": "pong", "generation": cmd["generation"], **fields}]
 
 
+OWN_TOOLS = {
+    "machine_add", "machine_remove", "machine_list",
+    "machine_bootstrap_ssh", "machine_bootstrap_daemon", "machine_setup_tunnel",
+}
+"""The tools the SEA adds: the registry's three and one per obstacle of an add over ssh."""
+
+
 def test_sea_methods_follow_the_contract() -> None:
-    """A worker with no built-in tools, the three registry tools, a $1 budget."""
+    """A worker whose one built-in tool asks the user, its own six tools, a $3 budget."""
     agent = MachineSea()
     assert_worker_contract(
-        sea, agent, {"tool_profile": "none", "locked": ["tool_profile"], "max_budget": 1.0}
+        sea, agent, {"tool_profile": "user", "locked": ["tool_profile"], "max_budget": 3.0}
     )
     assert agent.system_prompt("ASSEMBLED") == sea.SYSTEM_PROMPT
-    registry_tools = [sea.machine_add, sea.machine_remove, sea.machine_list]
-    assert agent.tools([]) == registry_tools
-    assert agent.tools([print]) == [print, *registry_tools]
+    own_tools = [
+        sea.machine_add, sea.machine_remove, sea.machine_list,
+        sea.machine_bootstrap_ssh, sea.machine_bootstrap_daemon, sea.machine_setup_tunnel,
+    ]
+    assert agent.tools([]) == own_tools
+    assert agent.tools([print]) == [print, *own_tools]
     assert "/machine add user@host" in agent.description()
     assert "/machine add <name> <https://url> <password>" in agent.description()
     assert "rename" not in agent.description()
@@ -203,6 +213,8 @@ def test_a_machine_that_is_added_and_cannot_be_dialled_is_not_called_unregistere
     monkeypatch.setenv(mach.SSH_CONFIG_ENV, str(server.config))
     try:
         added = sea.machine_add("far", server.login)
+        listed = sea.machine_list()
+        tunnel = sea.machine_setup_tunnel(server.login)
         removed = sea.machine_remove("far")
     finally:
         server.stop()
@@ -210,6 +222,13 @@ def test_a_machine_that_is_added_and_cannot_be_dialled_is_not_called_unregistere
     url = f"https://{addresses[0]}:{remote.port}"
     assert added.startswith(
         f"far is added, but its daemon answered the enrolment and cannot be dialled at {url} ("
+    )
+    # It is registered without an address: the list shows its login alone.
+    assert f"\nfar  ssh {server.login}  key " in listed
+    # The tool for that obstacle asks the daemon over the same login: this one has no tunnel.
+    assert tunnel == (
+        f"Nothing was changed: the daemon of {server.login} (mode cloudflare, signed in as "
+        "nobody) says: This server runs without a tunnel."
     )
     assert re.fullmatch(
         r"Removed machine 'far' from this machine only\. It could not be told \(.+\), so it "
@@ -279,7 +298,7 @@ def test_list_asks_each_machine_for_the_owner_of_this_one(tmp_path: Path) -> Non
 def test_agent_lists_the_machines_and_finishes_with_the_text(
     remote: RemoteDaemon, tmp_path: Path,
 ) -> None:
-    """With the SEA's configuration the model gets only finish and the registry tools."""
+    """With the SEA's configuration the model gets finish, the question and the SEA's tools."""
     mach.add_and_introduce("box", remote.url, "pw")
     listed = (
         f"{_own_line()}\n"
@@ -299,9 +318,7 @@ def test_agent_lists_the_machines_and_finishes_with_the_text(
     assert len(agentic) == 2
     for request in agentic:
         names = tool_names(request)
-        assert names == {
-            "finish", "machine_add", "machine_remove", "machine_list",
-        }, names
+        assert names == {"finish", "ask_user_question", *OWN_TOOLS}, names  # no ``talk``
         system = system_message(request)
         assert system.startswith(sea.SYSTEM_PROMPT)
     results = tool_results(agentic[1])

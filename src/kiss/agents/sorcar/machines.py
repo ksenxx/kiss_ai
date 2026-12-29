@@ -52,7 +52,10 @@ The machines form a mesh: a new machine is given the cards of the ones
 registered before it, and each of those is told the new machine's card
 over its link (:func:`_meet`; a machine that cannot be reached or has
 no address is told after the next handshake with it,
-:func:`queued_introductions`).  The registry holds
+:func:`queued_introductions`).  A new machine that has machines of its
+own brings them along: they are added here, and each of them and each
+machine registered here is owed the other's card (:func:`_join`).  The
+registry holds
 :data:`MAX_MACHINES` machines at most, and a machine that another one
 introduces gets no name that means this machine (:func:`_free_name`).
 :func:`remove_and_tell` ends one pair only: the machine is asked to
@@ -226,6 +229,16 @@ KEY_MAX_CHARS = 1 << 14
 URL_MAX_CHARS = 2048
 """The most characters a card's ``name`` or ``url`` may have."""
 
+AT_MAX_CHARS = 20
+"""The most digits a card's ``at`` may have (the nanoseconds since 1970 take 19)."""
+
+SIG_MAX_CHARS = 1 << 14
+"""The most characters a card's ``sig`` may have (a signature is a few thousand bytes)."""
+
+CARD_CONTEXT = b"kiss-machine-card|v1"
+"""What a machine's signature of its own card is for (:func:`own_card`), as
+:func:`kiss.core.pqc.sign` is told."""
+
 MAX_CARDS = 1000
 """The most machines one enrolment request or one introduction may name."""
 
@@ -279,6 +292,15 @@ class Machine:
             (:mod:`kiss.agents.sorcar.machine_channel`).  Empty only
             for an entry an older version wrote, which enrols at its
             first use (:meth:`MachineLink._with_key`).
+        at: When the machine last told this one where it is dialled,
+            by its own clock: the ``at`` of the newest card of its own
+            that was taken here (:func:`own_card`).  Empty when it
+            never said.  Not part of what makes two entries equal.
+        sig: The machine's signature of *at* and *url*, when it signed
+            the card that named them: the cards this machine gives of
+            it carry the signature on (:func:`card_of`).  Empty for an
+            address it did not sign, as one with a pinned certificate.
+            Not part of what makes two entries equal.
     """
 
     name: str
@@ -286,6 +308,8 @@ class Machine:
     password: str = ""
     ssh: str = ""
     key: str = ""
+    at: str = field(default="", compare=False)
+    sig: str = field(default="", compare=False)
 
     def address(self) -> str:
         """Return the address the user registered (``ssh user@host`` or the URL)."""
@@ -409,6 +433,7 @@ def _machines(registry: dict[str, Any]) -> list[Machine]:
             # the password it enrols with.
             password="" if key else str(item.get("password", "")),
             ssh=str(item.get("ssh", "")), key=key,
+            at=str(item.get("at", "")), sig=str(item.get("sig", "")),
         ))
     return machines
 
@@ -646,7 +671,10 @@ def _entry(machine: Machine) -> dict[str, str]:
     No password beside a key: only an entry that has yet to enrol keeps
     the one an older version stored.
     """
-    fields = {"url": machine.url, "ssh": machine.ssh, "key": machine.key}
+    fields = {
+        "url": machine.url, "ssh": machine.ssh, "key": machine.key,
+        "at": machine.at, "sig": machine.sig,
+    }
     if not machine.key:
         fields["password"] = machine.password
     return {"name": machine.name, **{name: value for name, value in fields.items() if value}}
@@ -1000,17 +1028,67 @@ def own_card() -> dict[str, str]:
     machine that takes the card can be linked from here, and cannot
     dial back.
 
+    ``at`` says when the card was made, by this machine's clock (the
+    nanoseconds since 1970, as text): of two things that a machine
+    said of its address, the later one holds.  A card that names the
+    tunnel URL is signed as well (``sig``: this machine's key over
+    what :func:`_signed_part` returns), so a machine that passes the
+    card on proves where this one said it is dialled, and a machine
+    that holds an older address takes the new one from it
+    (:func:`register_cards`).  The direct URL is not signed.  It is
+    this machine's own idea of its address, that of an interface,
+    which a machine on another network may not reach: one that
+    dialled this machine at another address keeps that address,
+    whatever a third machine passes on.
+
     Raises:
-        MachineError: This machine has no usable key (:func:`own_key`).
+        MachineError: This machine has no usable key (:func:`own_key`),
+            or its tunnel URL is no address (:func:`normalize_url`).
     """
     address = own_address()
+    key = own_key()
     card = {
-        "name": local_machine_name(), "url": address["tunnel"] or address["direct"],
-        "key": machine_channel.encoded(own_key().public),
+        "name": local_machine_name(), "url": address["direct"],
+        "key": machine_channel.encoded(key.public), "at": str(time.time_ns()),
     }
-    if not address["tunnel"] and address["cert"]:
+    if address["tunnel"]:
+        # Spelled the way every machine registers it: the text that is signed.
+        card["url"] = normalize_url(address["tunnel"])
+        signature = pqc.sign(key, _signed_part(card["at"], card["url"]), CARD_CONTEXT)
+        card["sig"] = machine_channel.encoded(signature)
+    elif address["cert"]:
         card["cert"] = address["cert"]
     return card
+
+
+def _signed_part(at: str, url: str) -> bytes:
+    """Return the bytes a machine signs of its card: when it made it and its URL.
+
+    Not the name: each machine that registers another one names it
+    itself.  No certificate: a card with one is not signed
+    (:func:`own_card`), nor taken as signed (:func:`checked_card`).
+    """
+    return json.dumps([at, url]).encode("utf-8")
+
+
+def _signed_by(key: bytes, card: Mapping[str, str]) -> bool:
+    """Whether the machine with the public *key* signed what *card* says of its address.
+
+    Its ``sig`` over its ``at`` and ``url`` (:func:`own_card`).
+    """
+    try:
+        signature = machine_channel.decoded(card["sig"])
+    except machine_channel.ChannelError:  # no signature: none given, or no base64 text
+        return False
+    try:
+        return pqc.verify(key, _signed_part(card["at"], card["url"]), signature, CARD_CONTEXT)
+    except pqc.Unavailable:  # pragma: no cover - not with the cryptography this project pins
+        return False
+
+
+def _made(at: str) -> int:
+    """Return when the card with the ``at`` *at* was made; 0 for one that does not say."""
+    return int(at) if at.isascii() and at.isdigit() else 0
 
 
 def card_of(machine: Machine) -> dict[str, str]:
@@ -1018,16 +1096,26 @@ def card_of(machine: Machine) -> dict[str, str]:
 
     Its name, URL and key as registered here, and as ``cert`` the
     certificate pinned for it, when one is: what another machine needs
-    to dial it the way this one does.
+    to dial it the way this one does.  Where the machine signed that
+    address, its ``at`` and ``sig`` as well (:func:`own_card`): the
+    machine that takes the card sees that the machine itself said so.
     """
     return _card(machine, _pin_of(machine))
 
 
 def _card(machine: Machine, pin: str) -> dict[str, str]:
-    """Return the card of *machine* with the certificate *pin* (:func:`card_of`); empty: none."""
+    """Return the card of *machine* with the certificate *pin* (:func:`card_of`); empty: none.
+
+    A machine signs an address that has no certificate
+    (:func:`own_card`).  With a *pin* the card is not what it signed
+    (the pin of its name is read now, and *machine* may have been
+    read before the address changed), and carries no signature.
+    """
     card = {"name": machine.name, "url": machine.url, "key": machine.key}
     if pin:
         card["cert"] = pin
+    elif machine.sig:
+        card["at"], card["sig"] = machine.at, machine.sig
     return card
 
 
@@ -1040,27 +1128,41 @@ def _pin_of(machine: Machine) -> str:
 
 
 def checked_card(card: object) -> dict[str, str]:
-    """Return *card* as a card with every field checked: ``name``, ``url``, ``key``, ``cert``.
+    """Return *card* as a card with every field checked.
 
-    The name is made a valid machine name, the URL normalised
+    ``name``, ``url``, ``key``, ``cert``, ``at`` and ``sig``.  The
+    name is made a valid machine name, the URL normalised
     (:func:`normalize_url`; it may be empty) and the key spelled the
     one way keys are compared in; ``cert`` is empty or a PEM
-    certificate the TLS library loads.
+    certificate the TLS library loads.  ``at`` is empty or the digits
+    that say when the machine made the card, and ``sig`` is kept only
+    where the card has no certificate and the machine of its key
+    signed the address with it (:func:`own_card`): a card that names
+    another URL than the machine signed, or a certificate, comes
+    back unsigned.
 
     Raises:
         MachineError: *card* is no object, a field of it is no text or
-            too long, or it has no usable key, URL or certificate.
+            too long, or it has no usable key, URL, certificate or
+            ``at``.
     """
     if not isinstance(card, dict):
         raise MachineError("a machine's card is not an object")
-    name, url, key, cert = (card.get(part, "") for part in ("name", "url", "key", "cert"))
+    name, url, key, cert, at, sig = (
+        card.get(part, "") for part in ("name", "url", "key", "cert", "at", "sig")
+    )
     if not (
-        isinstance(name, str) and isinstance(url, str)
-        and isinstance(key, str) and isinstance(cert, str)
+        isinstance(name, str) and isinstance(url, str) and isinstance(key, str)
+        and isinstance(cert, str) and isinstance(at, str) and isinstance(sig, str)
     ):
         raise MachineError("a machine's card holds something that is not text")
-    if len(name) > URL_MAX_CHARS or len(url) > URL_MAX_CHARS or len(cert) > CERT_MAX_BYTES:
+    if (
+        len(name) > URL_MAX_CHARS or len(url) > URL_MAX_CHARS or len(cert) > CERT_MAX_BYTES
+        or len(at) > AT_MAX_CHARS or len(sig) > SIG_MAX_CHARS
+    ):
         raise MachineError("a field of a machine's card is too long")
+    if at and not (at.isascii() and at.isdigit()):
+        raise MachineError("a machine's card does not say in digits when it was made")
     try:
         raw = machine_channel.decoded(key) if len(key) <= KEY_MAX_CHARS else b""
     except machine_channel.ChannelError:
@@ -1072,10 +1174,14 @@ def checked_card(card: object) -> dict[str, str]:
             ssl.create_default_context(cadata=cert)
         except (ssl.SSLError, ValueError) as exc:
             raise MachineError(f"a machine's card has no usable certificate: {exc}") from exc
-    return {
+    checked = {
         "name": _usable_name(name), "url": normalize_url(url) if url else "",
-        "key": machine_channel.encoded(raw), "cert": cert,
+        "key": machine_channel.encoded(raw), "cert": cert, "at": at, "sig": sig,
     }
+    # A machine signs an address that has no certificate (:func:`own_card`).
+    if cert or not (checked["url"] and _signed_by(raw, checked)):
+        checked["sig"] = ""
+    return checked
 
 
 def _usable_name(name: str) -> str:
@@ -1289,11 +1395,7 @@ def _replace(
     card = _card(machine, _pin_of(machine) if pem is None else pem)
     owed = {other.key: [card] for other in others}
     owed[machine.key] = [card_of(other) for other in others if other.key not in told]
-    for key, cards in owed.items():
-        # A card takes the place of one of the same key that is queued already.
-        named = {new["key"] for new in cards}
-        waiting = [old for old in queued.get(key, []) if old.get("key") not in named]
-        queued[key] = [*waiting, *cards]
+    _owe(queued, owed)
     _put(registry, machine, pem, queued, enrolling)
     for gone in same:
         # The registry names *machine* now: a pin that cannot go is left
@@ -1303,7 +1405,22 @@ def _replace(
     return registry
 
 
-def register_cards(cards: Iterable[object], sender: object = None) -> list[str]:
+def _owe(
+    queued: dict[str, list[dict[str, Any]]], owed: Mapping[str, list[dict[str, str]]],
+) -> None:
+    """Queue, in *queued*, the cards *owed* to each machine, by the machine's key.
+
+    A card takes the place of one of the same key that is queued already.
+    """
+    for key, cards in owed.items():
+        named = {new["key"] for new in cards}
+        waiting = [old for old in queued.get(key, []) if old.get("key") not in named]
+        queued[key] = [*waiting, *cards]
+
+
+def register_cards(
+    cards: Iterable[object], sender: object = None, tell: Iterable[str] = (),
+) -> list[str]:
     """Register the machines of *cards* that are not registered here; return the names they got.
 
     A machine is its key: a card whose key is registered already is
@@ -1312,21 +1429,44 @@ def register_cards(cards: Iterable[object], sender: object = None) -> list[str]:
     of it (``name-2``) when another machine has that name or the name
     means this machine (:func:`_free_name`).  A machine that is known
     and has no address takes the one of its card: it gave none when
-    it enrolled here.  An address that is registered is replaced by
-    the machine's own card alone (*sender*).  Every card is checked
-    before any is registered, and none is registered when the
-    registry has no room for all the new ones (:data:`MAX_MACHINES`).
+    it enrolled here, or did not answer at the one it gave
+    (:func:`add_and_introduce`).  An address that is registered is
+    replaced by the machine's own word alone: its own card
+    (*sender*), or a card that it signed (:func:`own_card`) after
+    the last thing it said of its address that was taken here
+    (:attr:`Machine.at`), whoever passes that card on.  So a machine
+    whose tunnel came up is dialled there by every machine that is
+    told so, by the machine itself (:func:`announce`) or by a
+    machine that added it again, and no other machine can move it:
+    an older card that it signed, told once more, changes nothing.
+    Every card is checked before any is registered, and none is
+    registered when the registry has no room for all the new ones
+    (:data:`MAX_MACHINES`).
+
+    With *tell* the cards are one side of an add (:func:`_join`),
+    and each machine of *tell* that was registered here before is
+    owed them, its own apart: the write that registers the new
+    machines queues the cards for it
+    (:func:`queued_introductions`), and the caller has it told
+    (:func:`tell_owed`).
 
     Args:
         cards: The cards (:func:`checked_card` says what one holds).
         sender: The card that the machine these cards come from gives
             of itself, from a caller that knows it to be that
-            machine's own
-            (:func:`kiss.server.machine_enrolment.admit`); registered
-            before *cards*.  Where it names a URL, a machine that is
-            known takes that URL and the certificate that comes with
-            it (without one the pin goes) when either is not what is
+            machine's own: the request it enrols with
+            (:func:`kiss.server.machine_enrolment.admit`), or an
+            introduction over the link that its key was admitted
+            with (``machineIntroduce``,
+            :meth:`kiss.server.sorcar.ServerApi.machine_introduce`);
+            registered before *cards*.  Where it names a URL, a
+            machine that is known takes that URL, the certificate
+            that comes with it (without one the pin goes) and when
+            the card was made, when one of them is not what is
             registered.
+        tell: The keys of the machines registered here that are
+            owed the cards; one that is not registered is passed
+            over.
 
     Raises:
         MachineError: A card is no card or the registry is full
@@ -1342,24 +1482,41 @@ def register_cards(cards: Iterable[object], sender: object = None) -> list[str]:
         machines, queued = _registry()
         by_key = {machine.key: machine for machine in machines if machine.key}
         _checked_room(machines, len({card["key"] for card in checked} - by_key.keys() - {own}))
+        owed: dict[str, list[dict[str, str]]] = {}
+        for key in by_key.keys() & set(tell):
+            if told := [card for card in checked if card["key"] not in (own, key)]:
+                owed[key] = told
+        _owe(queued, owed)
+        unwritten = bool(owed)
         for index, card in enumerate(checked):
             if card["key"] == own:
                 continue
             machine = by_key.get(card["key"])
+            listed = machine is not None
             if machine is None:
                 name = _free_name(card["name"], {m.name for m in machines}, own_names)
-                machine = by_key[card["key"]] = Machine(name=name, url=card["url"], key=card["key"])
+                machine = by_key[card["key"]] = Machine(name=name, key=card["key"])
                 machines.append(machine)
                 added.append(name)
             else:
                 known.append(machine)
-                renewed = sender is not None and index == 0 and (
-                    (card["url"], card["cert"]) != (machine.url, _pin_of(machine))
-                )
-                if not card["url"] or (machine.url and not renewed):
-                    continue
-                machine.url = card["url"]
+            # The machine's own word: its card from itself, or one that it signed
+            # after the last thing it said here.
+            newer = (sender is not None and index == 0) or (
+                bool(card["sig"]) and _made(card["at"]) > _made(machine.at)
+            )
+            at, sig = (card["at"], card["sig"]) if newer else (machine.at, "")
+            if listed and (
+                not card["url"] or (machine.url and not newer)
+                or (card["url"], card["cert"], at, sig)
+                == (machine.url, _pin_of(machine), machine.at, machine.sig)
+            ):
+                continue
+            machine.url, machine.at, machine.sig = card["url"], at, sig
             _put(machines, machine, card["cert"], queued)
+            unwritten = False
+        if unwritten:  # no card changed the registry: the cards queued are all there is to write
+            save_machines(machines, queued)
     # Once for a machine that several cards of the batch name (:func:`_end_back_off`).
     for registration in dict.fromkeys(_registration(machine) for machine in known):
         locked_call(_links_lock, _dial_anew, registration)
@@ -1480,7 +1637,10 @@ def _checked_reply(reply: object, where: str) -> dict[str, Any]:
     Returns:
         The reply of :func:`kiss.server.machine_enrolment.admit` with
         its card checked (:func:`checked_card`), its port one that a
-        daemon listens on (0 for none) and its lists as lists of text.
+        daemon listens on (0 for none), its lists as lists of text
+        and its ``peers`` as the list they came in (none from a
+        daemon older than them; :func:`_join` has the cards
+        checked).
 
     Raises:
         MachineError: The daemon refused the request (the reply's
@@ -1496,13 +1656,14 @@ def _checked_reply(reply: object, where: str) -> dict[str, Any]:
     except MachineError as exc:
         raise MachineError(f"{not_a_daemon}: {exc}") from exc
     tunnel, port, cert = reply.get("tunnel", ""), reply.get("port", 0), reply.get("cert", "")
+    peers = reply.get("peers", [])
     if not (
         isinstance(tunnel, str) and type(port) is int and 0 <= port <= 65535
-        and isinstance(cert, str)
+        and isinstance(cert, str) and isinstance(peers, list) and len(peers) <= MAX_CARDS
     ):
         raise MachineError(not_a_daemon)
     return {
-        "card": card, "tunnel": tunnel, "port": port, "cert": cert,
+        "card": card, "tunnel": tunnel, "port": port, "cert": cert, "peers": peers,
         **{part: _texts(reply.get(part)) for part in ("machines", "users", "refused")},
     }
 
@@ -1726,6 +1887,19 @@ class Added:
         tunnel_error: Why the machine, added by a URL, is not dialled
             at the tunnel URL it names; empty when it names none or
             is dialled there.
+        mesh: The machines that were registered on it and are
+            registered here as well from now on, by the names they
+            got here (:func:`_join`).
+        mesh_error: Why its machines were not registered here, or
+            why it did not take the request to tell them this machine
+            and the machines registered here; empty when it took the
+            request (it tells them afterwards, each one once it
+            answers), or when it had none.
+        reachable: Whether the machine answered when it was dialled
+            last, at the address it is registered with.  False as
+            well for one added over ssh that did not answer at the
+            address its daemon gave: that one is registered without
+            an address (:attr:`Machine.url` is empty).
     """
 
     machine: Machine
@@ -1734,6 +1908,9 @@ class Added:
     users: list[str] = field(default_factory=list)
     refused: list[str] = field(default_factory=list)
     tunnel_error: str = ""
+    mesh: list[str] = field(default_factory=list)
+    mesh_error: str = ""
+    reachable: bool = True
 
 
 def add_and_introduce(
@@ -1781,6 +1958,17 @@ def add_and_introduce(
     (:func:`_send_cards`): every machine that has this one
     registered takes it, whoever owns it, so the new machine and
     each of the others reach each other both ways.
+
+    A machine that has machines of its own names the ones with a key
+    in its reply.  Once it answers at its URL they are added here as
+    well, the machines registered here are told them, and it is
+    asked to tell them this machine and the machines registered here
+    (:func:`_join`): a machine of either side that answers is told
+    every machine of the other, and one that does not keeps them
+    queued where it is registered (:func:`queued_introductions`).
+    Not when the machine is registered again *in_place_of* its
+    entry: that mends one registration, and brings back no machine
+    that was removed here since.
 
     A wrong address or password changes nothing here, and neither
     does an add that the registry has no room for
@@ -1895,14 +2083,31 @@ def add_and_introduce(
         if machine.ssh and not reply["tunnel"]
         else "Make sure that this machine reaches that address, then add it again."
     )
+    # When the machine said where it is dialled, and its signature of that
+    # address where it is the one registered (:func:`own_card`).
+    machine.at = reply["card"]["at"]
+    if (machine.url, pem) == (reply["card"]["url"], reply["card"]["cert"]):
+        machine.sig = reply["card"]["sig"]
+    dialled = machine.url
     with _staged_pin(machine, pem) as pin:
-        if in_place_of is not None and (status := machine_status(machine, pin)) != "reachable":
-            raise MachineError(
-                f"the daemon of {name} answered the enrolment and cannot be dialled at "
-                f"{machine.url} ({status}). {advice}"
-            )
+        # The enrolment did not go through the address of a machine added over
+        # ssh, or of an entry that is registered again: the machine is dialled
+        # there before the registry names that address.
+        status = "reachable"
+        if over_ssh or in_place_of is not None:
+            status = machine_status(machine, pin)
+        if status != "reachable":
+            if in_place_of is not None:
+                raise MachineError(
+                    f"the daemon of {name} answered the enrolment and cannot be dialled at "
+                    f"{dialled} ({status}). {advice}"
+                )
+            # Registered by its key and its login alone: no machine is given
+            # an address that did not answer.
+            machine.url, machine.sig, pem = "", "", ""
         registered = _register(machine, pem, {m.key for m in peers}, in_place_of, pinned)
-        status = machine_status(machine, pin)
+        if machine.url:
+            status = machine_status(machine, pin)
         current = load_machines()
         # Another add took the name or the key meanwhile, and the registration
         # that won introduces its machine.  A new address of the machine itself,
@@ -1912,7 +2117,7 @@ def add_and_introduce(
         if taken or (status != "reachable" and machine not in current):
             return Added(
                 machine, users=reply["users"], refused=reply["refused"],
-                tunnel_error=tunnel_error,
+                tunnel_error=tunnel_error, reachable=status == "reachable",
             )
         if status == "reachable":
             # A link kept to the machine from before the add, when the add changed
@@ -1927,11 +2132,18 @@ def add_and_introduce(
         introduced, queued = _meet(
             machine, pem, pin, registered, request["card"], status == "reachable",
         )
-    added = Added(machine, introduced, queued, reply["users"], reply["refused"], tunnel_error)
-    if status != "reachable":
+        mesh, mesh_error = (
+            _join(machine, pin, reply["peers"])
+            if status == "reachable" and in_place_of is None else ([], "")
+        )
+    added = Added(
+        machine, introduced, queued, reply["users"], reply["refused"], tunnel_error,
+        mesh, mesh_error, status == "reachable",
+    )
+    if not added.reachable:
         raise AddedUnreachableError(
             f"{name} is added, but its daemon answered the enrolment and cannot be dialled at "
-            f"{machine.url} ({status}). {advice} {added_summary(added)}"
+            f"{dialled} ({status}). {advice} {added_summary(added)}"
         )
     return added
 
@@ -2048,12 +2260,96 @@ def _meet(
     )
 
 
+def _join(machine: Machine, pin: Path, theirs: list[object]) -> tuple[list[str], str]:
+    """Add the machines that the added *machine* has; have each side told the other's machines.
+
+    Whoever adds a machine adds the machines added to it: every
+    machine of one side of the add is given every machine of the
+    other.  Two machines of one side are not introduced to each
+    other, so a removal between them holds.  The machines of
+    *theirs* that are not registered here are registered.  Every
+    other machine registered here, *machine* apart, is then owed
+    the cards of *theirs* but its own
+    (:func:`register_cards`), and *machine* is asked to tell each
+    machine of *theirs* this machine's card and the cards of those
+    machines (``machineIntroduce`` with ``spread``): it queues them
+    for its machines and tells them once it has answered.  The
+    machines registered here are told last (:func:`tell_owed`).  A
+    machine of one side that dials one of the other before that one
+    was told is refused, and dialled anew once that one is told and
+    dials it (:func:`dial_anew`).
+
+    A machine that both sides have is told by both, so an add also
+    joins the machines that an earlier add or a removal left apart.
+    The machines registered here are read once those of *theirs* are
+    registered: one that another add registers before is told as
+    these are, and one that it registers after is given the machines
+    of *theirs* by that add.
+
+    Nothing here fails the addition.  What stops half way (the
+    registry has no room for *theirs*, or *machine* does not take
+    the request) is repeated by adding *machine* again once the
+    cause is gone: its reply names its machines each time.  That
+    *machine* took the request says that it queued the cards for
+    its machines, not that they have them: it tells them afterwards,
+    and on either side a machine that does not answer keeps its
+    cards queued (:func:`queued_introductions`).  *machine* tells
+    its machines only when asked, by a machine that it answers at
+    its URL: an add that fails before, the add of a machine older
+    than this exchange, or a machine that is registered again in
+    place of its entry (``/kssync``) leaves them as they were.
+
+    Args:
+        machine: The machine that was registered, which answers.
+        pin: The file the add staged its certificate in
+            (:func:`_staged_pin`).
+        theirs: The ``peers`` of its reply to the enrolment: the
+            cards of the machines with a key that are registered on
+            it, this one and the ones that the enrolment registered
+            there apart.
+
+    Returns:
+        The names that the machines of *theirs* registered here got,
+        and why the exchange stopped half way (the registry has no
+        room for *theirs*, or *machine* did not take the cards for
+        its machines); empty when *machine* took them, or has no
+        machines.
+    """
+    if not theirs:
+        return [], ""
+    mesh: list[str] = []
+    try:
+        mesh = register_cards(theirs)
+        mine = [
+            known for known in load_machines()
+            if known.key not in ("", machine.key) and known.name not in mesh
+        ]
+        register_cards(theirs, tell=[known.key for known in mine])
+    except (MachineError, OSError) as exc:
+        return mesh, str(exc)
+    error = ""
+    link = MachineLink(machine, pin)
+    try:
+        _send_cards(
+            link, [own_card(), *map(card_of, mine)],
+            spread=[checked_card(card)["key"] for card in theirs],
+        )
+    except (MachineError, OSError) as exc:
+        error = str(exc)
+    finally:
+        link.close()
+    tell_owed()
+    return mesh, error
+
+
 def added_summary(added: Added) -> str:
     """Return, in plain words, what :func:`add_and_introduce` did: the text the user reads."""
     machine = added.machine
-    parts = [
-        f"Added {machine.name}: dialled at {machine.url}, key {machine.fingerprint()}.",
-    ]
+    if added.reachable:
+        parts = [f"Added {machine.name}: dialled at {machine.url}, key {machine.fingerprint()}."]
+    else:
+        where = f"at {machine.url}" if machine.url else "without an address"
+        parts = [f"Registered {machine.name} {where}, key {machine.fingerprint()}."]
     if added.tunnel_error:
         parts.append(f"Not dialled at its tunnel: {added.tunnel_error}.")
     if added.introduced:
@@ -2062,6 +2358,13 @@ def added_summary(added: Added) -> str:
         parts.append(
             f"Not yet introduced to {', '.join(added.queued)}: "
             "they are told the next time they answer."
+        )
+    if added.mesh:
+        parts.append(f"Also added the machines registered there: {', '.join(added.mesh)}.")
+    if added.mesh_error:
+        parts.append(
+            "Its machines and the machines registered here were not all introduced to each "
+            f"other: {added.mesh_error}. Add {machine.name} again to finish."
         )
     count = len(added.users)
     if count:
@@ -2173,7 +2476,9 @@ def _tell(
     return True
 
 
-def _send_cards(link: MachineLink, cards: list[dict[str, Any]]) -> None:
+def _send_cards(
+    link: MachineLink, cards: list[dict[str, Any]], spread: Iterable[str] = (),
+) -> None:
     """Introduce the machines of *cards* to the machine of *link* (``machineIntroduce``).
 
     The command is this daemon's own business with that machine, as
@@ -2183,15 +2488,20 @@ def _send_cards(link: MachineLink, cards: list[dict[str, Any]]) -> None:
     it had reach each other both ways.  No page can send it: a
     daemon takes it from the link of a registered machine alone.
 
+    With *spread*, the keys of machines that it has registered, the
+    machine is asked to tell each of those the cards as well, its
+    own apart (:func:`_join`).
+
     Raises:
         MachineError: The machine did not answer, or did not take the
             cards (a card that is none, a registry that is full or
             busy, a daemon of an older version that takes cards from
             its own owner alone): they stay queued for it.
     """
-    reply = link.request(
-        {"type": "machineIntroduce", "cards": cards}, "machineIntroduced", errors=True,
-    )
+    command: dict[str, Any] = {"type": "machineIntroduce", "cards": cards}
+    if spread := list(spread):
+        command["spread"] = spread
+    reply = link.request(command, "machineIntroduced", errors=True)
     if reply.get("error"):
         said = str(reply["error"])[:200]
         raise MachineError(f"{link.machine.name} did not take the cards: {said}")
@@ -2250,6 +2560,56 @@ def _deliver_queued(link: MachineLink, card: dict[str, str]) -> None:
         took = _present(card, others, link)
         if took:
             _tell([card_of(m) for m in others if m.name in took], machine, link._cert_file, link)
+
+
+def tell_owed() -> None:
+    """Dial every registered machine that is owed cards, all at once: one that answers is told.
+
+    The cards queued for a machine go out after the first request on
+    a socket that a link to it opened (:func:`_tell_queued`), and the
+    links a daemon keeps open send no such request.  So each machine
+    that has cards queued and an address is dialled on a link of this
+    call's own (:func:`machine_status`).  One that does not answer
+    keeps its cards queued for the next handshake with it.
+    """
+    owed = queued_introductions()
+    waiting = [machine for machine in load_machines() if machine.url and machine.key in owed]
+    if waiting:
+        with ThreadPoolExecutor(max_workers=min(8, len(waiting))) as pool:
+            list(pool.map(machine_status, waiting))
+
+
+def announce() -> list[str]:
+    """Tell every registered machine where this machine is dialled now: its tunnel URL.
+
+    For the daemon whose tunnel came up or got another URL
+    (:meth:`kiss.server.web_server.RemoteAccessServer._publish_tunnel_url`):
+    the machines that registered this one before hold the address it
+    had then, or none.  Each one that has a key and an address is
+    told this machine's card on a link of this call's own, all at
+    once, and takes the URL from it (:func:`register_cards`); it
+    passes the card on with the signature whenever it introduces
+    this machine, so the machines that it cannot reach from here
+    learn the URL from the ones that do.
+
+    A machine without a tunnel announces nothing: its direct URL is
+    its own idea of its address (:func:`own_card`), and would take
+    the place of the address that another machine dialled it at.
+
+    Returns:
+        The names of the machines that took the card, sorted; none
+        when this machine has no tunnel URL or no machine to tell.
+
+    Raises:
+        MachineError: This machine has no usable key, or its tunnel
+            URL is no address (:func:`own_card`); the registry is
+            busy or cannot be read.
+    """
+    machines = [machine for machine in load_machines() if machine.url and machine.key]
+    card = own_card() if machines else {}
+    if "sig" not in card:  # no machine to tell, or no tunnel: the card names the direct URL
+        return []
+    return sorted(_tell_all([card], machines))
 
 
 def _pin_bytes(pin: Path) -> bytes | None:
@@ -4122,6 +4482,14 @@ def fetch_history(
     the remote history's.  The reply's ``localMachine`` is the
     machine's own host name (:func:`note_host`).
 
+    A machine that refuses the request (it does not let *user* in:
+    an ``error`` frame, :meth:`MachineLink.request`) lists nothing
+    for them: the page is empty, as soon as the refusal comes.  The
+    machine answered, so its link stays up: waited out as a
+    ``history`` that never comes, the refusal dropped the connection
+    and backed off a machine that answers, which then counted as
+    unreachable.
+
     Raises:
         MachineError: When the machine cannot be queried.
     """
@@ -4132,7 +4500,13 @@ def fetch_history(
             "type": "getHistory", "query": query, "tag": tag, "offset": len(page.rows),
             "limit": limit - len(page.rows), "machine": LOCAL_MACHINE,
             "user": user, "scope": scope,
-        }, "history")
+        }, "history", errors=True)
+        if "error" in reply:
+            logger.info(
+                "CHATS: %s (%s) lists nothing for %s: %s",
+                machine.name, machine.address(), user or "a user signed in nowhere", reply["error"],
+            )
+            return HistoryPage()
         note_host(machine, reply.get("localMachine"))
         rows = [s for s in reply.get("sessions") or [] if isinstance(s, dict)]
         if scope == "shared" and any("access" not in s for s in rows):

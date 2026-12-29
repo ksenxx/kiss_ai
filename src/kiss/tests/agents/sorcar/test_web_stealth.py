@@ -1893,6 +1893,11 @@ def test_click_falls_back_when_the_glided_point_is_covered(tool, server):
     assert 5 <= time.monotonic() - start < 30
     # Same for a hover: cover the button again, the positioned hover
     # times out and the plain hover lands once the overlay is gone.
+    # The button is looked for by its id here.  The pointer rests on it
+    # since the glide, so the browser tells it that it is hovered the
+    # moment the overlay goes, and it has its new name by then: a plain
+    # hover that had not found the button yet looked 30 s for the name
+    # "covered" (2 of 3 runs on a machine at rest).
     tool._page.evaluate(
         "() => { const o = document.createElement('div'); o.id = 'o2';"
         " o.style.cssText = 'position:absolute;left:0;top:0;width:400px;height:100px';"
@@ -1903,7 +1908,10 @@ def test_click_falls_back_when_the_glided_point_is_covered(tool, server):
     )
     start = time.monotonic()
     _human_click_falls_back(
-        tool, locator, "() => document.getElementById('o2').remove()", hover_only=True
+        tool,
+        tool._page.locator("#b"),
+        "() => document.getElementById('o2').remove()",
+        hover_only=True,
     )
     assert tool._page.evaluate("document.getElementById('b').textContent") == "hovered"
     assert 5 <= time.monotonic() - start < 30

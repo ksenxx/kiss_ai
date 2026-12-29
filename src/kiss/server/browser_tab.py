@@ -177,6 +177,11 @@ _CALL_TIMEOUT = 30.0
 # attachment for good: the open, a second registration of the page and
 # the cleanup of a cancelled open.
 _ATTACH_TIMEOUT = 10.0
+# How long a browser that has just been launched gets to write its
+# DevTools endpoint to the profile, and how often the profile is read
+# for it: see ``_cdp_url_published``.
+_PORT_FILE_TIMEOUT = 10.0
+_PORT_FILE_POLL = 0.02
 # Longest an agent thread waiting for an open goes without a bytecode
 # check point, i.e. without noticing the task runner's Stop.
 _WAIT_SLICE = 0.5
@@ -1541,7 +1546,8 @@ class BrowserTabService:
         env = external_app_guard(True, machine_home() / SHIM_DIR_NAME)
         if display:
             env["DISPLAY"] = display
-        return await playwright.chromium.launch_persistent_context(
+        stale = self._published_cdp_url()
+        context = await playwright.chromium.launch_persistent_context(
             str(self._profile_dir),
             executable_path=self._browser.executable,
             headless=headless,
@@ -1561,6 +1567,8 @@ class BrowserTabService:
             ],
             ignore_default_args=["--enable-automation"],
         )
+        await self._cdp_url_published(stale)
+        return context
 
     async def _mask_headless_user_agent(self, context: BrowserContext) -> None:
         """Rewrite a headless browser's ``HeadlessChrome`` UA token to ``Chrome``.
@@ -1591,6 +1599,38 @@ class BrowserTabService:
         """
         port, path = (self._profile_dir / "DevToolsActivePort").read_text().split()[:2]
         return f"ws://127.0.0.1:{port}{path}"
+
+    def _published_cdp_url(self) -> str | None:
+        """The endpoint the profile names, as :meth:`_cdp_url`, or None while it names none."""
+        try:
+            return self._cdp_url()
+        except (OSError, ValueError):
+            return None
+
+    async def _cdp_url_published(self, stale: str | None) -> None:
+        """Wait until the browser just launched has written its endpoint to the profile.
+
+        Chrome writes ``DevToolsActivePort`` on a thread of its own once
+        its DevTools server listens, and the launch does not wait for
+        the file.  On a busy Windows machine the file came up to 160 ms
+        after the first read of it (2 of 120 launches, 30 at a time):
+        the agent that asked for a tab was told "No such file or
+        directory", and on a profile used before it was sent to the
+        endpoint of a browser that is gone.  *stale* is that endpoint,
+        what the profile named before the launch.  A browser that
+        publishes none in ``_PORT_FILE_TIMEOUT`` still shows its tabs:
+        only an agent cannot attach to it.
+        """
+        try:
+            async with asyncio.timeout(_PORT_FILE_TIMEOUT):
+                while self._published_cdp_url() in (None, stale):
+                    await asyncio.sleep(_PORT_FILE_POLL)
+        except TimeoutError:
+            logger.warning(
+                "browser tab: the browser published no DevTools endpoint in %ss: "
+                "no agent can attach to it",
+                _PORT_FILE_TIMEOUT,
+            )
 
     def _zoom_of(self, target_id: str) -> float | None:
         """How many times its CSS size the tab's page with the target id *target_id* is drawn.

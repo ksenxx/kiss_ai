@@ -34,7 +34,7 @@ function subjects(win) {
 function testBadgeFollowsTheWorkingTree() {
   const {win, posted, clock} = makePage();
   // The app has not opened: only the tile and its badge are on screen.
-  assert.ok(byId(win, 'app-dock').contains(byId(win, 'source-control-app')));
+  assert.ok(byId(win, 'source-control-app').hidden);
   assert.ok(scmBadge(win).hidden);
   send(win, {type: 'daemonStatus', connected: true});
   send(win, {type: 'configData', config: {work_dir: WD}});
@@ -127,19 +127,19 @@ function testNoWorkspaceNoPoll() {
     n,
     'without a workspace there is nothing to count',
   );
-  // Count a changed file while Explorer is on screen. Leaving the
-  // workspace clears the count without opening Source Control.
-  showApp(win, 'explorer');
+  // Count a changed file, then open Explorer. Leaving the workspace
+  // clears the count without opening Source Control.
   send(win, {type: 'configData', config: {work_dir: WD}});
   clock.tick(5000);
   send(win, statusReply(lastToken(posted), 1));
   assert.strictEqual(scmBadge(win).textContent, '1');
+  showApp(win, 'explorer');
   const asked = ofType(posted, 'gitStatus').length;
   send(win, {type: 'configData', config: {work_dir: ''}});
   assert.strictEqual(
     scmBadge(win).textContent,
     '',
-    'the count goes with the workspace, whichever tab is picked',
+    'the count goes with the workspace, whichever app is open',
   );
   clock.tick(20000);
   assert.strictEqual(ofType(posted, 'gitStatus').length, asked);
@@ -248,14 +248,27 @@ function testPollWhilePanelOrAppIsOnScreen() {
       'the open drawer polls again',
     );
     send(win, statusReply(lastToken(posted), 0));
+    // The app opens in the drawer, which stays open.
     showApp(win, 'source-control');
-    assert.ok(!byId(win, 'meta-panel').classList.contains('open'));
+    assert.ok(byId(win, 'meta-panel').classList.contains('open'));
     const opened = ofType(posted, 'gitStatus').length;
     clock.tick(5000);
     assert.strictEqual(
       ofType(posted, 'gitStatus').length,
       opened + 1,
-      'the open app keeps polling after the phone drawer closes',
+      'the app that is open in the drawer keeps polling',
+    );
+    send(win, statusReply(lastToken(posted), 0));
+    byId(win, 'meta-close').dispatchEvent(
+      new win.MouseEvent('click', {bubbles: true}),
+    );
+    assert.ok(!byId(win, 'meta-panel').classList.contains('open'));
+    const shut = ofType(posted, 'gitStatus').length;
+    clock.tick(15000);
+    assert.strictEqual(
+      ofType(posted, 'gitStatus').length,
+      shut,
+      'the drawer shut over the open app shows nothing to poll for',
     );
     win.close();
   }
@@ -284,6 +297,42 @@ function testPollWhilePanelOrAppIsOnScreen() {
     assert.ok(
       ofType(posted, 'gitStatus').length > n,
       'the panel beside the content pane still polls',
+    );
+    send(win, statusReply(lastToken(posted), 0));
+    // The panel collapsed to its Apps icon shows no badge; the icon
+    // brings the panel, and with it the poll, back.
+    byId(win, 'meta-collapse-btn').click();
+    const collapsed = ofType(posted, 'gitStatus').length;
+    clock.tick(15000);
+    assert.strictEqual(
+      ofType(posted, 'gitStatus').length,
+      collapsed,
+      'the collapsed panel shows no badge: nothing to poll for',
+    );
+    byId(win, 'meta-apps-btn').click();
+    clock.tick(5000);
+    assert.strictEqual(
+      ofType(posted, 'gitStatus').length,
+      collapsed + 1,
+      'the panel that is back polls again',
+    );
+    send(win, statusReply(lastToken(posted), 0));
+    // Another app's window takes the place of the icons, the badge's
+    // too: nothing to poll for until the back button brings them back.
+    showApp(win, 'machines');
+    const covered = ofType(posted, 'gitStatus').length;
+    clock.tick(15000);
+    assert.strictEqual(
+      ofType(posted, 'gitStatus').length,
+      covered,
+      'another open app hides the badge: nothing to poll for',
+    );
+    byId(win, 'meta-app-back').click();
+    clock.tick(5000);
+    assert.strictEqual(
+      ofType(posted, 'gitStatus').length,
+      covered + 1,
+      'the icons that are back poll again',
     );
     win.close();
   }

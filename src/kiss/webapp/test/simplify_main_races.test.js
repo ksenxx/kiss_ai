@@ -282,7 +282,7 @@ async function openDirtyTab(ctx) {
       {tabId: 'a1', workDir: h.WD, chatId: 'chat-1'},
       {tabId: 'b1', workDir: h.WD, chatId: 'chat-2'},
     ]);
-    // Opening Explorer from the drawer puts its tab in the content pane.
+    // Explorer opens in the drawer, over the chat a1.
     h.openExplorer(win, posted, [
       {name: 'src', path: h.WD + '/src', isDir: true},
     ]);
@@ -292,10 +292,11 @@ async function openDirtyTab(ctx) {
     h.key(win, box, 'Enter');
     const req = lastOfType(posted, 'fsAction');
     assert.strictEqual(req.action, 'findInFolder');
-    // On a phone the request can name the Explorer tab itself. The
+    // The request names the chat on screen under the drawer. The
     // owning chat, not a content tab, is reported on reconnect.
     const sender = win._testApi.openTabs().find(t => t.id === req.tabId);
-    assert.strictEqual(sender.rootId, 'a1', 'a1 asked for the search');
+    assert.strictEqual(sender.id, 'a1', 'a1 asked for the search');
+    assert.strictEqual(sender.rootId, 'a1');
     // The user switches to b1 (the Chats panel's pick) before the reply
     // lands; the reply echoes the tab the request was sent as.
     win._testApi.switchToTab('b1');
@@ -318,7 +319,7 @@ async function openDirtyTab(ctx) {
     assert.strictEqual(win._testApi.getActiveTabId(), 'b1', 'b1 stays');
     win._testApi.switchToTab(result.id);
     const tabs = h.all(win, '.chat-tab.content-tab');
-    assert.strictEqual(tabs.length, 2, 'Explorer and the search result');
+    assert.strictEqual(tabs.length, 1, 'the search result alone');
     assert.strictEqual(
       tabs.find(t => t.getAttribute('aria-selected') === 'true').dataset.tabId,
       result.id,

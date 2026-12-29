@@ -260,6 +260,7 @@
   // frame posted after them): sent once, after a ``pong`` confirmed
   // the batch, and never part of a batch a reconnect re-sends.
   let _held = [];
+  // @@singularity:confirm-waits@@
   // The frames a re-sent batch must never carry: the daemon cannot tell
   // a re-sent one from a new one.  It would run the user's action again
   // (a prompt, a Stop, which names no run and so would stop the task
@@ -1222,6 +1223,7 @@
       // In the queues above they would go out on a later connection.
       postLive: function (msg) {
         if (!_authenticated || _ws.readyState !== WebSocket.OPEN) return false;
+        // @@singularity:live-pass@@
         _sendFrame(JSON.stringify(msg));
         return true;
       },
@@ -1252,6 +1254,7 @@
   // ``submit`` among them is not replayable (``_ONCE_ONLY``), and a
   // second lost ``pong`` must not send it twice.
   function _requeueUnconfirmed() {
+    // @@singularity:connection-gone@@
     if (_inflight.length === 0) return;
     _pending = _inflight.concat(_pending);
     _inflight = [];
@@ -1568,6 +1571,7 @@
         const held = _held;
         _held = [];
         for (let i = 0; i < held.length; i++) _sendFrame(held[i]);
+        // @@singularity:confirmed@@
         if (_pendingDaemonInstance) _reloadForDaemon(_pendingDaemonInstance);
         return;
       }

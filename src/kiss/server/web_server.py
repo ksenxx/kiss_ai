@@ -2275,6 +2275,32 @@ def _find_install_script(root: Path) -> Path | None:
         return None
 
 
+ENTERPRISE_UPDATE_REFUSED = (
+    f"This machine has the enterprise version of {PRODUCT_NAME}. The public update would "
+    "replace it with the free version, without the enterprise apps and the sign-in with "
+    "Google or Okta, so nothing was installed. Updates come from whoever set this machine up."
+)
+"""What the Update button answers where :func:`_public_update_only` holds."""
+
+
+def _public_update_only(script: Path | None) -> bool:
+    """Whether the one update this machine can make would remove its private package.
+
+    Without a clone to install from (*script* is None, as on every
+    customer's machine) the update is the public release, which has no
+    private package (:mod:`kiss.core.singularity`) and whose installer
+    deletes the one that is installed.  A machine that names a bootstrap
+    of its own (``$KISS_UPDATE_BOOTSTRAP_URL``) does not take that release.
+
+    Args:
+        script: What :func:`_find_install_script` found.
+    """
+    return (
+        script is None and singularity.installed()
+        and _bootstrap_install_url() == _DEFAULT_BOOTSTRAP_INSTALL_URL
+    )
+
+
 def _query_quicktunnel_hostname(metrics_port: int) -> str | None:
     """Ask a cloudflared metrics endpoint for its quick-tunnel URL.
 
@@ -8613,6 +8639,11 @@ class RemoteAccessServer:
         # The watchdog's in-flight LAN-URL republish (see
         # :meth:`_republish_urls`); tracked so shutdown can cancel it.
         self._republish_task: asyncio.Task[None] | None = None
+        # The announcement of the tunnel URL to the registered machines,
+        # and whether a URL was published since it last began; see
+        # :meth:`_announce_tunnel_url`.
+        self._announce_task: asyncio.Task[None] | None = None
+        self._announce_wanted = False
         # Serialises the URL-file writers; see :meth:`_write_url_file_sync`.
         self._url_file_lock = threading.Lock()
         # Stamp of the URL file as this server last wrote it (``None``:
@@ -10473,7 +10504,14 @@ class RemoteAccessServer:
             # the server did not begin to stop in between, and once the
             # callback is registered the guards belong to the spawn job
             # and its done-callback.
-            if not self._shutdown_initiated:
+            if _public_update_only(script):
+                broadcast_to_conn(self._printer, {
+                    "type": "error",
+                    "command": "runUpdate",
+                    "done": True,
+                    "text": ENTERPRISE_UPDATE_REFUSED,
+                }, conn_id)
+            elif not self._shutdown_initiated:
                 broadcast_to_conn(self._printer, {
                     "type": "notice",
                     "command": "runUpdate",
@@ -13699,6 +13737,9 @@ class RemoteAccessServer:
         connection's own catch-up stamps nothing: it reports the
         current state, and must not supersede a publication in
         flight for everybody.
+
+        An update that :meth:`_handle_run_update` would refuse
+        (:func:`_public_update_only`) is not available.
         """
         latest = self._latest_version
         if not latest:
@@ -13707,7 +13748,11 @@ class RemoteAccessServer:
             self._update_publish_gen += 1
         gen = self._update_publish_gen
         current = await asyncio.to_thread(_read_version)
-        available = bool(current) and _compare_versions(latest, current) > 0
+        script = await asyncio.to_thread(_find_install_script, self._install_root)
+        available = (
+            bool(current) and _compare_versions(latest, current) > 0
+            and not _public_update_only(script)
+        )
         snoozed = available and await asyncio.to_thread(
             _is_update_snoozed, latest,
         )
@@ -14761,7 +14806,9 @@ class RemoteAccessServer:
         ``provider`` that signed it in, how the sheet's sign-in stands
         (``login``, ``loginError``) and ``signInRequired``, true while
         this server runs with a tunnel and nobody is signed in (it
-        then runs none); of the named Cloudflare tunnel whether
+        then runs none, but for the free tunnel that its owner turned
+        on with the remote password alone: ``passwordOnly``); of the
+        named Cloudflare tunnel whether
         its token is configured (``tokenSet``, never the token) and
         its address (``tunnelUrl``).  ``isOwner`` says whether the
         receiver may change any of this: true here, and false in the
@@ -14790,13 +14837,19 @@ class RemoteAccessServer:
         status["url"] = ""
         return status
 
-    def _set_tunnel_mode(self, mode: str, token: str = "", url: str = "") -> dict[str, Any]:
+    def _set_tunnel_mode(
+        self, mode: str, token: str = "", url: str = "", password_only: bool = False,
+        remote_password: str | None = None,
+    ) -> dict[str, Any]:
         """Store the tunneling mode a Settings sheet picked and switch to it.
 
         A mode that is in force already restarts nothing, unless it
         is the named Cloudflare tunnel with another token or address
-        than the ones in force: the address of a quick tunnel would
-        change for no reason.  Blocking; runs on a worker thread.
+        than the ones in force, or the free tunnel that nobody was
+        signed in for and that its owner now turns on with the remote
+        password alone (it ran for nobody): the address of a quick
+        tunnel would change for no reason.  Blocking; runs on a
+        worker thread.
 
         Args:
             mode: The ``id`` of one of the ``modes`` of :meth:`_tunnel_status`.
@@ -14804,6 +14857,13 @@ class RemoteAccessServer:
                 keeps the configured one.
             url: For the named Cloudflare tunnel, its public
                 ``https://`` address; empty keeps the configured one.
+            password_only: The owner's choice to run *mode*, the free
+                Cloudflare tunnel, without a sign-in
+                (:func:`tunnel_backends.set_mode
+                <kiss.server.tunnel_backends.set_mode>`).
+            remote_password: The remote password that choice is made
+                for, ``None`` when it names none: the choice is refused
+                for another one than the one stored.
 
         Returns:
             The ``tunnelStatus`` reply, with the ``error`` when *mode*
@@ -14811,8 +14871,14 @@ class RemoteAccessServer:
         """
         before = self._tunnel_status()
         named = _resolve_tunnel_settings()
-        error = before["locked"] or _store_tunnel_mode(mode, token, url)
-        if not error and (mode != before["mode"] or _resolve_tunnel_settings() != named):
+        could = tunnel_backends.may_publish()
+        # A mode that the environment fixes is ``set_mode``'s to refuse: it
+        # stores the choice of the free tunnel where that is the fixed one.
+        error = ("" if self.use_tunnel else _NO_TUNNEL) or _store_tunnel_mode(
+            mode, token, url, password_only, remote_password,
+        )
+        replaced = mode != before["mode"] or _resolve_tunnel_settings() != named
+        if not error and (replaced or tunnel_backends.may_publish() != could):
             return self._tunnel_status_with_switch()
         status = self._tunnel_status()
         if error:
@@ -14886,6 +14952,9 @@ class RemoteAccessServer:
         <kiss.server.tunnel_backends.logout>`) and the running tunnel
         is stopped at once (:meth:`_switch_tunnel_from_thread`; the
         tunnel check then starts none, because nobody is signed in).
+        It is the sheet's "Stop" as well, for a free tunnel that ran
+        on the remote password alone: that choice is taken back with
+        the sign-in, so the tunnel stops whether or not there was one.
         The machine has no owner any more
         (:meth:`_users_changed`).  The remote password stays: devices
         that know it keep working on the LAN.  Blocking; runs on a
@@ -15073,7 +15142,7 @@ class RemoteAccessServer:
         The tunnel is then stopped, ``cloudflared`` (one adopted from
         an earlier daemon too) or the client of another provider, and
         the named tunnel's token and address are read anew with the
-        mode (:func:`_resolve_tunnel_settings`).  The tunnel check
+        mode (:meth:`_read_tunnel_settings`).  The tunnel check
         that called this starts the new tunnel as it restarts one
         that died, without the retry backoff the old one had earned.
         """
@@ -15084,6 +15153,18 @@ class RemoteAccessServer:
             await asyncio.to_thread(backend.stop)
         await asyncio.to_thread(self._terminate_tunnel_proc, True)
         self._reset_tunnel_backoff_state()
+        await self._read_tunnel_settings()
+
+    async def _read_tunnel_settings(self) -> None:
+        """Hold the tunnel that the settings name now as the one this server runs.
+
+        The named tunnel's token and address
+        (:func:`_resolve_tunnel_settings`) and the client of another
+        provider (:func:`_configured_tunnel_backend`) are read anew.
+        No tunnel is stopped or started here: :meth:`_switch_tunnel`
+        stopped the one that ran, and a server that starts
+        (:meth:`_may_start_first_tunnel`) runs none yet.
+        """
         self.tunnel_token, self.tunnel_url = await asyncio.to_thread(_resolve_tunnel_settings)
         backend = self._tunnel_backend = await asyncio.to_thread(_configured_tunnel_backend)
         if backend is not None:
@@ -15092,6 +15173,51 @@ class RemoteAccessServer:
             "The tunnel's settings changed; switching to %s",
             "cloudflared" if backend is None else backend.provider,
         )
+
+    def _runs_free_tunnel(self) -> bool:
+        """Whether the tunnel this server runs is the free Cloudflare one, a quick tunnel.
+
+        Of the settings as the server last read them
+        (:meth:`_read_tunnel_settings`): it holds no client of another
+        provider and no token of a named tunnel
+        (:meth:`_start_tunnel`).  The free tunnel is the only one that
+        runs while nobody is signed in (:func:`_tunnel_refusal`).
+        """
+        return self._tunnel_backend is None and not self.tunnel_token
+
+    async def _may_start_first_tunnel(self) -> bool:
+        """Whether the starting server, which has a remote password, may bring up its first tunnel.
+
+        Somebody is signed in, or the tunnel is the free one that its
+        owner turned on with the remote password alone
+        (:func:`tunnel_backends.may_publish
+        <kiss.server.tunnel_backends.may_publish>`).  A Settings sheet
+        may have changed the tunnel's settings since the server was
+        built, while it waited for the password that the same sheet
+        then stored: they are read anew first
+        (:meth:`_read_tunnel_settings`), so that the first tunnel is
+        the one they name.  Started from the settings as they were
+        (the user's own Cloudflare tunnel, say), it was up for nobody
+        until the switch that the sheet had asked for replaced it by
+        the free one its owner had chosen.  The choice is stored a
+        moment before that switch is asked for
+        (:meth:`_set_tunnel_mode`): settings that name another tunnel
+        while the choice stands are older than it, and are read anew
+        as well.
+        """
+        while True:
+            if self._tunnel_switch_wanted:
+                # Cleared before the settings are read, as by
+                # ``_switch_tunnel``: a request made from here on is
+                # one more switch, which the tunnel check makes.
+                self._tunnel_switch_wanted = False
+                await self._read_tunnel_settings()
+            free = self._runs_free_tunnel()
+            if await asyncio.to_thread(tunnel_backends.may_publish, free):
+                return True
+            if free or not await asyncio.to_thread(tunnel_backends.password_only):
+                return False
+            await self._read_tunnel_settings()
 
     async def _check_and_restart_tunnel(self) -> None:
         """Check tunnel health and restart if dead or deregistered.
@@ -15150,7 +15276,7 @@ class RemoteAccessServer:
             self._reset_tunnel_proc_state()
             adopted_pid = None
 
-        refusal = await asyncio.to_thread(_tunnel_refusal)
+        refusal = await asyncio.to_thread(_tunnel_refusal, self._runs_free_tunnel())
         if self._shutdown_initiated:
             # Shutdown may have started while the settings read was in
             # flight (the guard at the top of this method ran before
@@ -15289,17 +15415,48 @@ class RemoteAccessServer:
         Sets :attr:`_active_url`, rewrites ``$KISS_HOME/remote-url.json``
         from it (see :meth:`_write_url_file_sync` for why the state is
         updated first), broadcasts ``remote_url`` to every connected
-        client and posts the URL to ntfy when it changed.  The one
-        publication path of the start-up bind, the watchdog's tunnel
-        restart and the withdrawal after the ``remote_password`` was
-        cleared while a tunnel was live.
+        client, has the registered machines told a tunnel URL
+        (:meth:`_announce_tunnel_url`) and posts the URL to ntfy when
+        it changed.  The one publication path of the start-up bind,
+        the watchdog's tunnel restart and the withdrawal after the
+        ``remote_password`` was cleared while a tunnel was live.
 
         Args:
             tunnel_url: The public tunnel URL, or ``None`` when there
                 is no tunnel (the local URL is advertised instead).
         """
         await self._show_tunnel_url(tunnel_url)
+        if tunnel_url:
+            self._announce_tunnel_url()
         await self._post_url_if_changed()
+
+    def _announce_tunnel_url(self) -> None:
+        """Have the registered machines told the tunnel URL just published, in the background.
+
+        They hold the address this machine had when they registered
+        it, or none (:func:`kiss.agents.sorcar.machines.announce`).  A
+        machine that is down answers no dial for seconds, so the
+        publication does not wait for them.  One announcement runs at
+        a time and names the URL that is published when it starts.
+        When a URL is published while one runs, another follows it:
+        the machines are told the newest URL last, and one that was
+        replaced before its turn came is not announced.
+        """
+        self._announce_wanted = True
+        if self._announce_task is None or self._announce_task.done():
+            self._announce_task = asyncio.create_task(self._announce_tunnel_urls())
+
+    async def _announce_tunnel_urls(self) -> None:
+        """Announce the tunnel URL until none was published since the last announcement began."""
+        while self._announce_wanted:
+            self._announce_wanted = False
+            try:
+                told = await asyncio.to_thread(machines.announce)
+            except (machines.MachineError, OSError) as exc:
+                logger.info("The registered machines were not told the tunnel URL: %s", exc)
+                continue
+            if told:
+                logger.info("Told the tunnel URL to the machines %s", ", ".join(told))
 
     async def _show_tunnel_url(self, tunnel_url: str | None) -> None:
         """Advertise *tunnel_url* to the pages and the URL file, not to ntfy.
@@ -16930,10 +17087,13 @@ class RemoteAccessServer:
                 )
             password = await _wait_for_remote_password(30.0)
             # A tunnel needs somebody signed in as well, whatever its
-            # mode.  Not waited for: a sign-in is the user's own act in
-            # the Settings sheet, and starts the tunnel when it comes
-            # (``_start_tunnel_login``).
-            signed_in = bool(password) and bool(await asyncio.to_thread(tunnel_backends.account))
+            # mode, but for the free one that its owner turned on with
+            # the password alone.  Not waited for: a sign-in (or that
+            # choice) is the user's own act in the Settings sheet, and
+            # starts the tunnel when it comes (``_start_tunnel_login``,
+            # ``_set_tunnel_mode``).  Asked of the tunnel the settings
+            # name by now: a sheet may have changed them during the wait.
+            signed_in = bool(password) and await self._may_start_first_tunnel()
             own_tunnel_pid: int | None = None
             if signed_in and self._tunnel_backend is None:
                 adopted = await asyncio.to_thread(
@@ -16977,13 +17137,15 @@ class RemoteAccessServer:
                 )
                 logger.warning(
                     "%s; refusing to start the tunnel.  The machine is "
-                    "reachable on this network only until somebody signs in.",
+                    "reachable on this network only until one or the other "
+                    "is done.",
                     _SIGN_IN_FIRST,
                 )
                 print(
                     "Warning: nobody is signed in; tunnel disabled.  Sign in "
-                    "with Google or Okta in Settings > \"Access my machine "
-                    "from the Internet\".",
+                    "with Google or Okta, or turn the free Cloudflare tunnel "
+                    "on with the remote password, in Settings > \"Access my "
+                    "machine from the Internet\".",
                     file=sys.stderr,
                 )
             elif tunnel_url is None:
@@ -18125,6 +18287,8 @@ class RemoteAccessServer:
             self._update_models_watch_task = None
             await _cancel_task(self._republish_task)
             self._republish_task = None
+            await _cancel_task(self._announce_task)
+            self._announce_task = None
             await self._server_api.cancel_background_replies()
             ws_servers = [
                 s for s in (self._ws_server, self._ws_loopback_server)
@@ -18257,36 +18421,54 @@ _NO_TUNNEL = "This server runs without a tunnel."
 
 _SIGN_IN_FIRST = (
     "nobody is signed in (Settings > \"Access my machine from the Internet\" "
-    "signs in with Google or Okta)"
+    "signs in with Google or Okta, or turns the free Cloudflare tunnel on "
+    "with the remote password)"
 )
 """Why a daemon with a remote password still runs no tunnel, for the log."""
 
 
-def _tunnel_refusal() -> str:
-    """Return why the daemon must run no tunnel right now; empty when it may run one.
+def _tunnel_refusal(free: bool) -> str:
+    """Return why the daemon must not run its tunnel right now; empty when it may run it.
 
     A tunnel, of whatever mode, needs a remote password (without one
     the visitors it relays over loopback would be let in) and somebody
     signed in (:func:`tunnel_backends.account
-    <kiss.server.tunnel_backends.account>`).  The watchdog asks at
+    <kiss.server.tunnel_backends.account>`), but for the free tunnel
+    that its owner turned on with that password alone
+    (:func:`tunnel_backends.may_publish
+    <kiss.server.tunnel_backends.may_publish>`).  The watchdog asks at
     every tick and stops a tunnel that lost either.
+
+    Args:
+        free: Whether the tunnel the daemon would run is the free one
+            (:meth:`RemoteAccessServer._runs_free_tunnel`).  The daemon
+            holds the tunnel's settings as it last read them, and a
+            Settings sheet stores them a moment before it has them read
+            again: the choice of the free tunnel, once it is in the
+            settings, does not let the tunnel of another mode run for
+            nobody meanwhile.
     """
     if not load_config().get("remote_password", ""):
         return "the remote password was cleared"
-    if not tunnel_backends.account():
+    if not tunnel_backends.may_publish(free):
         return _SIGN_IN_FIRST
     return ""
 
 
-def _store_tunnel_mode(mode: str, token: str, url: str) -> str:
+def _store_tunnel_mode(
+    mode: str, token: str, url: str, password_only: bool = False,
+    remote_password: str | None = None,
+) -> str:
     """Store *mode* as the tunneling mode; return why not, empty when it is stored.
 
-    *token* and *url* are the named tunnel's, as
+    *token* and *url* are the named tunnel's, *password_only* the
+    choice of the free one without a sign-in and *remote_password* the
+    remote password that choice is made for, as
     :func:`tunnel_backends.set_mode <kiss.server.tunnel_backends.set_mode>`
     takes them.
     """
     try:
-        return tunnel_backends.set_mode(mode, token, url)
+        return tunnel_backends.set_mode(mode, token, url, password_only, remote_password)
     except OSError as exc:  # a TimeoutError on the settings' lock too
         return f"Could not save the settings: {exc}"
 

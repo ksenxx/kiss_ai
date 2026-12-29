@@ -79,24 +79,16 @@ function testStripRefreshButtonReloadsTheApp() {
     'the appearance buttons follow it',
   );
   // The Chats panel has no button that reloads the app and no "Chats"
-  // title row.  Its first row is for the button that makes the panel
-  // fill the window (media/panelExpand.js, which this page does not
-  // load) and is empty; the "+ New", Projects and Settings rows come
-  // under it and the search box follows them.
+  // title row: it begins with the "+ New", Projects and Settings rows,
+  // and the search box follows them.
   assert.strictEqual(
     doc.querySelectorAll('[aria-label="Refresh the app"]').length,
     1,
     'one button reloads the app',
   );
-  const row = doc.getElementById('sidebar-tab-history-panel').firstElementChild;
-  assert.ok(
-    row.classList.contains('sidebar-expand-row'),
-    "the expand button's row is the panel's first",
-  );
-  assert.strictEqual(row.childElementCount, 0, 'the row holds no button');
-  assert.strictEqual(row.textContent.trim(), '');
-  assert.strictEqual(row.parentNode.querySelector('.sidebar-hdr'), null);
-  const newChat = row.nextElementSibling;
+  const panel = doc.getElementById('sidebar-tab-history-panel');
+  assert.strictEqual(panel.querySelector('.sidebar-hdr'), null);
+  const newChat = panel.firstElementChild;
   const projects = newChat.nextElementSibling;
   const settings = projects.nextElementSibling;
   assert.deepStrictEqual(

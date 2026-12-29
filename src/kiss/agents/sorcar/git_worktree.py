@@ -1947,11 +1947,23 @@ def _place_fd(place: tuple[int | None, str] | None) -> int:
     return -1 if place is None or place[0] is None else place[0]
 
 
+#: How often :func:`_open_file` opens a file that it may make and that is not there.
+_RACED_CREATE_TRIES = 5
+
+
 def _open_file(folder: int | None, name: str, flags: int) -> int:
     """Open the regular file *name* of the open folder *folder*, following no link at its name.
 
     Nor does the open wait for the other end of a pipe put there.
     Through :func:`_held`, which closes the descriptor.
+
+    An open that makes the file when none is there (``O_CREAT`` without
+    ``O_EXCL``) and is told that none is there is tried again: macOS
+    answers such an open in an open folder with ``ENOENT`` when another
+    process makes the same file at that moment, where it should open the
+    file the other one made.  Of two processes that add their first line
+    to a file of ``info/`` at once, one failed so.  The next try finds
+    the file; a folder that is gone says ``ENOENT`` at every try.
 
     Raises:
         OSError: A link is at the name, what opened is no regular file,
@@ -1959,7 +1971,15 @@ def _open_file(folder: int | None, name: str, flags: int) -> int:
     """
     for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):
         flags |= getattr(os, flag, 0)
-    fd = os.open(name, flags, 0o666, dir_fd=folder)
+    tries = _RACED_CREATE_TRIES if flags & (os.O_CREAT | os.O_EXCL) == os.O_CREAT else 1
+    while True:
+        try:
+            fd = os.open(name, flags, 0o666, dir_fd=folder)
+            break
+        except FileNotFoundError:
+            tries -= 1
+            if not tries:
+                raise
     try:
         if not S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EINVAL, "not a regular file", name)

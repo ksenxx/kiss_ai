@@ -709,7 +709,8 @@ def _in_checkout_of(path: Path, repo: Path) -> bool:
 
 
 def _repo_memory_domains(work_dir: str) -> dict[str, str]:
-    """The domain memories a run in *work_dir* attaches: the memory of its repository.
+    """The domain memories a run in *work_dir* attaches: the memory of its repository,
+    or of the plain folder it is in.
 
     A repository's memory is the sub-directory of the general memory named
     after the repository's top-level directory (slugified).  The main
@@ -731,17 +732,23 @@ def _repo_memory_domains(work_dir: str) -> dict[str, str]:
     top-level does, and a repository whose files send git out of the
     folder attaches no memory.
 
+    Outside any git work tree, the memory is the one of the nearest folder
+    that ``/git_extract_knowledge`` indexed as a plain folder and that is
+    *work_dir* or above it (:func:`kiss.core.memoryfield.folders.folder_memory_domains`).
+
     Args:
         work_dir: The run's effective working directory
             (:func:`resolve_work_dir`).  It may not exist yet (the run
             creates it); the nearest existing ancestor decides.  A
-            directory outside any git work tree attaches no domain memory.
+            directory in no git work tree and in no indexed folder
+            attaches no domain memory.
 
     Returns:
         ``{memory_name: description}`` for :class:`MemoryTools`'s *domains*.
     """
     from kiss.agents.sorcar import project_files
     from kiss.agents.sorcar.git_worktree import _for_whoever, _git_command
+    from kiss.core.memoryfield.folders import folder_memory_domains
     from kiss.core.memoryfield.pages import slugify
     from kiss.core.memoryfield.tools import GENERAL
 
@@ -761,7 +768,8 @@ def _repo_memory_domains(work_dir: str) -> dict[str, str]:
     # whose name is not valid UTF-8 is named rather than aborting the run.
     lines = os.fsdecode(result.stdout).splitlines()
     if result.returncode != 0 or len(lines) != 2:
-        return {}  # not a repository, or a bare one (no work tree)
+        # Not a repository, or a bare one (no work tree): an indexed folder, if any.
+        return folder_memory_domains(cwd)
     common_dir = (cwd / lines[0]).resolve()
     top = Path(lines[1]).resolve()
     repo = common_dir.parent if common_dir.name == ".git" else top
@@ -3381,7 +3389,7 @@ class SorcarAgent(RelentlessAgent):
             llm_response_hook: Optional hook forwarded the same way:
                 called after every model reply with an
                 :class:`~kiss.core.llm_reply.LLMReply` (text, tool calls,
-                token usage and cost); ``ALLOW`` goes on,
+                token usage and cost, model); ``ALLOW`` goes on,
                 ``end_run(result)`` ends the run with *result*.  Defaults
                 to None (no hook).
             use_memory: Per-run persistent-memory toggle

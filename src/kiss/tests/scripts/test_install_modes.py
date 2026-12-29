@@ -77,11 +77,15 @@ TREE = {
     "src/kiss/agents/seas/__init__.py": "",
     "src/kiss/agents/seas/demo/demo_sea.py": 'ADD_TO_PROMPT = "demo"\n',
     "src/kiss/webapp/media/index.html": "<html></html>\n",
+    "singularity/__init__.py": "",
+    "singularity/sdlc/__init__.py": "",
+    "singularity/sdlc/gitcheck.py": "",
 }
 """The tracked files of the tiny KISS Sorcar, beside ``install.sh`` and its task probe."""
 
 SEA = "src/kiss/agents/seas/demo/demo_sea"
 VERSION = "src/kiss/core/_version.py"
+GITCHECK = "singularity/sdlc/gitcheck.py"
 REFUSED = (
     "ERROR: {home} has a developer's install, and an install without --dev is a customer's: it "
     "would replace that one and delete the source code in {tree}. Nothing was installed or "
@@ -106,7 +110,10 @@ def files_of(tree: Path) -> list[str]:
 
 def python_sources(app: Path) -> list[str]:
     """Return the ``.py`` files of the app *app*, relative to it, its environment left out."""
-    return sorted(str(path.relative_to(app)) for path in (app / "src").rglob("*.py"))
+    return sorted(
+        str(path.relative_to(app))
+        for package in ("singularity", "src") for path in (app / package).rglob("*.py")
+    )
 
 
 class Sandbox:
@@ -476,8 +483,9 @@ def launchers(box: Sandbox) -> list[str]:
 
 
 def assert_customers(app: Path) -> None:
-    """The app *app* is a customer's: its one Python source is the version, its SEA compiled."""
-    assert python_sources(app) == [VERSION]
+    """The app *app* is a customer's: compiled, but for what is read or started as a source."""
+    assert python_sources(app) == [GITCHECK, VERSION]
+    assert (app / "singularity/__init__.pyc").exists()
     assert (app / f"{SEA}.pyc").exists()
     assert (app / f"{SEA}.declarations.json").exists()
 

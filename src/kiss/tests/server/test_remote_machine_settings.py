@@ -606,3 +606,38 @@ class TestRemoteMachineSettings(RemoteMachineCase):
             first.release()
             answers = [await self._next("tunnelStatus", forwarded=True) for _ in range(2)]
         self.assertEqual([answer["generation"] for answer in answers], [1, 2])
+        # So does a sign-out that follows a pick (the sheet's "Stop" of the
+        # free tunnel its owner has just turned on): sent to the box on a
+        # queue apart from the picks, it was there first, and the box took
+        # up last the pick that the stop was to take back.  The pick goes
+        # to the box with the remote password it was made with, which the
+        # box holds against the one it has: its save to the box may have
+        # failed on the way.
+        carried: list[dict[str, Any]] = []
+
+        def sending_the_choice(local: dict[str, Any]) -> bool:
+            """Pause matcher at ``MachineLink.request``: the pick, which is kept in *carried*."""
+            if not _sends("setTunnelMode", local):
+                return False
+            carried.append(dict(local["cmd"]))
+            return True
+
+        with Pause(mach.MachineLink.request.__code__, sending_the_choice) as first:
+            await self._send({
+                **pick, "mode": "cloudflare", "passwordOnly": True, "remotePassword": "pw-typed",
+                "generation": 1,
+            })
+            self.assertTrue(await asyncio.to_thread(first.paused.wait, REPLY_SECONDS))
+            await self._send({"type": "tunnelLogout", "machine": "box", "generation": 2})
+            await self._send({"type": "getTunnelStatus", "machine": "box", "generation": 3})
+            answers = [await self._next("tunnelStatus", forwarded=True)]
+            while answers[-1]["generation"] != 3:
+                answers.append(await self._next("tunnelStatus", forwarded=True))
+            first.release()
+            while len(answers) < 3:
+                answers.append(await self._next("tunnelStatus", forwarded=True))
+        self.assertEqual([answer["generation"] for answer in answers], [3, 1, 2])
+        self.assertEqual(
+            [(sent["mode"], sent["passwordOnly"], sent["remotePassword"]) for sent in carried],
+            [("cloudflare", True, "pw-typed")],
+        )

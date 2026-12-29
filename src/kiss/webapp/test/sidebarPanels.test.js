@@ -102,8 +102,8 @@ const {test, report} = makeRunner({windows});
  * it is (`navigator.userAgent`); a phone's (UA_IPHONE) boots the phone
  * page, whose composer starts folded.  `app` opens that tile on the
  * Apps grid.  `machines` loads the Machines list script as well as its
- * window.  `expand` loads media/panelExpand.js: the sub panels have the
- * buttons that make them fill the window.
+ * window.  `expand` loads media/panelExpand.js: the Recommendations
+ * have the button that makes them fill the window.
  */
 function makePage(opts) {
   const {
@@ -658,8 +658,9 @@ async function main() {
     );
     assert.strictEqual(
       el(win, 'machines-app').parentElement,
-      el(win, 'app-dock'),
+      el(win, 'meta-app-host'),
     );
+    assert.ok(el(win, 'machines-app').hidden, 'built, not open');
     const polls = () => intervals.filter(i => i.ms === 30000);
     assert.strictEqual(polls().length, 0, 'no poll before the daemon answers');
     send(win, {type: 'cronJobs', jobs: []});
@@ -692,7 +693,8 @@ async function main() {
       ['schedule', 'Schedule', 'Reload the scheduled jobs'],
     ]) {
       const app = el(win, id + '-app');
-      assert.strictEqual(app.parentElement, el(win, 'app-dock'));
+      assert.strictEqual(app.parentElement, el(win, 'meta-app-host'));
+      assert.ok(app.hidden, id + ' is closed until its icon is pressed');
       showApp(win, id);
       const bar = app.querySelector('.kapp-bar');
       assert.strictEqual(bar.querySelector('.kapp-title').textContent, title);
@@ -902,9 +904,10 @@ async function main() {
     );
     assert.strictEqual(rows[1].querySelector('.sched-last-chat'), null);
     assert.strictEqual(rows[2].querySelector('.sched-last-chat'), null);
-    // On a narrow page the Schedule tab has the screen until the
-    // last-run link gives it to the chat, at the run's task.
-    assert.ok(win.document.body.classList.contains('content-tab-open'));
+    // On a narrow page the Schedule app shows in the right sidebar's
+    // drawer until the last-run link gives the screen to the chat,
+    // at the run's task.
+    assert.ok(el(win, 'meta-panel').classList.contains('open'));
     posted.length = 0;
     link.click();
     const resume = ofType(posted, 'resumeSession');
@@ -916,7 +919,6 @@ async function main() {
       'summarize my email',
       'the chat pane shows the task while the chat loads',
     );
-    assert.ok(!win.document.body.classList.contains('content-tab-open'));
     assert.ok(
       !el(win, 'meta-panel').classList.contains('open'),
       'the drawer closed',
@@ -2033,11 +2035,12 @@ async function main() {
     // An example goes into the chat's text box, which takes the keyboard.
     pane.querySelector('.machines-example button').click();
     eq(el(win, 'task-input').value, '/machine add user@host');
-    // On a phone the app's tab shows in place of the chat: the example
-    // brings back the chat the user came from (not the one that first
-    // opened the app), and the text put in its box, on screen.
+    // On a phone the app shows in the right sidebar's drawer.  Over a
+    // file that stands in the place of the chat, the example closes
+    // the drawer and brings back the chat the user came from (not
+    // the one that owns the file), and the text put in its box, on
+    // screen.
     const phone = makePage({
-      app: 'machines',
       machines: true,
       desktop: false,
       userAgent: UA_IPHONE,
@@ -2045,15 +2048,26 @@ async function main() {
     send(phone, {type: 'configData', config: {}, machine: 'laptop'});
     send(phone, {type: 'machines', machines: MACHINES, checkedAt: 1});
     const api = phone._testApi;
-    const shown = () => api.openTabs().find(t => t.id === api.getActiveTabId());
-    assert.ok(shown().isContentTab, 'the Machines app is on screen');
+    send(phone, {
+      type: 'fileContent',
+      tabId: api.getActiveTabId(),
+      path: '/ws/notes.txt',
+      name: 'notes.txt',
+      content: 'hi\n',
+      version: 'v1',
+    });
+    const file = api.openTabs().find(t => t.isContentTab);
     api.createNewTab();
     const second = api.getActiveTabId();
+    api.switchToTab(file.id);
     showApp(phone, 'machines');
-    assert.ok(shown().isContentTab, 'the Machines app is on screen again');
+    const drawer = el(phone, 'meta-panel');
+    assert.ok(drawer.classList.contains('open'), 'the Machines app is on screen');
+    eq(api.getActiveTabId(), file.id, 'over the file');
     el(phone, 'meta-machines-pane')
       .querySelector('.machines-example button').click();
     eq(el(phone, 'task-input').value, '/machine add user@host');
+    assert.ok(!drawer.classList.contains('open'), 'the drawer closed');
     eq(api.getActiveTabId(), second, 'the chat the user came from is back');
     // The daemon away: the row stops waiting for its answer.
     send(win, {type: 'daemonStatus', connected: false});
@@ -2464,24 +2478,61 @@ async function main() {
     const line = el(win, 'meta-launcher-status');
     const grid = el(win, 'meta-launcher');
     const row = box.parentElement;
-    // The row is the first thing under the section's header, in the
-    // style of the Connectors row and with its own screen-reader
-    // label; the line that says when no tile is left is between it
-    // and the grid.
+    const top = row.parentElement;
+    const section = el(win, 'meta-launcher-section');
+    // The section has no title row and no button to fold it by: the
+    // search row, in the style of the Connectors row and with its own
+    // screen-reader label, is the first thing on show in the panel's
+    // first section (the back button of an open app, before it, is
+    // hidden over the grid); the line that says when no tile is left
+    // is between it and the grid.
     assert.strictEqual(
-      row.previousElementSibling.className,
-      'sidebar-hdr meta-section-hdr',
+      section.querySelector('.sidebar-hdr, .meta-section-toggle'),
+      null,
     );
+    assert.strictEqual(
+      el(win, 'meta-panel').querySelector('.meta-section'),
+      section,
+    );
+    assert.strictEqual(section.firstElementChild, top);
+    assert.strictEqual(top.className, 'meta-section-top');
+    assert.strictEqual(top.firstElementChild, el(win, 'meta-app-back'));
+    assert.ok(el(win, 'meta-app-back').hidden);
+    assert.strictEqual(el(win, 'meta-app-back').nextElementSibling, row);
     assert.strictEqual(row.className, 'skills-search');
     assert.strictEqual(row.getAttribute('role'), 'search');
     assert.strictEqual(box.getAttribute('aria-label'), 'Search apps by name');
-    assert.strictEqual(row.nextElementSibling, line);
+    assert.strictEqual(top.nextElementSibling, line);
     assert.strictEqual(line.nextElementSibling, grid);
     assert.strictEqual(line.className, 'meta-info-status skills-status');
     assert.strictEqual(line.getAttribute('aria-live'), 'polite');
+    // The free apps by name, then those of the enterprise version by
+    // name (which ones those are differs between the page of a
+    // release and the whole product:
+    // sidebarFooterStripViewButtons.test.js).
     const all = shownTiles(win);
-    eq(all.slice(0, 2), ['Terminal', 'Browser']);
-    assert.ok(all.includes('Source Control') && all.includes('Spend'));
+    const free = [
+      'Browser',
+      'Connectors',
+      'Explorer',
+      'Extensions',
+      'Machines',
+      'Plugins',
+      'Schedule',
+      'Skills',
+      'Source Control',
+      'Spend',
+      'Terminal',
+    ];
+    const others = all.slice(free.length);
+    eq(all.slice(0, free.length), free);
+    assert.ok(others.includes('Calendar') && others.includes('Documents'));
+    eq(
+      others,
+      others
+        .slice()
+        .sort((a, b) => a.localeCompare(b, 'en', {sensitivity: 'base'})),
+    );
     const sent = posted.length;
     // The text, whatever its case and the blanks around it, in the
     // name a tile shows ...
@@ -2496,6 +2547,23 @@ async function main() {
     assert.strictEqual(line.textContent, '');
     // Blanks ask for nothing.
     eq(searchTiles(win, '   '), all);
+    // The apps of KISS Office are tiles of the grid like the others,
+    // each where its name puts it, and the name of the suite, which
+    // each says in data-suite, asks for all seven: in no name that
+    // they show is "office".
+    eq(searchTiles(win, 'Office'), [
+      'Calendar',
+      'Chat',
+      'Documents',
+      'Drive',
+      'Meetings',
+      'Presentations',
+      'Spreadsheets',
+    ]);
+    assert.strictEqual(line.textContent, '');
+    eq(searchTiles(win, 'kiss off'), searchTiles(win, 'Office'));
+    eq(searchTiles(win, 'calen'), ['Calendar']);
+    eq(searchTiles(win, ''), all);
     // A tile that comes late is asked the same question (one without
     // a name for assistive technology by the name it shows) ...
     eq(searchTiles(win, 'zzz'), []);
@@ -2538,7 +2606,7 @@ async function main() {
     const all = shownTiles(win);
     const opened = () =>
       Array.from(
-        win.document.querySelectorAll('.kapp-tab-view .kapp'),
+        win.document.querySelectorAll('#meta-app-host .kapp:not([hidden])'),
         app => app.id,
       );
     box.focus();
@@ -2550,11 +2618,14 @@ async function main() {
     pressKey(win, box, {key: 'ArrowDown'});
     pressKey(win, clear, {key: 'Enter'});
     eq(opened(), []);
-    pressKey(win, box, {key: 'Enter'});
+    // The Enter that opens the app is spent on it: the app's back
+    // button has the keyboard by then, and would be pressed by it.
+    assert.ok(pressKey(win, box, {key: 'Enter'}));
     eq(opened(), ['spend-app']);
-    // With no tile left the key opens nothing.
+    assert.strictEqual(win.document.activeElement, el(win, 'meta-app-back'));
+    // With no tile left the key opens nothing, and is not spent.
     eq(searchTiles(win, 'zzz'), []);
-    pressKey(win, box, {key: 'Enter'});
+    assert.ok(!pressKey(win, box, {key: 'Enter'}));
     eq(opened(), ['spend-app']);
     // The × is there while the box has a text; it empties the box
     // and leaves the keyboard in it.
@@ -2601,11 +2672,11 @@ async function main() {
     const main = el(win, 'connectors-app').querySelector('.kapp-main');
     assert.strictEqual(row, main.firstElementChild);
     assert.strictEqual(row.nextElementSibling, el(win, 'meta-apps-pane'));
-    const view = row.closest('.kapp-tab-view');
+    const view = row.closest('.kapp');
     showApp(win, 'schedule');
-    assert.strictEqual(view.style.display, 'none');
+    assert.ok(view.hidden);
     showApp(win, 'connectors');
-    assert.notStrictEqual(view.style.display, 'none');
+    assert.ok(!view.hidden);
     assert.ok(!row.hidden);
     // What is typed narrows the grid at once to the apps with it in
     // their name, whatever the case, the blanks around it left out.
@@ -2673,10 +2744,13 @@ async function main() {
   });
 
   await test("Connectors: Escape empties the search box and closes nothing else; in an empty box the key is not the box's", () => {
+    // A narrow page: the app shows in the right sidebar's drawer,
+    // which Escape closes.
     const {win} = makePage({app: 'connectors', desktop: false});
     send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
     const box = el(win, 'meta-apps-query');
-    assert.ok(!el(win, 'meta-panel').classList.contains('open'));
+    const panel = el(win, 'meta-panel');
+    assert.ok(panel.classList.contains('open'));
     clickApp(win, 'slack');
     const accounts = appWindow(win);
     assert.ok(accounts);
@@ -2696,7 +2770,7 @@ async function main() {
     for (const ime of [{isComposing: true}, {keyCode: 229}]) escape(ime);
     assert.strictEqual(box.value, 'sl');
     // A plain one is the box's: the text goes, every tile is back,
-    // and the keyboard and the window of accounts stay.
+    // and the keyboard, the window of accounts and the drawer stay.
     const bubbled = [];
     win.document.addEventListener('keydown', e => bubbled.push(e.key));
     assert.ok(escape());
@@ -2705,8 +2779,9 @@ async function main() {
     eq(shownApps(win), ['brave', 'gmail', 'matrix', 'slack']);
     assert.strictEqual(win.document.activeElement, box);
     assert.strictEqual(appWindow(win), accounts);
+    assert.ok(panel.classList.contains('open'));
     // With nothing to clear the box lets the key reach the page.
-    assert.ok(!escape());
+    escape();
     eq(bubbled, ['Escape']);
   });
 
@@ -4607,7 +4682,7 @@ async function main() {
       [firstTab],
     );
     showApp(win, 'connectors');
-    assert.ok(win.document.body.classList.contains('content-tab-open'));
+    assert.ok(el(win, 'meta-panel').classList.contains('open'));
     posted.length = 0;
     clickApp(win, 'slack');
     addAccount(win);
@@ -4646,7 +4721,10 @@ async function main() {
     // be retired); switching back shows the draft again.
     const connectTab = win._testApi.getActiveTabId();
     assert.notStrictEqual(connectTab, firstTab, 'a new chat is on screen');
-    assert.ok(!win.document.body.classList.contains('content-tab-open'));
+    assert.ok(
+      !el(win, 'meta-panel').classList.contains('open'),
+      'the drawer closed over it',
+    );
     assert.strictEqual(
       submit.tabId,
       connectTab,
@@ -4709,10 +4787,13 @@ async function main() {
     const {win} = makePage();
     const section = el(win, 'meta-recommendations');
     const empty = el(win, 'meta-recommendations-empty');
-    // What the body shows between its two step buttons.
+    // What the body shows between its two step buttons: the list of
+    // the cards or a line in its place.  (The two buttons of the card
+    // on show, which follow the list, are shown with it by the
+    // stylesheet.)
     const shown = () =>
       Array.from(el(win, 'meta-recommendations-body').children)
-        .filter(child => !child.dataset.step && !child.hidden)
+        .filter(child => child.id && !child.hidden)
         .filter(child => child.textContent)
         .map(child => child.id);
     assert.ok(!section.hidden, 'visible before the first reply');
@@ -4747,85 +4828,117 @@ async function main() {
     );
     assert.strictEqual(recommendationRows(win).length, 0);
 
+    // A sentence the reply lists twice, the blanks around it aside, is
+    // one task.
     send(win, {
       type: 'recommendations',
       generatedAt: iso(-23),
-      tasks: [' ' + FIVE_TASKS[0] + ' ', ...FIVE_TASKS.slice(1)],
+      tasks: [' ' + FIVE_TASKS[0] + ' ', ...FIVE_TASKS.slice(1), FIVE_TASKS[0]],
     });
     eq(shown(), ['meta-recommendations-list']);
-    // Folding Apps leaves the card visible. Replies still update the
-    // card without reopening Apps or folding Recommendations.
-    const apps = el(win, 'meta-launcher-section');
-    const toggle = apps.querySelector('.meta-section-toggle');
-    toggle.click();
+    eq(
+      recommendationRows(win).map(r => r.dataset.task),
+      FIVE_TASKS,
+    );
+    // A reply with other tasks changes the card's rows and folds
+    // nothing.
     send(win, {type: 'recommendations', tasks: FIVE_TASKS.slice(1)});
-    assert.ok(apps.classList.contains('collapsed'));
     assert.ok(!section.hidden && !section.classList.contains('collapsed'));
     eq(
-      recommendationRows(win).map(r => r.textContent),
+      recommendationRows(win).map(r => r.dataset.task),
       FIVE_TASKS.slice(1),
     );
-    toggle.click();
     send(win, {type: 'recommendations', tasks: FIVE_TASKS});
-    assert.ok(!apps.classList.contains('collapsed'));
     assert.ok(!section.hidden && !section.classList.contains('collapsed'));
-    // The section holds its header (the chevron that folds it) and its
-    // body, the cards between the two step buttons, after the two
-    // lines that stand in their place while there is none: no position
-    // counter, no refresh button.  The search row of the list of all
-    // the tasks and the line under it are between the two, the row
-    // hidden and the line empty while the section is the card.
+    // The section has no title row: it holds its body, the cards
+    // between the two step buttons, after the two lines that stand in
+    // their place while there is none: no position counter, no refresh
+    // button.  The search row of the list of all the tasks and the
+    // line under it come first, the row hidden and the line empty
+    // while the section is the card.  The button that folds the card
+    // is in the body, in the group that follows the list.
     const body = el(win, 'meta-recommendations-body');
+    assert.strictEqual(
+      section.querySelector('.meta-section-hdr, .sidebar-hdr'),
+      null,
+    );
     eq(
       Array.from(section.children, child => child.id || child.className),
       [
-        'sidebar-hdr meta-section-hdr',
-        'meta-recommendations-search',
+        'meta-section-top',
         'meta-recommendations-none',
         'meta-recommendations-body',
       ],
     );
-    assert.ok(el(win, 'meta-recommendations-search').hidden);
+    const searchRow = section.firstElementChild;
+    assert.ok(searchRow.hidden);
+    eq(
+      Array.from(searchRow.children, child => child.id),
+      ['meta-recommendations-search'],
+    );
     assert.strictEqual(el(win, 'meta-recommendations-none').textContent, '');
     eq(
-      Array.from(body.children, child => child.id || child.dataset.step),
+      Array.from(
+        body.children,
+        child => child.id || child.dataset.step || child.className,
+      ),
       [
         '-1',
         'meta-recommendations-status',
         'meta-recommendations-empty',
         'meta-recommendations-list',
+        'recommendation-tools',
         '1',
       ],
     );
     eq(
-      Array.from(
-        section.querySelectorAll('button'),
-        btn => btn.getAttribute('aria-label') || btn.textContent,
+      Array.from(section.querySelectorAll('button'), btn =>
+        btn.getAttribute('aria-label'),
       ),
       [
-        'Recommendations',
         'Clear search',
         'Previous recommendation',
+        'Collapse the recommendation',
         'Next recommendation',
       ],
     );
-    assert.strictEqual(
-      el(win, 'meta-recommendations-list').textContent,
-      FIVE_TASKS.join(''),
-    );
-    const rows = recommendationRows(win);
     eq(
-      rows.map(r => r.textContent),
-      FIVE_TASKS,
+      Array.from(
+        body.querySelector('.recommendation-tools').children,
+        child => child.className,
+      ),
+      ['meta-section-toggle'],
     );
+    // A row is a card: the icon and the name of its task's kind, the
+    // arrow that says what a press does, and the sentence.  The two
+    // drawings say nothing to a screen reader.
+    const rows = recommendationRows(win);
     eq(
       rows.map(r => r.dataset.task),
       FIVE_TASKS,
     );
+    eq(
+      rows.map(r => r.textContent),
+      ['Bug fix', 'Build', 'Operations', 'Review', 'Writing'].map(
+        (kind, at) => kind + FIVE_TASKS[at],
+      ),
+    );
     for (const row of rows) {
       assert.strictEqual(row.tabIndex, 0);
       assert.strictEqual(row.dataset.tooltip, 'Open a new chat with this task');
-      assert.ok(row.querySelector('.sidebar-panel-name'));
+      eq(
+        Array.from(row.children, part => [
+          part.getAttribute('class'),
+          part.getAttribute('aria-hidden'),
+        ]),
+        [
+          ['recommendation-icon', 'true'],
+          ['recommendation-kind', null],
+          ['recommendation-go', 'true'],
+          ['sidebar-panel-name', null],
+        ],
+      );
+      assert.ok(row.querySelector('.recommendation-icon > svg'));
     }
     // A reply without a time shows the rows too.
     send(win, {type: 'recommendations', tasks: FIVE_TASKS.slice(0, 2)});
@@ -4838,6 +4951,53 @@ async function main() {
     assert.ok(!section.hidden);
     eq(shown(), ['meta-recommendations-empty']);
     assert.ok(!section.classList.contains('collapsed'));
+  });
+
+  await test('Recommendations: a card names the kind of its task, told by the verb the sentence opens with', () => {
+    const {win} = makePage();
+    // The sentence, its kind and the name the card shows for it.
+    const kinds = [
+      ['Fix the flaky upload test', 'fix', 'Bug fix'],
+      ['Verify that the backup ran last night', 'check', 'Review'],
+      ['Find out why the daemon restarts at noon', 'research', 'Research'],
+      ['Compare the cost of the two models', 'analysis', 'Analysis'],
+      ['Draft the release notes of version 2', 'write', 'Writing'],
+      ['Reply to the review of the parser change', 'message', 'Message'],
+      ['Block an hour for the design review', 'plan', 'Planning'],
+      ['Archive the logs of last month', 'housekeeping', 'Housekeeping'],
+      ['Rerun the nightly benchmark', 'ops', 'Operations'],
+      ['Turn the weekly report into a dashboard', 'build', 'Build'],
+      // The verb counts whatever its case, and as a whole word only.
+      ['FIX the build of the docs', 'fix', 'Bug fix'],
+      ['Fixtures of the parser tests are out of date', 'idea', 'Idea'],
+      // A sentence that names a calendar is a plan, unless it opens
+      // with the verb of a kind that comes before.
+      ['Put the design review on my calendar', 'plan', 'Planning'],
+      ['Check my calendar for clashes on Friday', 'check', 'Review'],
+      // Any other sentence is an idea.
+      ['Three chats this week asked the same question', 'idea', 'Idea'],
+    ];
+    send(win, {type: 'recommendations', tasks: kinds.map(([task]) => task)});
+    const rows = recommendationRows(win);
+    eq(
+      rows.map(row => [
+        row.dataset.task,
+        row.dataset.kind,
+        row.querySelector('.recommendation-kind').textContent,
+      ]),
+      kinds,
+    );
+    // Each kind has a drawing of its own.
+    const drawings = new Map(
+      rows.map(row => [
+        row.querySelector('.recommendation-icon svg').innerHTML,
+        row.dataset.kind,
+      ]),
+    );
+    eq(
+      [...drawings.values()].sort(),
+      [...new Set(kinds.map(([, kind]) => kind))].sort(),
+    );
   });
 
   await test('activating a recommendation opens a new chat with the task in the composer, unsent', () => {
@@ -5089,7 +5249,12 @@ async function main() {
     eq(recommendationsShown(win), [0]);
     eq(dropped(), [A, B, C, D]);
     assert.strictEqual(cycles().length, 0);
-    assert.ok([...steps].every(btn => btn.disabled));
+    // No task comes after it; the ones that were on show before it
+    // are behind the < button still.
+    eq(
+      [...steps].map(btn => btn.disabled),
+      [false, true],
+    );
     // Other tasks start at their first; none ends the rotation.
     reply(FIVE_TASKS.slice(0, 3));
     eq(recommendationsShown(win), [0]);
@@ -5102,7 +5267,7 @@ async function main() {
     assert.strictEqual(cycles().length, 0);
   });
 
-  await test('Recommendations: the < and > buttons step to the task before and after, which then has its 30 seconds', () => {
+  await test('Recommendations: the > button steps to the next task and the < button back to the one shown before, which then has its 30 seconds', () => {
     const {win, intervals, tick} = makePage();
     const body = el(win, 'meta-recommendations-body');
     const list = el(win, 'meta-recommendations-list');
@@ -5111,10 +5276,14 @@ async function main() {
     const back = () => list.classList.contains('recommendation-back');
     const reply = tasks =>
       send(win, {type: 'recommendations', generatedAt: NOW, tasks});
-    // The buttons stand left and right of the cards and say what they do.
+    // The buttons stand left and right of the cards and say what they
+    // do.  Between the cards and the > button is the group of the
+    // card's own two buttons, which lies over the card's corner.
+    const tools = list.nextElementSibling;
     assert.strictEqual(body.firstElementChild, prev);
     assert.strictEqual(prev.nextElementSibling.id, 'meta-recommendations-status');
-    assert.strictEqual(list.nextElementSibling, next);
+    assert.strictEqual(tools.className, 'recommendation-tools');
+    assert.strictEqual(tools.nextElementSibling, next);
     assert.strictEqual(body.lastElementChild, next);
     for (const [btn, name] of [
       [prev, 'Previous recommendation'],
@@ -5127,36 +5296,49 @@ async function main() {
     // A lone task has none before or after it.
     reply(FIVE_TASKS.slice(0, 1));
     assert.ok(prev.disabled && next.disabled);
+    // More tasks come after it; none was on show before it.
     reply(FIVE_TASKS);
-    assert.ok(!prev.disabled && !next.disabled);
+    assert.ok(prev.disabled && !next.disabled);
     // > shows the next task, which slides in as the rotation's does.
     next.click();
     eq(recommendationsShown(win), [1]);
     eq(slides(), ['out', 'in', '', '', '']);
-    assert.ok(!back());
-    // < shows the one before, sliding the other way; before the first
-    // comes the last, and after the last the first.
+    assert.ok(!back() && !prev.disabled);
+    // < shows the one that was on show before it, sliding the other
+    // way.  None was on show before that one: the button goes, and
+    // the keyboard it has is the card's.
+    prev.focus();
     prev.click();
     eq(recommendationsShown(win), [0]);
     eq(slides(), ['in', 'out', '', '', '']);
-    assert.ok(back());
+    assert.ok(back() && prev.disabled);
+    assert.strictEqual(win.document.activeElement, recommendationRows(win)[0]);
+    // (The keyboard leaves the card: the rotation waits while it is
+    // there.)
+    win.document.activeElement.blur();
+    // > goes forth again and on through the list, from its last task
+    // to its first ...
+    for (const at of [1, 2, 3, 4, 0]) {
+      next.click();
+      eq(recommendationsShown(win), [at]);
+      assert.ok(!back());
+    }
+    eq(slides(), ['in', '', '', '', 'out']);
+    // ... and < goes back the way the card came, which is not the
+    // list's order: the last task was on show before the first.
     prev.click();
     eq(recommendationsShown(win), [4]);
     eq(slides(), ['out', '', '', '', 'in']);
-    next.click();
-    eq(recommendationsShown(win), [0]);
-    eq(slides(), ['in', '', '', '', 'out']);
-    assert.ok(!back());
     // The task a step shows has its 30 seconds: the rotation's time
-    // starts over, and its next step slides forward whatever the last
-    // one did.
+    // starts over, and its next step goes forward, to the task that
+    // was on show after this one.
     tick(20000);
     prev.click();
-    eq(recommendationsShown(win), [4]);
+    eq(recommendationsShown(win), [3]);
     tick(29999);
-    eq(recommendationsShown(win), [4]);
+    eq(recommendationsShown(win), [3]);
     tick(1);
-    eq(recommendationsShown(win), [0]);
+    eq(recommendationsShown(win), [4]);
     assert.ok(!back());
     assert.strictEqual(recommendationCycles(intervals).length, 1);
     // A press with the mouse leaves no focus on the button, so the
@@ -5166,40 +5348,192 @@ async function main() {
     next.dispatchEvent(
       new win.MouseEvent('click', {bubbles: true, cancelable: true, detail: 1}),
     );
-    eq(recommendationsShown(win), [1]);
+    eq(recommendationsShown(win), [0]);
     assert.notStrictEqual(win.document.activeElement, next);
+    // (The turn drops the task the turn before took off show, the
+    // fourth: the fifth is the list's fourth row from here on.)
     tick(30000);
-    eq(recommendationsShown(win), [2]);
+    eq(recommendationsShown(win), [1]);
     next.focus();
     next.click();
     assert.strictEqual(win.document.activeElement, next);
     tick(60000);
-    eq(recommendationsShown(win), [3]);
+    eq(recommendationsShown(win), [2]);
   });
 
-  await test('Recommendations: the chevron folds the card away and the rotation rests until it is back', () => {
-    const {win, intervals, tick} = makePage();
+  await test('Recommendations: the < button brings back a task that was on show and is listed no more, as a card that opens it', () => {
+    const {win, posted, tick} = makePage();
+    const body = el(win, 'meta-recommendations-body');
+    const [prev, next] = body.querySelectorAll('.recommendation-step');
+    const [A, B, C, D, E] = FIVE_TASKS;
+    const reply = tasks =>
+      send(win, {type: 'recommendations', generatedAt: NOW, tasks});
+    const sent = type => posted.filter(m => m.type === type);
+    /** The rows by their task's letter: the one on show in brackets,
+     * one of a task that is listed no more with a star. */
+    const cards = () =>
+      recommendationRows(win)
+        .map(row => {
+          const name =
+            'ABCDE'[FIVE_TASKS.indexOf(row.dataset.task)] +
+            (row.classList.contains('recommendation-past') ? '*' : '');
+          return row.hasAttribute('inert') ? name : '[' + name + ']';
+        })
+        .join(' ');
+    // Two turns: A was on show, then B, and C is; A is listed no more.
+    reply(FIVE_TASKS);
+    tick(60000);
+    assert.strictEqual(cards(), 'B [C] D E');
+    eq(
+      sent('recommendationSeen').map(m => m.task),
+      [A],
+    );
+    // < shows B, then A, which has a row again, the list's last: a
+    // card like the others.  None was on show before it.
+    prev.click();
+    assert.strictEqual(cards(), '[B] C D E');
+    prev.click();
+    assert.strictEqual(cards(), 'B C D E [A*]');
+    assert.ok(prev.disabled && !next.disabled);
+    const past = recommendationRows(win)[4];
+    eq(
+      [past.dataset.kind, past.querySelector('.sidebar-panel-name').textContent],
+      ['fix', A],
+    );
+    // Opening it tells the daemon so, as the last of the listed tasks.
+    past.click();
+    assert.strictEqual(el(win, 'task-input').value, A);
+    eq(sent('recommendationClicked'), [
+      {type: 'recommendationClicked', task: A, position: 4, shown: 4},
+    ]);
+    // > goes forth the way the card came.  The row slides out, and is
+    // gone at the step after.
+    next.click();
+    assert.strictEqual(cards(), '[B] C D E A*');
+    eq(recommendationSlides(win), ['in', '', '', '', 'out']);
+    next.click();
+    assert.strictEqual(cards(), 'B [C] D E');
+    // The rotation goes forth that way too, and brings back the same
+    // a task it has dropped since: B, which C's turn took off show.
+    prev.click();
+    prev.click();
+    tick(30000);
+    assert.strictEqual(cards(), 'C D E A* [B*]');
+    eq(
+      sent('recommendationSeen').map(m => m.task),
+      [A, B],
+    );
+    tick(60000);
+    assert.strictEqual(cards(), 'C [D] E');
+    eq(
+      sent('recommendationSeen').map(m => m.task),
+      [A, B],
+      'a task that is listed no more is not dropped again',
+    );
+    // A reply with the list as it is leaves a card that was brought
+    // back on show; one that lists its task again has it as a row of
+    // the list, on show still.
+    prev.click();
+    prev.click();
+    assert.strictEqual(cards(), 'C D E [B*]');
+    reply([C, D, E]);
+    assert.strictEqual(cards(), 'C D E [B*]');
+    reply([B, C, D, E]);
+    assert.strictEqual(cards(), '[B] C D E');
+    // Another list starts at its first task, which comes after the
+    // one that was on show: < leads back to that one, and what had
+    // been shown after it (C, then D) is not on the way forth.
+    reply([E, D]);
+    assert.strictEqual(cards(), '[E] D');
+    prev.click();
+    assert.strictEqual(cards(), 'E D [B*]');
+    next.click();
+    next.click();
+    assert.strictEqual(cards(), 'E [D]');
+    // A list of one task has no next: the > button that led to it
+    // goes, and the keyboard it has is the card's.
+    reply([A, B]);
+    tick(60000);
+    assert.strictEqual(cards(), '[B]');
+    assert.ok(!prev.disabled && next.disabled);
+    prev.click();
+    assert.strictEqual(cards(), 'B [A*]');
+    assert.ok(!prev.disabled, 'D was on show before A');
+    next.focus();
+    next.click();
+    assert.strictEqual(cards(), '[B] A*');
+    assert.ok(next.disabled);
+    assert.strictEqual(win.document.activeElement, recommendationRows(win)[0]);
+    // A list without a task ends the way back.
+    reply([]);
+    reply(FIVE_TASKS);
+    assert.ok(prev.disabled && !next.disabled);
+  });
+
+  await test('Recommendations: the < button goes back through the last 50 tasks that were on show', () => {
+    const {win} = makePage();
+    const [prev, next] = el(win, 'meta-recommendations-body').querySelectorAll(
+      '.recommendation-step',
+    );
+    const tasks = Array.from({length: 52}, (_, at) => 'Check item ' + at);
+    send(win, {type: 'recommendations', generatedAt: NOW, tasks});
+    for (let at = 1; at < tasks.length; at++) next.click();
+    eq(recommendationsShown(win), [51]);
+    // 52 tasks came on show: 49 steps lead back to the third of them,
+    // the oldest the way back still holds.
+    for (let step = 0; step < 49; step++) {
+      assert.ok(!prev.disabled, 'step ' + step);
+      prev.click();
+    }
+    assert.ok(prev.disabled);
+    eq(recommendationsShown(win), [2]);
+  });
+
+  await test('Recommendations: the fold button in the card folds it to one line, where the rotation rests until the card is whole again', () => {
+    const {win, posted, intervals, tick} = makePage();
     const section = el(win, 'meta-recommendations');
     const toggle = section.querySelector('.meta-section-toggle');
+    const inp = el(win, 'task-input');
     const cycles = () => recommendationCycles(intervals);
     const reply = tasks =>
       send(win, {type: 'recommendations', generatedAt: NOW, tasks});
+    const opened = () =>
+      posted.filter(m => m.type === 'recommendationClicked').map(m => m.task);
+    /** What the fold button says: its state, its name and its tooltip. */
+    const says = () => [
+      toggle.getAttribute('aria-expanded'),
+      toggle.getAttribute('aria-label'),
+      toggle.dataset.tooltip,
+    ];
+    const folds = 'Collapse the recommendation';
+    const unfolds = 'Show the whole recommendation';
     reply(FIVE_TASKS);
     tick(30000);
     eq(recommendationsShown(win), [1]);
+    eq(says(), ['true', folds, folds]);
+    // The button is named for what a press on it does next.  A press
+    // on it is none on the card under it: no chat opens.
     toggle.click();
     assert.ok(section.classList.contains('collapsed'));
-    assert.strictEqual(toggle.getAttribute('aria-expanded'), 'false');
+    eq(says(), ['false', unfolds, unfolds]);
+    assert.strictEqual(inp.value, '');
+    eq(opened(), []);
+    // The card stays on show, on its task, which waits.
+    eq(recommendationsShown(win), [1]);
     tick(90000);
     eq(recommendationsShown(win), [1], 'the task on show waits');
     // Other tasks arriving meanwhile wait at their first as well.
     reply(FIVE_TASKS.slice(1));
     tick(110000);
     eq(recommendationsShown(win), [0]);
-    // Unfolded, the task on show has its 30 seconds.
+    // Unfolded, the task on show has its 30 seconds, also when the
+    // keyboard unfolded it and is on the button still: the button is
+    // the section's, and who is on it is not at the task.
+    toggle.focus();
     toggle.click();
     assert.ok(!section.classList.contains('collapsed'));
-    assert.strictEqual(toggle.getAttribute('aria-expanded'), 'true');
+    eq(says(), ['true', folds, folds]);
+    assert.strictEqual(win.document.activeElement, toggle);
     assert.strictEqual(cycles().length, 1, 'one timer at a time');
     tick(29999);
     eq(recommendationsShown(win), [0]);
@@ -5211,23 +5545,51 @@ async function main() {
     toggle.click();
     send(win, {type: 'tipsData', tips: [], show: false, version: '2026.11.23'});
     assert.ok(!section.classList.contains('collapsed'));
+    eq(says(), ['true', folds, folds]);
     tick(30000);
     eq(
       recommendationRows(win).map(row => row.dataset.task),
       FIVE_TASKS.slice(2),
     );
     eq(recommendationsShown(win), [1]);
+    // A press on the folded card opens its task, as on the whole one.
+    toggle.click();
+    recommendationRows(win)[1].click();
+    assert.strictEqual(inp.value, FIVE_TASKS[3]);
+    eq(opened(), [FIVE_TASKS[3]]);
+  });
+
+  await test('Recommendations: the two buttons over the card have a ground of their own while the text of a tall card is scrolled under them', () => {
+    const {win} = makePage();
+    const list = el(win, 'meta-recommendations-list');
+    const tools = list.nextElementSibling;
+    const scrollTo = top => {
+      list.scrollTop = top;
+      list.dispatchEvent(new win.Event('scroll'));
+    };
+    send(win, {type: 'recommendations', generatedAt: NOW, tasks: FIVE_TASKS});
+    assert.strictEqual(tools.className, 'recommendation-tools');
+    scrollTo(12);
+    assert.strictEqual(tools.className, 'recommendation-tools over-text');
+    scrollTo(0);
+    assert.strictEqual(tools.className, 'recommendation-tools');
   });
 
   await test('Recommendations: filling the window, the section lists every task under a search box and the rotation rests; back at its size it is the card, on the task it was on', () => {
     const {win, intervals, tick} = makePage({expand: true});
     const section = el(win, 'meta-recommendations');
     const search = el(win, 'meta-recommendations-search');
+    const searchRow = search.parentElement;
     const box = el(win, 'meta-recommendations-query');
     const clear = el(win, 'meta-recommendations-query-clear');
     const none = el(win, 'meta-recommendations-none');
+    const tools = section.querySelector('.recommendation-tools');
+    const toggle = section.querySelector('.meta-section-toggle');
     const button = section.querySelector('.kiss-expand-btn');
     const cycles = () => recommendationCycles(intervals);
+    /** What *row* holds, in order: each part's id, else its class. */
+    const held = row => Array.from(row.children, part => part.id || part.className);
+    const cardButtons = ['meta-section-toggle', 'kiss-expand-btn'];
     const still = ['', '', '', '', ''];
     // The page is on show (the daemon answers): a panel of a page
     // that is not cannot fill the window.
@@ -5241,13 +5603,22 @@ async function main() {
     assert.strictEqual(search.getAttribute('role'), 'search');
     assert.strictEqual(box.getAttribute('aria-label'), 'Search recommendations');
     assert.strictEqual(none.getAttribute('aria-live'), 'polite');
-    assert.ok(search.hidden);
+    // The row of the search box, which heads the section while it
+    // fills the window, is away while the section is the card.  The
+    // button that makes it fill the window is in the card then, right
+    // of the button that folds it.
+    assert.strictEqual(searchRow.className, 'meta-section-top');
+    assert.ok(searchRow.hidden);
+    eq(held(tools), cardButtons);
 
     // Filling the window, the section has every task in reach, none
-    // sliding, and the search row over them; the rotation rests.
+    // sliding, and the search row over them, which the button ends;
+    // the rotation rests.
     button.click();
     assert.strictEqual(win.PanelExpand.expanded(), section);
-    assert.ok(!search.hidden);
+    assert.ok(!searchRow.hidden);
+    eq(held(searchRow), ['meta-recommendations-search', 'kiss-expand-btn']);
+    eq(held(tools), ['meta-section-toggle']);
     eq(recommendationsShown(win), [0, 1, 2, 3, 4]);
     eq(recommendationSlides(win), still);
     assert.strictEqual(cycles().length, 0);
@@ -5293,7 +5664,8 @@ async function main() {
     searchRecommendations(win, 'zebra');
     button.click();
     assert.strictEqual(win.PanelExpand.expanded(), null);
-    assert.ok(search.hidden);
+    assert.ok(searchRow.hidden);
+    eq(held(tools), cardButtons);
     assert.strictEqual(box.value, '');
     assert.strictEqual(none.textContent, '');
     eq(askedRecommendations(win), FIVE_TASKS);
@@ -5328,12 +5700,26 @@ async function main() {
     assert.strictEqual(win.PanelExpand.expanded(), null);
     assert.ok(settings.classList.contains('open'));
     eq(recommendationsShown(win), [1]);
+    // A folded section fills the window as a whole one does, with
+    // every task in reach, and is folded still when it is back at its
+    // size: the fold is the card's.
+    toggle.click();
+    button.click();
+    assert.strictEqual(win.PanelExpand.expanded(), section);
+    eq(recommendationsShown(win), [0, 1, 2, 3]);
+    assert.ok(!searchRow.hidden);
+    button.click();
+    assert.strictEqual(win.PanelExpand.expanded(), null);
+    assert.ok(section.classList.contains('collapsed'));
+    assert.strictEqual(toggle.getAttribute('aria-expanded'), 'false');
+    eq(recommendationsShown(win), [1]);
+    eq(held(tools), cardButtons);
   });
 
   await test('Recommendations: a reply changes the list of all the tasks in place and keeps the search, the keyboard and the card\'s task; a row is opened from its place in the whole list', () => {
     const {win, posted, intervals} = makePage({expand: true});
     const section = el(win, 'meta-recommendations');
-    const search = el(win, 'meta-recommendations-search');
+    const searchRow = el(win, 'meta-recommendations-search').parentElement;
     const box = el(win, 'meta-recommendations-query');
     const none = el(win, 'meta-recommendations-none');
     const list = el(win, 'meta-recommendations-list');
@@ -5384,7 +5770,7 @@ async function main() {
     list.scrollTop = 120;
     reply([]);
     list.scrollTop = 0;
-    assert.ok(!search.hidden);
+    assert.ok(!searchRow.hidden);
     assert.strictEqual(win.document.activeElement, box);
     assert.strictEqual(box.value, 'changelog');
     assert.strictEqual(none.textContent, '');
@@ -5397,7 +5783,7 @@ async function main() {
     tabTo(win, recommendationRows(win)[1]);
     reply(FIVE_TASKS, 'offline');
     list.scrollTop = 0;
-    assert.ok(!search.hidden);
+    assert.ok(!searchRow.hidden);
     assert.strictEqual(win.document.activeElement, box);
     assert.strictEqual(none.textContent, '');
     assert.strictEqual(
@@ -5432,7 +5818,7 @@ async function main() {
     );
     assert.strictEqual(inp.value, FIVE_TASKS[1]);
     assert.strictEqual(win.PanelExpand.expanded(), null);
-    assert.ok(search.hidden);
+    assert.ok(searchRow.hidden);
     assert.strictEqual(box.value, '');
     eq(recommendationsShown(win), [1]);
     assert.strictEqual(recommendationRows(win)[1].dataset.task, FIVE_TASKS[0]);
@@ -5446,7 +5832,7 @@ async function main() {
     const command = '/cron every weekday at 9am summarize my unread email';
     send(win, {type: 'cronJobs', jobs: [job({id: 'a'})]});
     showApp(win, 'schedule');
-    assert.ok(!panel.classList.contains('open'), 'launch closes the drawer');
+    assert.ok(panel.classList.contains('open'), 'the app shows in the drawer');
     const body = el(win, 'meta-schedule-body');
     const list = el(win, 'meta-schedule-list');
     const line = body.firstElementChild;
@@ -5473,7 +5859,8 @@ async function main() {
         command + ': insert into the message box',
       ],
     );
-    // A tap, Enter or Space hands the screen and focus to the composer.
+    // A tap, Enter or Space closes the drawer and hands the screen
+    // and focus to the composer.
     const hidden = [];
     const area = el(win, 'input-area');
     for (const action of ['click', 'Enter', ' ']) {
@@ -5489,6 +5876,7 @@ async function main() {
       }
       assert.strictEqual(inp.value, command);
       assert.strictEqual(win.document.activeElement, inp);
+      assert.ok(!panel.classList.contains('open'), 'the drawer closes');
       if (win.getComputedStyle(area).display === 'none') hidden.push(action);
     }
     eq(hidden, [], 'the composer containing the command is visible');
@@ -6047,7 +6435,9 @@ async function main() {
     // card has not shown A for a turn, so nothing is dropped there
     // until a task of its own list has been kept its turn.
     const {win, posted, tick} = pageShowingThisMachine();
+    const prev = win.document.querySelector('.recommendation-step');
     tick(30000);
+    assert.ok(!prev.disabled, 'a task of this machine was on show before');
     pickMachine(win, 'gpu-box');
     send(win, {
       type: 'recommendations',
@@ -6056,6 +6446,9 @@ async function main() {
       generatedAt: NOW,
       tasks: [D, A, E],
     });
+    // The tasks that were on show from this machine's list lead
+    // nowhere in that one's: the < button is away.
+    assert.ok(prev.disabled);
     tick(30000);
     eq(dropped(posted), []);
     tick(30000);

@@ -75,7 +75,7 @@ from kiss.server.standalone_app import playwright_chromium
 from kiss.tests.conftest import refused_port
 from kiss.tests.server.bounded_playwright import BoundedPlaywright, driver_of, leftovers
 from kiss.tests.server.frame_picture import picture
-from kiss.tests.server.pause import Pause, Pauses, logged, stop_once
+from kiss.tests.server.pause import Pause, Pauses, logged, noted, stop_once
 from kiss.tests.server.test_browser_tab_service import (
     ConnPrinter,
     _browser_pid,
@@ -123,12 +123,17 @@ _SLOW = (
     "document.title = 'Woke'\">"
     "</body>"
 )
+# A page whose link opens ``/late`` in another tab: a page the site answers when the test
+# lets it (``_Site.answer``), so the tab is there before its Chrome has a page to show in it.
+_HALL = "<title>Hall</title><a href='/late' target='_blank'>Open late</a>"
 _PAGES = {
     "/board": _BOARD,
     "/popup": "<title>Popup</title><p>popup</p>",
     "/next": "<title>Next</title><p>next</p>",
     "/wide": _WIDE,
     "/slow": _SLOW,
+    "/hall": _HALL,
+    "/late": "<title>Late</title><p>late</p>",
 }
 # What a mirror must leave as it is: the page's size, its scale and its window's size.
 _SIZE_JS = "[innerWidth, innerHeight, devicePixelRatio, outerWidth, outerHeight].join()"
@@ -163,11 +168,12 @@ class _Site(http.server.BaseHTTPRequestHandler):
     """
 
     hits: list[str] = []
-    answer = threading.Event()  # set: a ``/pressed`` is answered (the ``site`` fixture's own)
+    # Set: a ``/pressed`` or a ``/late`` is answered (the ``site`` fixture's own).
+    answer = threading.Event()
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         self.hits.append(self.path)
-        if self.path == "/pressed":
+        if self.path in ("/pressed", "/late"):
             self.answer.wait(60)
         moved = re.fullmatch(r"/moved/(\d+)(/.*)", self.path)
         body = _PAGES.get(self.path, "<title>missing</title>").encode()
@@ -734,6 +740,69 @@ def test_a_tab_the_tool_follows_a_link_into_gets_a_browser_tab_of_its_own(
     _closed(printer, "browser__1")
     _closed(printer, "browser__2")
     assert chrome.titles() == ["Board", "Popup"]
+
+
+def _late_link(tool: WebUseTool, chrome: _UserChrome, site: str) -> int:
+    """The id of the link to ``/late`` in the hall, which the tool has gone to in the Chrome."""
+    tool.attach_to_chrome(chrome.url)
+    tree = tool.go_to_url(site + "/hall")
+    link = re.search(r"\[(\d+)\] link \"Open late\"", tree)
+    assert link is not None, tree
+    return int(link.group(1))
+
+
+def test_a_tab_whose_site_is_slow_to_answer_is_followed_and_shown_all_the_same(
+    daemon: tuple[AgentServer, ConnPrinter], chrome: _UserChrome, tool: WebUseTool, site: str
+) -> None:
+    """The tool's driver tells it of a new tab only once the tab's site has answered.
+
+    A site slower than the tool's pause after its click left the agent in the page it
+    was on, and the tab without a Browser tab; so did, 2 times in 25, a busy Windows
+    machine with a site that answers at once.  The Chrome lists the tab from the start:
+    the tool asks it, and waits for the tab.  Here the site answers when the tool begins
+    to look for the tab its click opened.
+    """
+    _server, printer = daemon
+    link = _late_link(tool, chrome, site)
+    with Pause(WebUseTool._adopt_new_tab.__code__, functools.partial(noted, _Site.answer)):
+        assert tool.click(link).startswith("Page: Late\n")
+    assert _opened(printer, 2)["tab_id"] == "browser__2"
+
+
+def test_a_tab_whose_site_does_not_answer_is_given_up_on_and_found_later(
+    chrome: _UserChrome, tool: WebUseTool, site: str
+) -> None:
+    """A tab is waited for as long as any tab may take to show up, and no longer: the agent
+    goes on in the page it clicked in, and has the tab among its tabs once the site answers."""
+    link = _late_link(tool, chrome, site)
+    started = time.monotonic()
+    assert tool.click(link).startswith("Page: Hall\n")
+    assert time.monotonic() - started >= web_use_tool._LIVE_PAGE_TIMEOUT
+    _Site.answer.set()
+    _wait(lambda: "] Late - " in tool.go_to_url("tab:list"), "the tab among the tool's")
+
+
+def _closing(chrome: _UserChrome, title: str, _args: dict[str, Any]) -> bool:
+    """Close the Chrome's tab titled *title* and return once it is gone; never pause.
+
+    A *matching* of :class:`Pause`, bound with ``partial``: the step of the user lands at
+    the entry of the function the hook is on.
+    """
+    chrome.close_tab(chrome.target(title))
+    _wait(lambda: title not in chrome.titles(), "the tab to close in its Chrome")
+    return False
+
+
+def test_a_click_in_a_tab_closed_as_the_chrome_is_asked_for_its_popups_fails_as_a_click(
+    chrome: _UserChrome, tool: WebUseTool, site: str
+) -> None:
+    """What the Chrome says of a tab's popups is asked for the wait alone: a tab that closes
+    before the question has no answer, and the click in it says what any click there does."""
+    chrome.open_tab(site + "/next", "Next")  # the Chrome keeps a tab when the hall closes
+    link = _late_link(tool, chrome, site)
+    with Pause(WebUseTool._popups.__code__, functools.partial(_closing, chrome, "Hall")):
+        assert tool.click(link).startswith(f"Error clicking element {link}: ")
+    assert "/late" not in _Site.hits
 
 
 def test_attaching_again_keeps_the_tab_it_adopts_and_lets_go_of_the_others(

@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 from kiss.tests.conftest import find_free_port
@@ -142,14 +143,40 @@ def _make_key(key: Path, deadline: float) -> None:
     os.replace(tmp, key)
 
 
+def _no_penalties(host_key: Path, deadline: float) -> list[str]:
+    """Return the ``sshd`` arguments that switch its penalties off; none where it has none.
+
+    From OpenSSH 9.8 on, ``sshd`` holds what goes wrong against the address
+    it came from (``PerSourcePenalties``): 5 seconds for a refused login, 1
+    for a connection that tries none (:func:`_wait_for_port` makes one),
+    and once more than 15 are outstanding it drops every connection from
+    that address until they have passed.  The host of a test plays every
+    machine, so all of them come from one address: the refusals a test asks
+    for would shut out the machines the server lets in.  An older ``sshd``
+    does not start with an option it does not know, so this one is asked
+    first: ``-t`` checks the configuration and the host key, and exits.
+
+    Raises:
+        subprocess.TimeoutExpired: ``sshd`` has not answered by *deadline*.
+    """
+    option = ["-o", "PerSourcePenalties=no"]
+    asked = subprocess.run(
+        [SSHD, "-t", "-f", "/dev/null", "-h", str(host_key), *option],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=_remaining(deadline, SSHD),
+    )
+    return option if asked.returncode == 0 else []
+
+
 def start_sshd(
     workdir: Path, remote_home: Path | None, home: Path | None = None, timeout: float = 30.0,
-    host: str = "127.0.0.1",
+    host: str = "127.0.0.1", env: Mapping[str, object] | None = None,
 ) -> SshServer:
     """Start an ``sshd`` under *workdir* whose sessions see ``KISS_HOME=remote_home``.
 
     The paths may hold spaces, quotes, ``#`` and ``%``: each is written into
     the configuration as one quoted argument (:func:`_quoted`, :func:`_file`).
+    A login the server refuses earns its address no penalty
+    (:func:`_no_penalties`): a test may ask for as many as it needs.
 
     Args:
         workdir: Where the keys and the client config live.  A second
@@ -162,6 +189,9 @@ def start_sshd(
             the wait for the port to open.
         host: The address to listen on and to log in at (a LAN address
             makes the machine a non-loopback peer of a daemon).
+        env: More variables of the sessions' environment, by name
+            (``KISS_SSH_CONFIG``, for a machine whose own logins use a
+            client configuration of the test's).
 
     Raises:
         RuntimeError: When ``sshd`` exits or the port stays closed.
@@ -184,15 +214,17 @@ def start_sshd(
         ).encode(), mode=0o644)
     finally:
         _FILES_LOCK.release()
+    no_penalties = _no_penalties(host_key, deadline)
     port = find_free_port()
     _remaining(deadline, SSHD)
+    variables = {"KISS_HOME": remote_home or "", "HOME": home or remote_home, **(env or {})}
     process = subprocess.Popen([
         SSHD, "-D", "-e", "-f", "/dev/null", "-p", str(port), "-h", str(host_key),
         "-o", f"ListenAddress={host}", "-o", "PidFile=none",
         "-o", f"AuthorizedKeysFile={_file(authorized)}", "-o", "StrictModes=no",
         "-o", "PasswordAuthentication=no", "-o", "UsePAM=no",
-        "-o", f"SetEnv=KISS_HOME={_quoted(remote_home or '')} HOME={_quoted(home or remote_home)}",
-        "-o", "LogLevel=ERROR",
+        "-o", "SetEnv=" + " ".join(f"{name}={_quoted(value)}" for name, value in variables.items()),
+        "-o", "LogLevel=ERROR", *no_penalties,
     ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     server = SshServer(process, port, config, host)
     try:

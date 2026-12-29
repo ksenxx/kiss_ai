@@ -8,16 +8,22 @@
 """End-to-end browser tests for the remote webapp's workspace views.
 
 The right sidebar shows Apps above Recommendations. Each workspace
-app opens from its tile in the Apps grid into its own content tab:
+app opens from its tile in the Apps grid inside the sidebar: its
+window takes the place of the search box and the grid, and the back
+button that heads the section meanwhile brings them back. One app is
+open at most, and none opens a content tab:
 * **Explorer** — the workspace folder tree (``listDir`` →
   ``dirListing``); a folder click lists it in place, a file click opens
-  the file as a content tab (``openFile`` → ``fileContent``);
+  the file as a content tab (``openFile`` → ``fileContent``) beside
+  the Explorer, which stays open (a narrow page closes the drawer
+  that holds it, to show the file);
 * **Source Control** — the working tree's changes (``gitStatus``) and
   a graph of the recent commits (``gitLog``), each expandable to the
   files it modified.
 
 The Explorer loads its tree when shown. Source Control also reports
-the uncommitted file count on its tile while its tab is closed.
+the uncommitted file count on its tile, which shows with the grid,
+while no app is open.
 
 The history panel on the left holds the Chats view alone; above its
 search box stand three rows, New (a new chat), Projects and Settings.
@@ -38,7 +44,7 @@ from functools import partial
 import pytest
 from PIL import Image
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.local_endpoint import bundle_frames
@@ -53,8 +59,11 @@ from kiss.tests.server.test_explorer_scm_commands import (
 )
 from kiss.tests.webapp.test_content_tab_editing import _dismiss_toasts
 from kiss.tests.webapp.test_meta_panel_sections import (
+    _ENTERED_JS,
     _PANEL_AT_REST_JS,
     _open_app,
+    _suggest_a_task,
+    _suggest_nothing,
     panel_insets,
     shown_panel_fonts,
 )
@@ -217,6 +226,9 @@ def _sent(frames: list[dict], kind: str) -> list[dict]:
 
 
 def _toggle_sel(section_id: str) -> str:
+    """The chevron that folds a section: Recommendations have one in
+    the corner of their card, on show while a card is; the Apps have
+    none.  Neither section has a header."""
     return f"#{section_id} .meta-section-toggle"
 
 
@@ -236,20 +248,31 @@ _VIEW_APPS = {"explorer": "explorer", "scm": "source-control"}
 
 def _show_view(page, view: str) -> None:
     """Bring a workspace view on show (*view* is ``launcher`` for the
-    Apps grid, ``explorer`` or ``scm``): expand the Apps section if it
-    is collapsed and, for a view, tap its app's tile, which opens the
-    app in a tab of the content pane."""
-    _show_section(page, "meta-launcher-section")
+    Apps grid, ``explorer`` or ``scm``): wait for the Apps section,
+    which has no header and never folds, to have its room in the panel
+    and, for a view, tap its app's tile, which opens the app in the
+    place of the grid.  The back button of an app that is open brings
+    the grid back."""
+    page.wait_for_selector("#meta-launcher-section", state="attached")
+    # Let the panel finish making room for the section.
+    page.wait_for_function(_PANEL_AT_REST_JS)
+    shown = "#meta-launcher" if view == "launcher" else f"#meta-app-host #meta-{view}-pane"
+    if page.locator(shown).is_visible():
+        return
+    if page.locator("#meta-app-back").is_visible():
+        page.click("#meta-app-back")
     if view != "launcher":
         page.click(f"#{_VIEW_APPS[view]}-app-btn")
-        page.wait_for_selector(f".kapp-tab-view #meta-{view}-pane", state="visible")
+    page.wait_for_selector(shown, state="visible")
 
 
 def _assert_view_set_like_the_panel(page, names: list[str], rows: list[str]) -> None:
-    """The app's rows use the sidebar fonts and reach halfway into its gutters."""
-    app = page.locator(".kapp-tab-view .kapp:visible").get_attribute("id")
+    """The app's rows use the sidebar fonts (a row's, and a label's:
+    the Chats list's day label, which a listed chat brings) and reach
+    halfway into its gutters."""
+    app = page.locator("#meta-app-host .kapp:visible").get_attribute("id")
     shown = shown_panel_fonts(
-        page, "#meta-list .meta-item", "#meta-panel .sidebar-hdr", f"#{app} .kapp-main",
+        page, "#meta-list .meta-item", "#history-list .history-day-sep", f"#{app} .kapp-main",
     )
     for name in names:
         assert name in shown, (name, shown)
@@ -263,6 +286,15 @@ def _assert_view_set_like_the_panel(page, names: list[str], rows: list[str]) -> 
         ), (selector, insets)
 
 
+# The room that each of the section bodies has: its height less its
+# top and bottom padding.
+_BODY_ROOMS_JS = """els => els.map(e => {
+  const s = getComputedStyle(e);
+  return e.getBoundingClientRect().height - parseFloat(s.paddingTop)
+    - parseFloat(s.paddingBottom);
+})"""
+
+
 def _fold_section(page, section_id: str) -> None:
     """Collapse the section if it is expanded."""
     if not page.locator(f"#{section_id}.collapsed").count():
@@ -272,11 +304,11 @@ def _fold_section(page, section_id: str) -> None:
     page.wait_for_function(_PANEL_AT_REST_JS)
 
 
-def test_workspace_apps_open_beside_the_two_sidebar_sections(browser, harness):
+def test_workspace_apps_open_in_the_place_of_the_apps_grid(browser, harness):
     """Apps gets three quarters of the available room, Recommendations the rest.
 
     Task Info belongs to the chat, and Chats to the left sidebar. Both
-    workspace views open between the chat and the right sidebar.
+    workspace views open in the right sidebar, where the Apps grid was.
     """
     context, page, frames = _open_page(browser, harness)
     try:
@@ -287,16 +319,35 @@ def test_workspace_apps_open_beside_the_two_sidebar_sections(browser, harness):
             "els => els.map(e => e.id)",
         )
         assert ids == ["meta-launcher-section", "meta-recommendations"]
-        assert page.locator("#meta-launcher-section .meta-section-toggle").inner_text() == "Apps"
-        # The two bodies split the flexible space after the grid's
-        # fixed top and bottom padding has been reserved.
-        apps, recommendations = page.locator("#meta-panel .meta-section-body").evaluate_all(
-            """els => els.map(e => {
-              const s = getComputedStyle(e);
-              return e.getBoundingClientRect().height - parseFloat(s.paddingTop)
-                - parseFloat(s.paddingBottom);
-            })""",
-        )
+        # The Apps have no header and no chevron to fold them by: the
+        # section, named for a screen reader, starts with its search
+        # row, which heads the panel (it starts where the panel's top
+        # padding ends).  Recommendations have no header either: the
+        # chevron that folds them is in their card, and none is on
+        # show while no task is suggested.
+        assert page.eval_on_selector(
+            "#meta-launcher-section",
+            "el => [el.getAttribute('aria-label'), el.firstElementChild.className,"
+            " el.querySelectorAll('.meta-section-hdr, .meta-section-toggle').length]",
+        ) == ["Apps", "meta-section-top", 0]
+        assert page.locator(".meta-section-top > #meta-launcher-search").is_visible()
+        assert page.evaluate(
+            "(() => { const panel = document.getElementById('meta-panel');"
+            " return document.querySelector('#meta-launcher-section > .meta-section-top')"
+            ".getBoundingClientRect().top - panel.getBoundingClientRect().top - panel.clientTop"
+            " - parseFloat(getComputedStyle(panel).paddingTop); })()",
+        ) == pytest.approx(0, abs=0.5)
+        assert page.eval_on_selector(
+            "#meta-recommendations",
+            "el => [el.getAttribute('aria-label'),"
+            " el.querySelectorAll('.meta-section-hdr, .sidebar-hdr').length]",
+        ) == ["Recommendations", 0]
+        assert page.locator(_toggle_sel("meta-recommendations")).is_hidden()
+        # The two bodies on show (a third, hidden one holds the windows
+        # of the apps) split the flexible space after the grid's fixed
+        # top and bottom padding has been reserved.
+        bodies = page.locator("#meta-panel .meta-section-body:not([hidden])")
+        apps, recommendations = bodies.evaluate_all(_BODY_ROOMS_JS)
         assert apps > 0
         assert apps == pytest.approx((apps + recommendations) * 3 / 4, abs=1)
         assert page.locator("#meta-panel").locator("#meta-info, #meta-list").count() == 0
@@ -312,7 +363,8 @@ def test_workspace_apps_open_beside_the_two_sidebar_sections(browser, harness):
         assert page.locator("#meta-recommendations-empty").is_visible()
         for app in _VIEW_APPS.values():
             assert page.locator(f"#meta-launcher #{app}-app-btn").is_visible()
-            assert page.locator(f"#app-dock #{app}-app").count() == 1
+            assert page.locator(f"#meta-app-host > #{app}-app").is_hidden()
+        assert page.locator("#meta-app-back").is_hidden()
         # The section is inside the docked panel on the right: the grid
         # of app tiles, the view a page opens on, with a tile to see.
         panel_box = page.locator("#meta-panel").bounding_box()
@@ -329,7 +381,9 @@ def test_workspace_apps_open_beside_the_two_sidebar_sections(browser, harness):
         assert page.locator("#sidebar-tab-history-panel").is_visible()
         assert page.locator("#history-list").is_visible()
         # Explorer waits for the first click to request its folder.
-        # Neither app replaces the Apps grid or expands over the chat.
+        # Each app takes the place of the Apps grid, under the back
+        # button, with the Apps' share of the room; neither opens a
+        # content tab or expands over the chat.
         assert page.locator("#explorer-tree").is_hidden()
         assert page.locator("#scm-body").is_hidden()
         assert page.locator("#explorer-tree .explorer-row").count() == 0
@@ -337,20 +391,50 @@ def test_workspace_apps_open_beside_the_two_sidebar_sections(browser, harness):
         for view, row in [("explorer", ".explorer-row.is-file"), ("scm", "#scm-graph .scm-commit")]:
             _show_view(page, view)
             page.wait_for_selector(row, timeout=15000)
-            assert page.locator("#meta-launcher").is_visible()
+            assert page.locator("#meta-launcher").is_hidden()
+            assert page.locator("#meta-launcher-search").is_hidden()
+            assert page.locator(".meta-section-top > #meta-app-back").is_visible()
             assert page.locator("#task-input").is_visible()
             assert not page.locator("body.kiss-panel-expanded").count()
-            box = page.locator(f"#content-tab-area #{_VIEW_APPS[view]}-app").bounding_box()
-            assert box is not None
-            assert box["x"] >= sidebar_box["x"] + sidebar_box["width"]
-            assert box["x"] + box["width"] <= panel_box["x"] + 1
+            window = page.locator(f"#meta-app-host > #{_VIEW_APPS[view]}-app")
+            # A window slides up into its place as it comes in.
+            window.evaluate(_ENTERED_JS)
+            # The body of the windows stands where the grid's stood,
+            # and the open window fills the room that body has.
+            host_box = page.locator("#meta-app-host").bounding_box()
+            box = window.bounding_box()
+            assert host_box is not None and box is not None
+            assert [host_box[key] for key in ("x", "y", "width")] == pytest.approx(
+                [grid_box[key] for key in ("x", "y", "width")], abs=0.5,
+            )
+            assert [box[key] for key in ("x", "width")] == pytest.approx(
+                [host_box[key] for key in ("x", "width")], abs=0.5,
+            )
+            apps, recommendations = bodies.evaluate_all(_BODY_ROOMS_JS)
+            assert apps == pytest.approx((apps + recommendations) * 3 / 4, abs=1)
+            assert box["height"] == pytest.approx(apps, abs=0.5)
+            assert host_box["y"] - 0.5 <= box["y"]
+            assert box["y"] + box["height"] <= host_box["y"] + host_box["height"] + 0.5
+            assert page.locator("#content-tab-list .content-tab").count() == 0
+        # One app is open at most: Source Control took the Explorer's place.
         assert page.locator("#explorer-tree").is_hidden()
-        assert page.locator("#content-tab-list .content-tab").count() == 2
     finally:
         context.close()
 
 
-def test_workspace_tabs_stay_open_when_the_apps_grid_is_folded(browser, harness):
+def _section_heads(page) -> list:
+    """The boxes of the row that heads the Apps and of the header of
+    Recommendations, once the panel's layout is at rest."""
+    page.wait_for_function(_PANEL_AT_REST_JS)
+    return [
+        page.locator(selector).bounding_box()
+        for selector in (
+            "#meta-launcher-section > .meta-section-top", _toggle_sel("meta-recommendations"),
+        )
+    ]
+
+
+def test_workspace_app_stays_open_when_recommendations_are_folded(browser, harness):
     context, page, _ = _open_page(browser, harness)
     try:
         # Neither app's toolbar appears until the app is opened.
@@ -359,54 +443,69 @@ def test_workspace_tabs_stay_open_when_the_apps_grid_is_folded(browser, harness)
         assert page.locator("#scm-body").is_hidden()
         assert page.locator("#explorer-refresh").is_hidden()
         assert page.locator("#scm-refresh").is_hidden()
-        # The Explorer and Source Control each show with their own
-        # refresh button in the header.
+        # The Explorer and Source Control each show, in the place of
+        # the grid, with their own refresh button in the header.
         _show_view(page, "explorer")
         page.wait_for_selector(".explorer-row.is-file", timeout=15000)
-        assert page.locator("#meta-launcher").is_visible()
+        assert page.locator("#meta-launcher").is_hidden()
         assert page.locator("#scm-body").is_hidden()
         assert page.locator("#explorer-refresh").is_visible()
         assert page.locator("#scm-refresh").is_hidden()
         _show_view(page, "scm")
         assert page.locator("#scm-body").is_visible()
         assert page.locator("#explorer-tree").is_hidden()
-        assert page.locator("#meta-launcher").is_visible()
+        assert page.locator("#meta-launcher").is_hidden()
         assert page.locator("#scm-refresh").is_visible()
         assert page.locator("#explorer-refresh").is_hidden()
-        # Folding Apps changes neither the active app nor Recommendations.
-        toggle = page.locator(_toggle_sel("meta-launcher-section"))
-        _fold_section(page, "meta-launcher-section")
+        # Folding Recommendations, the one section with a chevron to
+        # fold it by (in the card of a suggested task, which it folds
+        # to one line: the name of the task's kind goes), changes
+        # neither the open app nor the Apps.
+        _suggest_a_task(page)
+        toggle = page.locator(_toggle_sel("meta-recommendations"))
+        kind = page.locator("#meta-recommendations .recommendation-kind")
+        _fold_section(page, "meta-recommendations")
         assert page.locator("#scm-body").is_visible()
+        assert kind.is_hidden()
+        assert page.locator("#meta-app-back").is_visible()
         assert page.locator("#meta-launcher").is_hidden()
-        assert page.locator("#meta-recommendations-empty").is_visible()
         assert toggle.get_attribute("aria-expanded") == "false"
         # The Chats view is unaffected.
         assert page.locator("#sidebar-tab-history-panel").is_visible()
         assert page.locator("#history-list").is_visible()
-        _show_view(page, "launcher")
+        _show_section(page, "meta-recommendations")
         assert toggle.get_attribute("aria-expanded") == "true"
+        assert kind.is_visible()
         assert page.locator("#scm-body").is_visible()
         assert page.locator("#explorer-tree").is_hidden()
         _show_view(page, "explorer")
         assert page.locator("#explorer-tree").is_visible()
         assert page.locator("#scm-body").is_hidden()
-        # Reopening an app selects the same tab. The branch lives in
-        # Source Control; the tile counts files even with its tab closed.
+        # The back button brings the grid back. The branch lives in
+        # Source Control; the tile counts files while its app is closed.
+        _show_view(page, "launcher")
+        assert page.locator("#explorer-tree").is_hidden()
         badge = page.locator("#source-control-app-btn .kapp-badge")
         badge.wait_for(state="visible")
         assert badge.inner_text() == "4"
-        header = toggle.bounding_box()
+        # The row that heads the Apps (their search box, or the back
+        # button of the open app) and the header of Recommendations
+        # stay where they are meanwhile.
+        heads = [_section_heads(page)]
+        assert None not in heads[0]
+        # Reopening an app shows the window it left, and no content tab.
         _show_view(page, "scm")
         assert page.locator("#scm-branch").inner_text() == "main"
         assert page.locator("#scm-branch").is_visible()
-        assert page.locator("#content-tab-list .content-tab").count() == 2
-        assert toggle.bounding_box() == header
-        page.click(".content-tab.active .chat-tab-close")
-        page.wait_for_selector("#app-dock #source-control-app", state="attached")
-        assert page.locator("#explorer-tree").is_visible()
+        assert page.locator("#meta-app-host > .kapp:visible").count() == 1
+        assert page.locator("#content-tab-list .content-tab").count() == 0
+        heads.append(_section_heads(page))
+        _show_view(page, "launcher")
+        assert page.locator("#scm-body").is_hidden()
         assert page.locator("#scm-refresh").is_hidden()
         assert badge.inner_text() == "4"
-        assert toggle.bounding_box() == header
+        heads.append(_section_heads(page))
+        assert heads[1:] == heads[:1] * 2, heads
     finally:
         context.close()
 
@@ -448,10 +547,9 @@ _APP_TILES_JS = """
 """
 
 # The boxes, top to bottom, of what stands above the list of the Chats
-# panel: the row of the panel's expand button, the rows New, Projects
-# and Settings, and the search box.
+# panel: the rows New, Projects and Settings, and the search box.
 _CHATS_ROWS_JS = """
-() => ['.sidebar-expand-row', '#new-chat-row', '#projects-row', '#settings-row',
+() => ['#new-chat-row', '#projects-row', '#settings-row',
        '.history-search-row'].map((selector) => {
   const box = document.querySelector('#sidebar ' + selector).getBoundingClientRect();
   return {top: box.top, bottom: box.bottom, left: box.left, width: box.width,
@@ -526,34 +624,39 @@ def test_apps_grid_and_chats_rows_open_a_chat_and_the_settings(browser, harness,
     """The apps are tiles of the Apps section, laid out as a grid inside
     the side panel, none of them in the strip that ends it.  A chat
     is started and the Settings sheet opened from the Chats panel,
-    whose rows New, Projects and Settings stand between the row of its
-    expand button and its search box.  On a tablet, where both panels are
-    drawers, Settings leaves the Chats drawer for the sheet, and the
-    grid is in the side panel's drawer."""
+    which begins with the rows New, Projects and Settings, over its
+    search box, and has no button that would have it fill the window.
+    On a tablet, where both panels are drawers, Settings leaves the
+    Chats drawer for the sheet, and the grid is in the side panel's
+    drawer."""
     _seed_finished_chat(request, harness, "left-for-new")
     context, page, _ = _open_page(browser, harness)
     try:
-        # Both sidebar sections start open. No click is needed to reach the grid.
-        assert page.locator(_toggle_sel("meta-launcher-section")).get_attribute(
+        # No click is needed to reach the grid: the Apps have no
+        # chevron to fold them by and are never folded.  Recommendations
+        # start open under them.
+        assert page.locator(_toggle_sel("meta-launcher-section")).count() == 0
+        assert page.locator("#meta-launcher-section.collapsed").count() == 0
+        assert page.locator(_toggle_sel("meta-recommendations")).get_attribute(
             "aria-expanded",
         ) == "true"
         assert page.locator("#meta-launcher").is_visible()
-        # The apps are its tiles (in a release the ten after Browser
-        # stand for the features of the enterprise version), none of them
-        # a line of the composer's "..." menu or a button of the panel's
-        # strip.
+        # The apps are its tiles, the free ones by name and then, by
+        # name, the others (in a release those ten stand for the
+        # features of the enterprise version), none of them a line of
+        # the composer's "..." menu or a button of the panel's strip.
         tiles = page.evaluate(_APP_TILES_JS)
         assert [[t["id"], t["name"]] for t in tiles] == [
-            ["terminal-btn", "Terminal"], ["browser-btn", "Browser"],
-            ["documents-btn", "Documents"], ["presentations-btn", "Presentations"],
-            ["spreadsheets-btn", "Spreadsheets"], ["meetings-btn", "Meetings"],
-            ["drive-btn", "Drive"], ["calendar-btn", "Calendar"], ["chat-btn", "Chat"],
-            ["connect-btn", "Connect"], ["sdlc-btn", "SDLC"], ["simpleapp-btn", "Baby TV"],
-            ["explorer-app-btn", "Explorer"], ["source-control-app-btn", "Source Control"],
-            ["machines-app-btn", "Machines"], ["skills-app-btn", "Skills"],
-            ["extensions-app-btn", "Extensions"], ["plugins-app-btn", "Plugins"],
-            ["connectors-app-btn", "Connectors"], ["schedule-app-btn", "Schedule"],
-            ["spend-app-btn", "Spend"],
+            ["browser-btn", "Browser"], ["connectors-app-btn", "Connectors"],
+            ["explorer-app-btn", "Explorer"], ["extensions-app-btn", "Extensions"],
+            ["machines-app-btn", "Machines"], ["plugins-app-btn", "Plugins"],
+            ["schedule-app-btn", "Schedule"], ["skills-app-btn", "Skills"],
+            ["source-control-app-btn", "Source Control"], ["spend-app-btn", "Spend"],
+            ["terminal-btn", "Terminal"],
+            ["simpleapp-btn", "Baby TV"], ["calendar-btn", "Calendar"], ["chat-btn", "Chat"],
+            ["connect-btn", "Connect"], ["documents-btn", "Documents"], ["drive-btn", "Drive"],
+            ["meetings-btn", "Meetings"], ["presentations-btn", "Presentations"],
+            ["sdlc-btn", "SDLC"], ["spreadsheets-btn", "Spreadsheets"],
         ]
         assert page.locator("#more-menu, #meta-footer").locator(
             ".launcher-tile, #terminal-btn, #browser-btn, #documents-btn, #presentations-btn, "
@@ -581,32 +684,32 @@ def test_apps_grid_and_chats_rows_open_a_chat_and_the_settings(browser, harness,
             shown = {t["id"]: t for t in page.evaluate(_APP_TILES_JS)}
             assert shown[tile["id"]]["betweenSides"] and shown[tile["id"]]["scrolledTo"], shown
         page.locator(f"#{first['id']}").scroll_into_view_if_needed()
-        # In the Chats panel three rows stand between the row of the
-        # panel's expand button, which is alone in it, and the search
-        # box: New, the panel's one button in colour, 34px tall and as
-        # wide as the search box's row, and 8px under it Projects and
-        # Settings, quiet rows of one size, one directly under the other.
+        # The Chats panel, which has no expand button, begins with
+        # three rows over the search box: New, the panel's one button
+        # in colour, 34px tall and as wide as the search box's row,
+        # and 8px under it Projects and Settings, quiet rows of one
+        # size, one directly under the other.
         assert page.eval_on_selector_all(
             "#sidebar .sidebar-nav-row", "els => els.map(e => [e.id, e.textContent.trim()])",
         ) == [["new-chat-row", "New"], ["projects-row", "Projects"], ["settings-row", "Settings"]]
-        assert page.eval_on_selector_all(
-            "#sidebar .sidebar-expand-row > *", "els => els.map(e => e.className)",
-        ) == ["kiss-expand-btn"]
-        expand, new, projects, settings, search = page.evaluate(_CHATS_ROWS_JS)
-        assert expand["bottom"] <= new["top"] and settings["bottom"] <= search["top"]
+        assert page.locator("#sidebar .kiss-expand-btn").count() == 0
+        new, projects, settings, search = page.evaluate(_CHATS_ROWS_JS)
+        assert settings["bottom"] <= search["top"]
         assert [new["left"], new["width"], new["height"]] == [search["left"], search["width"], 34]
         assert projects["top"] == pytest.approx(new["bottom"] + 8, abs=0.1)
         assert settings["top"] == pytest.approx(projects["bottom"], abs=0.1)
         for side in ("left", "width", "height"):
             assert settings[side] == pytest.approx(projects[side], abs=0.1), side
         # The keyboard reaches them in that order, and nothing else,
-        # on its way from the expand button to the search box.  The
-        # composer takes the keyboard back for ~300ms after a chat came
-        # on screen (focusInputWithRetry), here the chat the page
-        # opened with: that is waited out before the keyboard is
-        # followed.
+        # on its way from outside the panel, whose first stop New is,
+        # to the search box.  The composer takes the keyboard back for
+        # ~300ms after a chat came on screen (focusInputWithRetry),
+        # here the chat the page opened with: that is waited out
+        # before the keyboard is followed.
         page.wait_for_timeout(500)
-        page.focus("#sidebar .sidebar-expand-row > .kiss-expand-btn")
+        page.focus("#new-chat-row")
+        page.keyboard.press("Shift+Tab")
+        assert page.locator("#sidebar :focus").count() == 0
         stops: list[str] = []
         while stops[-1:] != ["history-search"] and len(stops) < 8:
             page.keyboard.press("Tab")
@@ -657,10 +760,11 @@ def test_apps_grid_and_chats_rows_open_a_chat_and_the_settings(browser, harness,
         page.click("#settings-panel-close")
         page.wait_for_selector("#settings-panel:not(.open)", state="attached")
         assert page.evaluate("document.activeElement.id") == "menu-btn"
-        # Fold Recommendations to give the grid the whole drawer. All
-        # 21 tiles fit in two rows across this tablet.
+        # Fold the Recommendations' card to give the grid the rest of
+        # the drawer. All 21 tiles fit in two rows across this tablet.
         page.click("#meta-drawer-btn")
         page.wait_for_selector("#meta-panel.open")
+        _suggest_a_task(page)
         _fold_section(page, "meta-recommendations")
         tiles = page.evaluate(_APP_TILES_JS)
         assert len({t["top"] for t in tiles}) == 2, tiles
@@ -766,7 +870,7 @@ def test_connectors_search_narrows_the_grid_to_the_tiles_it_names(browser, harne
             tiles = _tiles_on_show(everything)
             assert len(tiles) == len(everything["tiles"]) > 3, everything
             # The box is inside the window, over the grid, set as a
-            # Skills app's, and goes with its tab.
+            # Skills app's, and goes with its window.
             assert search["right"] - search["left"] > 100, search
             assert 0 <= search["left"] and search["right"] <= width, search
             assert search["top"] < search["bottom"] <= grid["top"], everything
@@ -797,10 +901,11 @@ def test_connectors_search_narrows_the_grid_to_the_tiles_it_names(browser, harne
             assert _tiles_on_show(nothing) == [], nothing
             assert nothing["status"] == "No connectors found"
             assert page.locator("#meta-apps-status").is_visible()
-            # Cleared, the box brings every tile back to its place.
+            # Cleared, the box brings every tile back to its place. On
+            # a phone the app is in the drawer, which stays open.
             if width == 390:
                 page.click("#meta-apps-query-clear")
-                assert page.locator("#meta-panel.open").count() == 0
+                assert page.locator("#meta-panel.open").count() == 1
                 assert page.locator("#connectors-app").is_visible()
             else:
                 page.click("#settings-row")
@@ -875,11 +980,12 @@ def test_explorer_file_click_opens_a_content_tab(browser, harness):
             f"{_OPEN_TAB_COUNT_JS} === {tabs_before + 1}",
             timeout=15000,
         )
-        # Desktop split layout: content tabs sit on the content pane's row.
+        # Desktop split layout: content tabs sit on the content pane's
+        # row. The file's is the only one: the Explorer has none.
         titles = page.eval_on_selector_all(
             "#content-tab-list .chat-tab", "els => els.map(e => e.textContent)",
         )
-        assert any("feature.txt" in t for t in titles)
+        assert len(titles) == 1 and "feature.txt" in titles[0], titles
         opened = _sent(frames, "openFile")
         assert len(opened) == 1
         assert opened[0]["path"] == str(harness.work_dir.resolve() / "feature.txt")
@@ -890,10 +996,12 @@ def test_explorer_file_click_opens_a_content_tab(browser, harness):
         page.locator(".content-tab-view:visible").get_by_text(
             "feature-file-sentinel-7c1e",
         ).first.wait_for(timeout=15000)
-        # Re-select the Explorer tab: it still shows the same workspace
-        # and opening the file never closed the docked sidebar.
-        assert page.locator("#explorer-tree").is_hidden()
-        _show_view(page, "explorer")
+        # The Explorer stays open in the side panel, beside the file:
+        # it still shows the same workspace, and opening the file never
+        # closed the docked sidebar.
+        assert page.locator("#meta-app-host > #explorer-app").is_visible()
+        assert page.locator("#meta-app-back").is_visible()
+        assert page.locator("#explorer-tree").is_visible()
         assert page.locator(".explorer-row[aria-level='1']").inner_text().strip() == "repo"
         assert page.locator("#sidebar").evaluate("el => el.classList.contains('open')")
         # No chat tab was closed or created on the daemon by the open.
@@ -925,7 +1033,10 @@ def _ink_contrast(png: bytes) -> float:
     )
 
 
-def test_source_control_shows_changes_and_commit_graph(browser, harness):
+def test_source_control_shows_changes_and_commit_graph(browser, harness, request):
+    # A listed chat brings the Chats list's day label, whose font is
+    # the label's of the sidebar.
+    _seed_finished_chat(request, harness, "day-label")
     context, page, frames = _open_page(browser, harness)
     try:
         _show_view(page, "scm")
@@ -1127,28 +1238,49 @@ def test_uncommitted_row_lists_the_working_tree_changes(browser, harness):
         context.close()
 
 
-def test_apps_fold_survives_a_reload_but_content_tabs_do_not(browser, harness):
+def test_a_stored_apps_fold_is_ignored_and_an_open_app_does_not_survive_a_reload(browser, harness):
+    """The Apps had a header to fold them by once, and a browser may
+    still hold the fold an older page stored: the Apps of this page
+    have nothing to open them with, so the flag folds nothing.  The
+    fold of Recommendations, made in their card, lasts over a reload
+    (the next card comes folded); an app open in the place of the grid
+    does not."""
     context, page, _ = _open_page(browser, harness)
     try:
         assert page.locator("#meta-launcher").is_visible()
         _show_view(page, "scm")
         page.wait_for_selector("#scm-graph .scm-commit", timeout=15000)
-        _fold_section(page, "meta-launcher-section")
+        page.evaluate(
+            "localStorage.setItem('kiss-meta-section-collapsed:meta-launcher-section', '1')",
+        )
+        _suggest_a_task(page)
+        _fold_section(page, "meta-recommendations")
         reload_retrying_network_change(page)
         _wait_for_tab_snapshot(page)
-        assert page.locator("#meta-launcher").is_hidden()
-        assert page.locator("#meta-recommendations-empty").is_visible()
-        assert page.locator("#app-dock #source-control-app").count() == 1
-        # A tile, not a saved tab choice, starts each workspace view.
+        assert page.locator("#meta-launcher-section.collapsed").count() == 0
+        assert page.locator("#meta-launcher").is_visible()
+        assert page.locator("#meta-recommendations.collapsed").count() == 1
+        _suggest_a_task(page)
+        assert page.locator("#meta-recommendations .recommendation-kind").is_hidden()
+        assert page.locator("#meta-app-host > #source-control-app").is_hidden()
+        assert page.locator("#meta-app-back").is_hidden()
+        # A tile, not a saved choice, starts each workspace view.
         _show_view(page, "scm")
         page.wait_for_selector("#scm-graph .scm-commit", timeout=15000)
         _show_view(page, "explorer")
         page.wait_for_selector(".explorer-row.is-file", timeout=15000)
+        _show_section(page, "meta-recommendations")
+        # The daemon suggests the task no more: the page that loads now
+        # has the line that says so where the card was, once the daemon
+        # has answered (the tab snapshot comes before that answer).
+        _suggest_nothing(page)
         reload_retrying_network_change(page)
         _wait_for_tab_snapshot(page)
         assert page.locator("#meta-launcher").is_visible()
-        assert page.locator(".kapp-tab-view").count() == 0
-        assert page.locator("#app-dock #explorer-app").count() == 1
+        page.wait_for_selector("#meta-recommendations-empty", state="visible")
+        assert page.locator("#meta-app-host > .kapp:visible").count() == 0
+        assert page.locator("#meta-app-host > #explorer-app").count() == 1
+        assert page.locator("#content-tab-list .content-tab").count() == 0
     finally:
         context.close()
 
@@ -1314,9 +1446,10 @@ def test_orphaned_content_tab_keeps_browsing_its_folder(browser, harness, reques
         _show_view(page, "explorer")
         page.wait_for_selector(".explorer-row.is-file", timeout=15000)
         _explorer_row(page, "README.md").click()
-        # The owning chat, the Explorer app and the orphan-to-be file.
+        # The owning chat and the orphan-to-be file: the Explorer,
+        # open in the side panel, has no tab.
         page.wait_for_function(
-            f"{_OPEN_TAB_COUNT_JS} === 3", timeout=15000,
+            f"{_OPEN_TAB_COUNT_JS} === 2", timeout=15000,
         )
         chat_id = page.evaluate("window._testApi.getActiveTabId()")
         # "+" leaves the chat for a new one while the content tab shows
@@ -1343,23 +1476,25 @@ def test_orphaned_content_tab_keeps_browsing_its_folder(browser, harness, reques
 
 
 def test_views_out_of_sight_catch_up_when_shown(browser, harness):
-    """A closed or background app catches up on task news when it next appears."""
+    """A closed app, or one open in a side panel that is collapsed,
+    catches up on task news when it next appears."""
     context, page, frames = _open_page(browser, harness)
     extra = harness.work_dir / "arrived-later.txt"
     try:
-        # Load both apps, then close the content pane.
+        # Load both apps, then go back to the grid.
         _show_view(page, "explorer")
         page.wait_for_selector(".explorer-row.is-file", timeout=15000)
         _show_view(page, "scm")
         page.wait_for_selector("#scm-changes .scm-row", timeout=15000)
-        page.click("#content-tab-bar .content-pane-close")
-        page.wait_for_selector("#content-tab-area", state="hidden")
+        _show_view(page, "launcher")
+        assert page.locator("#meta-app-host").is_hidden()
         n_list = len(_sent(frames, "listDir"))
         # A reload of Source Control asks for the status and the log.  The
         # status alone is also what the tile's badge asks for every five
-        # seconds, open or not (``pollScmBadge``), and a page that took
-        # four seconds to get here has that tick in the wait below (Windows
-        # full run of 2026-11-30): the reload is told by its log.
+        # seconds while the grid shows the tile (``pollScmBadge``), and a
+        # page that took four seconds to get here has that tick in the wait
+        # below (Windows full run of 2026-11-30): the reload is told by its
+        # log.
         n_log = len(_sent(frames, "gitLog"))
         extra.write_text("late\n")
         # The daemon broadcasts while both apps are closed. Neither
@@ -1379,20 +1514,24 @@ def test_views_out_of_sight_catch_up_when_shown(browser, harness):
         page.wait_for_selector(
             _explorer_row_sel("/arrived-later.txt"), timeout=15000,
         )
-        # Leave both apps open behind another tab. Each catches up
-        # only when selected, just as when closed.
-        _open_app(page, "machines")
+        # Collapse the side panel with the Explorer open in it and
+        # Source Control closed. Each catches up only when it shows
+        # again, as it did behind the grid.
+        page.click("#meta-collapse-btn")
+        page.wait_for_selector("#meta-panel", state="hidden")
         n_list, n_log = len(_sent(frames, "listDir")), len(_sent(frames, "gitLog"))
         extra.unlink()
         harness.server._printer.broadcast({"type": "tasks_updated"})
         page.wait_for_timeout(700)
         assert len(_sent(frames, "listDir")) == n_list
         assert len(_sent(frames, "gitLog")) == n_log
-        _show_view(page, "explorer")
+        page.click("#meta-apps-btn")
+        page.wait_for_selector("#explorer-tree", state="visible")
         page.wait_for_function(
             "sel => !document.querySelector(sel)",
             arg=_explorer_row_sel("/arrived-later.txt"), timeout=15000,
         )
+        assert len(_sent(frames, "gitLog")) == n_log
         _show_view(page, "scm")
         page.wait_for_function(
             "document.getElementById('scm-changes-count').textContent === '4'",
@@ -1404,19 +1543,21 @@ def test_views_out_of_sight_catch_up_when_shown(browser, harness):
         context.close()
 
 
-def test_phone_drawer_closes_on_app_launch_and_leaves_the_tools_reachable(browser, harness):
-    """Opening a workspace app closes the drawer, exposing the app's
-    refresh button. A file opened in Explorer gets its own visible tab.
+def test_phone_drawer_stays_open_on_app_launch_and_leaves_the_tools_reachable(browser, harness):
+    """Opening a workspace app keeps the drawer open and shows the app
+    in it, the app's refresh button in reach. A file opened in Explorer
+    gets its own visible tab: the drawer closes for it, and opens again
+    on the Explorer.
     """
     context, page, frames = _open_page_mobile(browser, harness)
     try:
         _dismiss_toasts(page)
         for view, request in [("explorer", "listDir"), ("scm", "gitLog")]:
             _open_app(page, _VIEW_APPS[view])
-            assert page.locator("#meta-panel.open").count() == 0
+            assert page.locator("#meta-panel.open").count() == 1
             page.wait_for_selector(".explorer-row.is-file" if view == "explorer" else ".scm-commit")
-            # A real click at the center must hit the button, not the
-            # outgoing drawer, and request the app's data exactly once.
+            # A real click at the center must hit the button, in the
+            # drawer, and request the app's data exactly once.
             before = len(_sent(frames, request))
             page.click(f"#{view}-refresh")
             page.wait_for_timeout(300)
@@ -1425,7 +1566,11 @@ def test_phone_drawer_closes_on_app_launch_and_leaves_the_tools_reachable(browse
         _explorer_row(page, "README.md").click()
         page.wait_for_selector(".content-tab.active:has-text('README.md')", timeout=15000)
         assert page.locator("#meta-panel.open").count() == 0
-        assert page.locator("#explorer-tree").is_hidden()
+        expect(page.locator("#explorer-tree")).not_to_be_in_viewport()
+        page.click(".phone-nav-btn[data-screen='info']")
+        page.wait_for_selector("#meta-panel.open")
+        expect(page.locator("#meta-app-host > #explorer-app")).to_be_in_viewport()
+        assert page.locator("#meta-launcher").is_hidden()
     finally:
         context.close()
 
@@ -1520,12 +1665,6 @@ def test_views_report_a_plain_folder_without_git(browser, harness):
             timeout=15000,
         )
         assert page.locator("#scm-branch").inner_text() == ""
-        # With no count to show, the Source Control tile has no badge.
-        tile = page.locator("#source-control-app-btn")
-        badge = tile.locator(".kapp-badge")
-        assert badge.text_content() == "" and badge.is_hidden()
-        label = tile.locator(".launcher-tile-name")
-        room = label.bounding_box()
         # The graph is filled by the separate gitLog reply, which may land
         # after gitStatus (each runs its own git subprocess); until then
         # the pane reads "Loading...".
@@ -1535,11 +1674,23 @@ def test_views_report_a_plain_folder_without_git(browser, harness):
             ".startsWith('Not a git repository')",
             timeout=15000,
         )
+        # With no count to show, the Source Control tile has no badge.
+        # The tile is on show with the grid, once its app is closed.
+        _show_view(page, "launcher")
+        tile = page.locator("#source-control-app-btn")
+        badge = tile.locator(".kapp-badge")
+        assert tile.is_visible()
+        assert badge.text_content() == "" and badge.is_hidden()
+        label = tile.locator(".launcher-tile-name")
+        room = label.bounding_box()
+        assert room is not None
         # Back to the repository: both views follow the chat's folder.
+        _show_view(page, "scm")
         _set_work_dir(page, str(harness.work_dir))
         page.wait_for_selector("#scm-graph .scm-commit", timeout=15000)
         assert page.locator("#scm-branch").inner_text() == "main"
         # The count overlays the icon without moving or wrapping the label.
+        _show_view(page, "launcher")
         badge.wait_for(state="visible")
         assert badge.inner_text() == "4"
         assert label.bounding_box() == room
@@ -1644,7 +1795,9 @@ def test_folder_picker_taller_than_the_screen_scrolls_to_its_buttons(browser, ha
     (568x320).  The picker is no dialog over the page: it opens in the
     flow of the Explorer app, whose tree gives it up to half of the
     screen. Its path box and buttons all scroll into reach. Cancel
-    restores the tree's full height even after rotating the phone."""
+    restores the tree's full height even after rotating the phone.
+    On a screen that short the open app has the panel to itself: the
+    Recommendations are away until the phone is upright again."""
     # A folder of its own: one the Explorer shows is not listed as recent.
     recent = os.path.join(harness.tmpdir, "recent")
     os.makedirs(recent, exist_ok=True)
@@ -1657,6 +1810,7 @@ def test_folder_picker_taller_than_the_screen_scrolls_to_its_buttons(browser, ha
         _turn_phone(page, 568, 320)
         before = page.evaluate(_EXPLORER_PICKER_JS)
         assert before["tree"]["height"] > 40, "the tree has the room the headers leave"
+        expect(page.locator("#meta-recommendations")).to_be_hidden()
         _open_add_folder_picker(page)
         page.wait_for_selector(
             "#folder-picker .folder-picker-recent:not([hidden]) .workdir-item", timeout=15000,
@@ -1665,6 +1819,7 @@ def test_folder_picker_taller_than_the_screen_scrolls_to_its_buttons(browser, ha
         # The phone is turned upright and back: the panel is laid out
         # twice with the picker in it.
         _turn_phone(page, 390, 844)
+        expect(page.locator("#meta-recommendations")).to_be_visible()
         _turn_phone(page, 568, 320)
         shown = page.evaluate(_EXPLORER_PICKER_JS)
         assert (shown["role"], shown["position"], shown["modal"]) == ("region", "static", 0)

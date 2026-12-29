@@ -46,7 +46,7 @@ import time
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 from kiss.agents.sorcar.local_endpoint import bundle_frames
 from kiss.server import file_links, web_server
@@ -63,6 +63,7 @@ from kiss.tests.server.test_open_in_browser import (
     opener,  # noqa: F401  (fixture used by param name)
 )
 from kiss.tests.server.test_scm_worktrees_and_actions import _PDF_BYTES
+from kiss.tests.webapp.test_meta_panel_sections import _open_app
 
 # Every open tab (chats, sub-agents, content tabs), as the page
 # tracks them: chat tabs have no DOM entry unless their group strip is
@@ -614,7 +615,9 @@ class TestContentTabFileLinks:
         playing from its /file/ link (answered with byte ranges), a PDF
         in the pdf.js viewer's shell (its drawing is
         test_sidebar_menus' concern), and a binary file described with
-        its download.  Each tab is screenshotted into the test's
+        its download.  The Explorer itself is no content tab: it stays
+        open in the side panel, in the place of the Apps grid, beside
+        every file.  Each tab is screenshotted into the test's
         temporary folder."""
         context, page, sent = _open_page(browser, harness)
         clip_parts: list[str] = []
@@ -645,16 +648,18 @@ class TestContentTabFileLinks:
                        meta.textContent === '4 bytes \u00b7 application/octet-stream';
                    }""",
             }
+            # The Explorer opens once, in the side panel, and takes no tab.
+            _open_app(page, "explorer")
+            explorer = page.locator("#meta-app-host #explorer-app")
             for n, (name, shown) in enumerate(checks.items(), start=1):
-                # Each file takes focus. The tile returns to the same Explorer tab.
-                page.click("#explorer-app-btn")
-                page.wait_for_selector(".kapp-tab-view #explorer-app")
+                # Each file takes focus. The Explorer stays open beside it.
                 page.locator(_explorer_file_row(name)).click(timeout=30000)
                 page.locator(
                     _ACTIVE_CONTENT_TAB + f" .chat-tab-label:text-is('{name}')",
                 ).wait_for(timeout=30000)
                 page.wait_for_function(shown, timeout=30000)
-                assert page.locator("#content-tab-list .chat-tab.content-tab").count() == n + 1
+                assert page.locator("#content-tab-list .chat-tab.content-tab").count() == n
+                expect(explorer).to_be_in_viewport()
                 page.screenshot(path=str(tmp_path / f"explorer-{name}.png"))
             assert page.locator(".kiss-notification-error").count() == 0
             # The player streamed the clip in byte ranges from its link.
@@ -697,8 +702,7 @@ class TestContentTabFileLinks:
         try:
             page.on("pageerror", lambda error: errors.append(str(error)))
             (harness.work_dir / "long.wav").write_bytes(sound)
-            page.click("#explorer-app-btn")
-            page.wait_for_selector(".kapp-tab-view #explorer-app")
+            _open_app(page, "explorer")
             page.locator(_explorer_file_row("long.wav")).click(timeout=30000)
             loaded = """() => {
                  const a = document.querySelector('.content-tab-view audio.content-media');

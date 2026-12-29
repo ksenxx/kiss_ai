@@ -24,8 +24,9 @@ A REAL browser (Playwright Chromium) drives a REAL
 * the Chats panel has no strip and no refresh button: its list ends
   at the panel's bottom padding and scrolls there; on a phone nothing
   of the strip shows on the Chats screen;
-* the apps (Terminal, Browser, Documents, Presentations, Spreadsheets,
-  Meetings) are tiles of the panel's Apps section, over the strip.
+* the apps are tiles of the panel's Apps section, over the strip: the
+  free ones by name (Browser to Terminal), then those of the
+  enterprise version by name (Baby TV to Spreadsheets).
   Their icons rise under a pointer but not under a phone's hover
   (Git commit and Create pull request are lines of the composer's
   "..." menu); the grid scrolls to a tile in a
@@ -73,6 +74,7 @@ from kiss.tests.webapp.test_content_tab_editing import (
     _open_editor,
 )
 from kiss.tests.webapp.test_content_tab_file_links import _inject_file_link
+from kiss.tests.webapp.test_meta_panel_sections import _suggest_a_task
 from kiss.tests.webapp.test_mobile_swipe_screens import (
     _seed_chat,
     _swipe_left,
@@ -95,12 +97,18 @@ _ORDER = [
     "app-refresh-btn", "theme-btn", "contrast-btn", "theme-auto-btn",
     "font-step -1", "font-step 1",
 ]
-# The original six tiles should still fit above the fold. The added
-# shortcuts, like the other tiles after them, can scroll into view.
+# The tiles as they read: the free apps by name, then those of the
+# enterprise version by name.
 _APP_TILES = [
-    "terminal-btn", "browser-btn", "documents-btn", "presentations-btn", "spreadsheets-btn",
-    "meetings-btn",
+    "browser-btn", "connectors-app-btn", "explorer-app-btn", "extensions-app-btn",
+    "machines-app-btn", "plugins-app-btn", "schedule-app-btn", "skills-app-btn",
+    "source-control-app-btn", "spend-app-btn", "terminal-btn",
+    "simpleapp-btn", "calendar-btn", "chat-btn", "connect-btn", "documents-btn",
+    "drive-btn", "meetings-btn", "presentations-btn", "sdlc-btn", "spreadsheets-btn",
 ]
+# The first six tiles should still fit above the fold. The tiles after
+# them can scroll into view.
+_ABOVE_THE_FOLD = 6
 
 # The boxes [left, top, right, bottom] of the Chats panel and its
 # list, the panel's bottom padding, by how much the list is longer
@@ -114,9 +122,9 @@ _APP_TILES = [
 # its padding, the text it shows and the [width, height] of each
 # button's icon.  The strip's buttons are all the buttons in it.  A
 # tile that leaves the page for another view of the daemon
-# (data-href) comes after the apps' tiles, in a release that has such
-# a view, and is measured by that view's tests.  Last the box of the
-# strip along the window's top.
+# (data-href) stands by its name among those of the enterprise
+# version, in a release that has such a view, and is measured by that
+# view's tests.  Last the box of the strip along the window's top.
 _LAYOUT_JS = """() => {
   const box = el => {
     const r = el.getBoundingClientRect();
@@ -141,7 +149,7 @@ _LAYOUT_JS = """() => {
   const info = byId('meta-panel');
   const strip = byId('meta-footer');
   const sections = Array.from(info.querySelectorAll(
-    '.meta-section-hdr, .meta-section-body, .meta-section-resizer'));
+    '.meta-section-top, .meta-section-body, .meta-section-resizer'));
   return {
     sidebar: box(byId('sidebar')),
     sidebarPadBottom: parseFloat(getComputedStyle(byId('sidebar')).paddingBottom),
@@ -295,11 +303,12 @@ _PANEL_AT_REST_JS = """() => !document.getElementById('meta-recommendations').hi
 
 
 def _apps_are_tiles_in_the_panel(page) -> None:
-    """The tiles of the Apps section read in order, the apps first, and are
+    """The tiles of the Apps section read in order, the free apps by
+    name and then those of the enterprise version by name, and are
     of one size (to the pixel their boxes are rounded to), between the
     sides of the grid, whose box lies in the task-info panel and
-    ends above the panel's strip.  Each app's tile starts inside the
-    grid and ends above the strip.  A tile after the apps may lie under
+    ends above the panel's strip.  Each of the first six starts inside
+    the grid and ends above the strip.  A tile after them may lie under
     the grid's lower edge, in a row the grid's share of the panel does
     not reach: the grid scrolls, and brings each of them in whole (to
     that pixel: the share is a fraction of one, a scroll is not).  The
@@ -307,13 +316,12 @@ def _apps_are_tiles_in_the_panel(page) -> None:
     page.wait_for_function(_PANEL_AT_REST_JS)
     lay: dict = page.evaluate(_LAYOUT_JS)
     tiles = sorted(lay["tiles"], key=lambda t: (t[2], t[1]))
-    assert [t[0] for t in tiles[: len(_APP_TILES)]] == _APP_TILES
-    assert [t[0] for t in tiles[len(_APP_TILES):][:3]] == ["drive-btn", "calendar-btn", "chat-btn"]
+    assert [t[0] for t in tiles] == _APP_TILES
     left, top, right, bottom = lay["grid"]
     strip_top = lay["footer"][1]
     for _name, t_left, _t_top, t_right, _t_bottom in tiles:
         assert left <= t_left and t_right <= right
-    for _name, _t_left, t_top, _t_right, t_bottom in tiles[: len(_APP_TILES)]:
+    for _name, _t_left, t_top, _t_right, t_bottom in tiles[:_ABOVE_THE_FOLD]:
         assert top <= t_top < bottom and t_bottom <= strip_top
     widths = [t[3] - t[1] for t in tiles]
     heights = [t[4] - t[2] for t in tiles]
@@ -321,7 +329,7 @@ def _apps_are_tiles_in_the_panel(page) -> None:
         assert min(sizes) > 0 and max(sizes) - min(sizes) <= 1, sizes
     assert lay["info"][0] <= left and right <= lay["info"][2]
     assert bottom <= strip_top, "the grid ends over the strip"
-    for name, *_box in tiles[len(_APP_TILES):]:
+    for name, *_box in tiles[_ABOVE_THE_FOLD:]:
         page.locator(f"#{name}").scroll_into_view_if_needed()
         scrolled: dict = page.evaluate(_LAYOUT_JS)
         assert scrolled["grid"] == lay["grid"], "the grid kept its box"
@@ -521,7 +529,10 @@ def test_font_buttons_resize_the_page_the_editors_and_the_terminal(browser, harn
         page.keyboard.press("Escape")
 
         # A terminal opened from Apps starts at the page's size and is
-        # refitted when that changes: smaller cells, more rows.
+        # refitted when that changes: smaller cells, more rows.  Its
+        # tile is in the grid, which Source Control's back button
+        # puts back in the app's place.
+        _show_view(page, "launcher")
         page.click("#terminal-btn")
         _wait_terminal(page)
         assert page.evaluate(_XTERM_PX) == "15px"
@@ -666,16 +677,19 @@ def test_strip_on_a_phone(browser, harness, chats):
         page.wait_for_function("document.querySelector('#theme-auto-btn').matches(':hover')")
         expect(auto).to_have_css("background-color", "rgba(0, 0, 0, 0)")
 
-        # Terminal opens from Apps, which can fold and reopen without
-        # displacing the strip or folding Recommendations.
-        bar = page.locator("#meta-launcher-section .meta-section-toggle")
-        bar.tap()
-        expect(bar).to_have_attribute("aria-expanded", "false")
-        bar.tap()
-        expect(bar).to_have_attribute("aria-expanded", "true")
-        expect(page.locator("#meta-recommendations .meta-section-toggle")).to_have_attribute(
-            "aria-expanded", "true"
-        )
+        # Terminal opens from Apps, which have nothing to fold them by.
+        # The card of a suggested task folds and reopens, by the
+        # button in its corner, without displacing the strip or
+        # folding the Apps.
+        expect(page.locator("#meta-launcher-section .meta-section-toggle")).to_have_count(0)
+        _suggest_a_task(page)
+        fold = page.locator("#meta-recommendations .meta-section-toggle")
+        fold.tap()
+        expect(fold).to_have_attribute("aria-expanded", "false")
+        expect(page.locator("#meta-launcher")).to_be_in_viewport()
+        fold.tap()
+        expect(fold).to_have_attribute("aria-expanded", "true")
+        expect(page.locator("#meta-launcher-section.collapsed")).to_have_count(0)
         _apps_are_tiles_in_the_panel(page)
         terminal = page.locator("#terminal-btn")
         expect(terminal).to_be_in_viewport()

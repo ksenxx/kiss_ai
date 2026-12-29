@@ -5,13 +5,15 @@
 
 // End-to-end (JSDOM) test, driving the real chat.html + api.js +
 // terminalTab.js + main.js, of the Apps grid (#meta-launcher) in a
-// release.  The enterprise features sit between Terminal and Browser
-// and the apps from Explorer through Spend. Each tile has a distinct
-// icon over its name. Pressing an enterprise tile says in a notice that the
-// feature is of the enterprise version and where to ask, and does
-// nothing else: no message to the daemon, no tab, no frame, and the
-// drawer the tile is in stays open under the notice.  The enterprise
-// version has the working tiles in their place.
+// release.  The free apps come first and the enterprise features
+// after them, each part by name; the seven apps of KISS Office are
+// tiles of the grid like the others and say which suite they are of
+// (data-suite).  Each tile has a distinct icon over its name.
+// Pressing an enterprise tile says in a notice that the feature is of
+// the enterprise version and where to ask, and does nothing else: no
+// message to the daemon, no tab, no frame, and the drawer the tile is
+// in stays open under the notice.  The enterprise version has the
+// working tiles in their place.
 
 'use strict';
 
@@ -19,31 +21,14 @@ const assert = require('assert');
 const {click, byId, plain} = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {
-  CONTENT_APP_TILES,
+  APP_TILES,
+  OFFICE_TILES,
   windows,
   makeStripPage,
   stripButtons,
 } = require('./sidebarFooterStrip_helpers');
 
 const {test, report} = makeRunner({windows});
-
-// The server's tiles, in order: the id, the name under the icon
-// and, for a tile of a feature of the enterprise version, the name the
-// notice calls the feature by.
-const TILES = [
-  ['terminal-btn', 'Terminal', undefined],
-  ['browser-btn', 'Browser', undefined],
-  ['documents-btn', 'Documents', 'KISS Documents'],
-  ['presentations-btn', 'Presentations', 'KISS Presentations'],
-  ['spreadsheets-btn', 'Spreadsheets', 'KISS Spreadsheets'],
-  ['meetings-btn', 'Meetings', 'KISS Meetings'],
-  ['drive-btn', 'Drive', 'KISS Drive'],
-  ['calendar-btn', 'Calendar', 'Calendar'],
-  ['chat-btn', 'Chat', 'Chat'],
-  ['connect-btn', 'Connect', 'KISS Connect'],
-  ['sdlc-btn', 'SDLC', 'SDLC'],
-  ['simpleapp-btn', 'Baby TV', 'Baby TV'],
-];
 
 async function main() {
   await test('a release shows the tiles of the enterprise features, which say so when pressed', async () => {
@@ -57,7 +42,13 @@ async function main() {
         tile.querySelector('.launcher-tile-name').textContent,
         tile.dataset.enterprise,
       ]),
-      TILES.concat(CONTENT_APP_TILES.map(([id, name]) => [id, name, undefined])),
+      APP_TILES,
+    );
+    // The free apps come first; the tiles after them are the
+    // enterprise version's, every one of them.
+    assert.deepStrictEqual(
+      tiles.map(tile => 'free' in tile.dataset),
+      APP_TILES.map(([, , feature]) => !feature),
     );
     // An icon of the others' size over the name, named for a screen
     // reader and on hover; none leaves the page for another view.
@@ -72,12 +63,23 @@ async function main() {
     }
     const drawn = tiles.map(tile => tile.querySelector('svg').innerHTML);
     assert.strictEqual(new Set(drawn).size, tiles.length, 'each its own icon');
+    // The seven apps of KISS Office say that they are of that suite,
+    // which the search reads; no other tile is of a suite, and every
+    // tile is a child of the grid itself, for the grid to order.
+    assert.deepStrictEqual(
+      tiles.filter(tile => tile.dataset.suite).map(tile => [tile.id, tile.dataset.suite]),
+      OFFICE_TILES.map(id => [id, 'KISS Office']),
+    );
+    assert.deepStrictEqual(
+      Array.from(byId(win, 'meta-launcher').children, tile => tile.id),
+      APP_TILES.map(([id]) => id),
+    );
 
     click(win, byId(win, 'meta-drawer-btn'));
     assert.ok(info.classList.contains('open'), 'the drawer is open');
     const sent = posted.length;
     const tabs = win._testApi.openTabs().length;
-    for (const [id, , feature] of TILES.slice(2)) {
+    for (const [id, , feature] of APP_TILES.filter(tile => tile[2])) {
       click(win, byId(win, id));
       // One notice, the last tile's: information that stays until it
       // is dismissed, for its address to be copied.

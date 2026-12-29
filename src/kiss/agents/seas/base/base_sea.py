@@ -345,14 +345,16 @@ class BaseSea:
         of the reply runs, with an :class:`~kiss.core.llm_reply.LLMReply`
         (import it from this module): the reply's text, its tool calls
         (``{"name", "arguments"}`` each), its token usage and cost
-        (``reply.usage["output_tokens"]``, ...) and the run's totals so
-        far.  ``end_run(result, success=...)`` ends the run with
-        *result*; none of the reply's tool calls run.  Together with
-        ``llm_call_hook``, which rewrites the next request, this is
-        every exchange with the model: what a domain rule needs to cap
-        the tokens of an episode or to end it on a reply that settles
-        the task.  A tool Codex ran natively during the turn has run
-        already.
+        (``reply.usage["output_tokens"]``, ...), the run's totals so
+        far and the model that produced it (``reply.model``: the calls
+        of the reply are that model's, a ``set_model`` among them takes
+        effect with the next reply).  ``end_run(result, success=...)``
+        ends the run with *result*; none of the reply's tool calls run.
+        Together with ``llm_call_hook``, which rewrites the next
+        request, this is every exchange with the model: what a domain
+        rule needs to cap the tokens of an episode or to end it on a
+        reply that settles the task.  A tool Codex ran natively during
+        the turn has run already.
 
         The root layer allows every reply and reads its ``step`` (the
         footer's count after the call): at every

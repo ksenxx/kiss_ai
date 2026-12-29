@@ -13,7 +13,9 @@
 #      free room and the exact move-home-to-disk.sh command with TARGET and
 #      the mount point in it, and never a tmpfs, the EFI partition or the NFS
 #      export as a place to move to;
-#   3. not enough and no other disk: the grow-the-disk advice instead;
+#   3. not enough and no other disk: the grow-the-disk advice instead, and
+#      for a deploy that ships no task database (DB_BYTES=0, a customer's
+#      machine) the message names none;
 #   4. a stale history.db.incoming and .outgoing in ~/.kiss are removed (and
 #      counted in the INFO line) before the room is measured, and the live
 #      database beside them is left alone;
@@ -90,7 +92,8 @@ echo "$OUT" | grep -q "filesystem at /tmp" && fail "tmpfs offered as a disk: $OU
 echo "$OUT" | grep -q "filesystem at /boot/efi" && fail "the EFI partition offered: $OUT"
 echo "$OUT" | grep -q "filesystem at /nfs" && fail "an NFS export offered: $OUT"
 echo "$OUT" | grep -q "Or grow the disk behind /" || fail "the grow-the-disk alternative is missing: $OUT"
-echo "$OUT" | grep -q "SORCAR_DISK_HEADROOM_GB.*SORCAR_SKIP_DISK_CHECK=1" || fail "the overrides are not named: $OUT"
+echo "$OUT" | grep -qF "SORCAR_DISK_HEADROOM_GB sets how much room is asked for beyond the database; SORCAR_SKIP_DISK_CHECK=1" \
+    || fail "the overrides are not named: $OUT"
 pass "a full disk is refused with the data disk and the move command named"
 
 # --- 3. not enough, no other disk ---------------------------------------------
@@ -99,6 +102,12 @@ echo "$OUT" | grep -q "976.6 MiB free" || fail "the free room is off: $OUT"
 echo "$OUT" | grep -q "^.*ERR.*Grow the disk behind /" || fail "growing the disk is not the first advice: $OUT"
 echo "$OUT" | grep -q "The filesystem at" && fail "a disk was offered where there is none: $OUT"
 echo "$OUT" | grep -q "attach a larger disk" || fail "attaching a disk is not suggested: $OUT"
+if OUT="$(run full-alone 3221225472 0)"; then fail "a nearly full disk passed for a deploy without a database: $OUT"; fi
+echo "$OUT" | grep -qF "needs about 3.0 GiB for the app, its Python environment" \
+    || fail "the breakdown of a deploy without a task database is off: $OUT"
+echo "$OUT" | grep -qF "SORCAR_DISK_HEADROOM_GB sets how much room is asked for; SORCAR_SKIP_DISK_CHECK=1" \
+    || fail "the overrides of a deploy without a task database are not named: $OUT"
+echo "$OUT" | grep -q "database" && fail "a database is named where none travels: $OUT"
 pass "without another disk the advice is to grow or attach one"
 
 # --- 3b. a small /home partition beside a roomy root: root is never offered ---

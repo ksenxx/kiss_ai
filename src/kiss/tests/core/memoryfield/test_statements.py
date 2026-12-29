@@ -4,23 +4,20 @@
 # add your name here
 """End-to-end tests for statement vectors: the page split, their storage and two-stage search.
 
-The search ranks a page by the mean of two cosine similarities, its own and
-its best statement's.
+The search ranks a page by its similarity, a quarter its own cosine and three
+quarters its best statement's, and by the keyword scores of the two (the
+keyword side has its own tests in ``test_hybrid_search.py``).
 
 Everything runs through ``MemoryDir`` and ``VectorIndex`` on real page files
 and a real index file, with the offline hashed embedder.
-
-Not tested here: a search ignores the statement vectors of an index file that
-was deleted and rebuilt after it read the page rows (the statement query
-compares the index ``generation``).  The rebuild has to land between two reads
-of one search, which a test cannot time without a test double; the query has
-no branch of its own, and a mismatch takes the fallback that
-``test_a_row_rewritten_without_statements_outdates_them`` covers.
 """
 
 import math
 import sqlite3
+import struct
 import threading
+import time
+import zlib
 from contextlib import closing
 from pathlib import Path
 
@@ -30,12 +27,15 @@ import pytest
 from kiss.core.memoryfield import index as index_module
 from kiss.core.memoryfield.index import (
     HASHED_EMBEDDING_DIMS,
+    INT8_TOLERANCE,
+    PAGE_COSINE_SHARE,
     SCHEMA_VERSION,
     SyncReport,
     VectorIndex,
     hashed_embedding,
-    serialize_float16,
+    normalize,
     serialize_float32,
+    serialize_statements,
 )
 from kiss.core.memoryfield.pages import MemoryDir
 from kiss.core.memoryfield.statements import (
@@ -45,6 +45,7 @@ from kiss.core.memoryfield.statements import (
     MAX_STATEMENT_BYTES,
     page_statements,
     statement_text,
+    statement_texts,
 )
 from kiss.tests.core.memoryfield.test_fast_paths import CountingEmbedder
 
@@ -85,13 +86,31 @@ def stored(index: VectorIndex) -> dict[str, tuple[int, int, int]]:
             "SELECT p.filename, p.revision, s.revision, LENGTH(s.embeddings)"
             " FROM pages p JOIN statements s ON s.filename = p.filename"
         ).fetchall()
-    return {row[0]: (row[1], row[2], row[3] // (2 * HASHED_EMBEDDING_DIMS)) for row in rows}
+    # An int8 row: a count of four bytes, then a float32 factor and a code of one byte per
+    # component for each vector.
+    return {row[0]: (row[1], row[2], row[3] // (HASHED_EMBEDDING_DIMS + 4)) for row in rows}
 
 
-def statement_rows(index: VectorIndex) -> int:
-    """Number of rows in the statements table, orphans included."""
+def statement_rows(index: VectorIndex) -> dict[str, tuple[int, str, bytes]]:
+    """``{filename: (revision, format, vectors)}`` per row of the statements table."""
     with closing(sqlite3.connect(index.path)) as conn:
-        return int(conn.execute("SELECT COUNT(*) FROM statements").fetchone()[0])
+        rows = conn.execute("SELECT filename, revision, format, embeddings FROM statements")
+        return {filename: (revision, layout, blob) for filename, revision, layout, blob in rows}
+
+
+def as_float16_row(index: VectorIndex, name: str) -> None:
+    """Store the statement vectors of page *name* as the releases before the int8 codes did.
+
+    Format ``"1"``: the unit vector of each statement as little-endian float16, one after
+    the other.  The row keeps its revision.
+    """
+    vectors = [index.embed(text) for text in page_statements(name, index.memory.read(name).raw)]
+    blob = b"".join(struct.pack(f"<{len(vector)}e", *normalize(vector)) for vector in vectors)
+    with closing(sqlite3.connect(index.path)) as conn, conn:
+        conn.execute(
+            "UPDATE statements SET format = '1', embeddings = ? WHERE filename = ?",
+            (blob, f"{name}.md"),
+        )
 
 
 def ranking(index: VectorIndex) -> list[tuple[str, float]]:
@@ -126,6 +145,14 @@ def test_a_page_is_cut_into_bullets_paragraphs_table_rows_and_code_blocks() -> N
         "- the daemon listens on port 8787 unless KISS_WEB_PORT is set"
     )
     assert statement_text(PAGE, 9) == "" and statement_text(PAGE, -1) == ""
+    # Several at once, in the order asked, each as statement_text gives it.
+    assert statement_texts(PAGE, (7, 1, 9, -1)) == [
+        "Text right after a fence.",
+        "- the daemon listens on port 8787 unless KISS_WEB_PORT is set",
+        "",
+        "",
+    ]
+    assert statement_texts(PAGE, ()) == []
     # A page without a title is titled by its name; headings alone are no statement.
     assert page_statements("bare-name", "one line") == ["bare-name\none line"]
     assert page_statements("empty", "# Only\n## Headings\n\n") == []
@@ -155,11 +182,143 @@ def test_statements_are_cut_to_their_byte_limits_and_counted_per_page() -> None:
     assert page_statements("p", crowded) == ["T" * MAX_PREFIX_BYTES + "\nThe fact."]
 
 
-def test_float16_blob_holds_unit_vectors_end_to_end() -> None:
-    blob = serialize_float16([[3.0, 4.0], [0.0, 2.0]])
-    values = np.frombuffer(blob, dtype="<f2").tolist()
-    assert values == pytest.approx([0.6, 0.8, 0.0, 1.0], abs=1e-3)
-    assert serialize_float16([]) == b""
+def test_int8_blob_holds_a_count_then_a_factor_and_the_codes_of_each_vector() -> None:
+    layout, blob = serialize_statements([[3.0, 4.0], [0.0, 0.0], [0.0, -2.0]])
+    # The count and three float32 factors, little-endian, then the codes: each vector scaled
+    # so that its largest component is 127.  The factor is 1 over their length, 0 for a
+    # zero vector.
+    assert (layout, len(blob)) == ("1b", 4 + 3 * 4 + 3 * 2) and blob[:4] == b"\x03\0\0\0"
+    assert np.frombuffer(blob, dtype=np.int8, offset=16).tolist() == [95, 127, 0, 0, 0, -127]
+    factors = np.frombuffer(blob, dtype="<f4", count=3, offset=4).tolist()
+    assert factors == pytest.approx([1 / math.hypot(95, 127), 0.0, 1 / 127]) and factors[1] == 0.0
+    assert serialize_statements([]) == ("1b", b"")
+    # Dense vectors as long as those of text-embedding-3-small, of any length: the codes
+    # of each, scaled to unit length, lie within the tolerance of the unit vector, and
+    # their cosine to any unit vector is no further than that from the vector's own.
+    rng = np.random.default_rng(0)
+    vectors = rng.standard_normal((20, 1536)) + rng.standard_normal(1536)
+    units = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
+    layout, blob = serialize_statements(vectors.tolist())
+    codes = np.frombuffer(blob, dtype=np.int8, offset=4 + 4 * 20).reshape(20, 1536)
+    images = np.frombuffer(blob, dtype="<f4", count=20, offset=4)[:, None] * codes
+    distance = np.linalg.norm(images - units, axis=1).max()
+    assert layout == "1b" and 0.005 < distance < 0.015 < INT8_TOLERANCE
+    exact = units @ units.T
+    assert exact.min() > 0.4 and 1e-4 < np.abs(images @ units.T - exact).max() < distance
+    # One vector whose codes lie further, and the page's vectors are stored as float16:
+    # the unit vectors, each to within 5e-4.
+    vectors[7] = [1.0] + [0.0038] * 1535
+    units[7] = vectors[7] / np.linalg.norm(vectors[7])
+    layout, blob = serialize_statements(vectors.tolist())
+    halves = np.frombuffer(blob, dtype="<f2").reshape(20, 1536)
+    assert layout == "1" and 1e-5 < np.linalg.norm(halves - units, axis=1).max() < 5e-4
+
+
+def test_a_search_reads_int8_and_float16_rows_and_no_other_format(tmp_path: Path) -> None:
+    memory = cooking_memory(tmp_path)
+    memory.write("headings", "# Saffron\n## Saffron threads\n", title="Saffron threads")
+    index = VectorIndex(memory, embed=hashed_embedding, model_code="m")
+    index.sync()
+    ranked = [  # name, best statement, the nearest statements (equal ones in page order)
+        ("headings", None, (), False),  # a page without a statement, ranked among those with
+        ("kitchen", 40, (40, 0, 1, 2), False),
+        ("saffron-shop", 0, (0,), False),
+        ("garage", 0, (0,), False),
+    ]
+    int8_hits = index.search("saffron threads", k=4, min_score=-1.0)
+    assert [(hit.name, hit.statement, hit.statements, hit.by_page) for hit in int8_hits] == ranked
+    # The long page and the page without a statement as an earlier release stored them: 41
+    # float16 vectors and none.  The two other rows keep their int8 codes.
+    as_float16_row(index, "kitchen")
+    as_float16_row(index, "headings")
+    rows = statement_rows(index)
+    assert [rows[name][1] for name in sorted(rows)] == ["1b", "1", "1", "1b"]
+    assert [len(rows[name][2]) for name in sorted(rows)] == [1032, 0, 41 * 2048, 1032]
+    # One search ranks the four pages with their statements, whichever way they are stored.
+    hits = index.search("saffron threads", k=4, min_score=-1.0)
+    assert [(hit.name, hit.statement, hit.statements, hit.by_page) for hit in hits] == ranked
+    assert [hit.score for hit in hits] == pytest.approx([hit.score for hit in int8_hits], abs=1e-3)
+    # A float16 row has the page's statements: a sync embeds nothing and leaves it as it is.
+    assert index.sync() == SyncReport(added=0, updated=0, removed=0, unchanged=4)
+    assert statement_rows(index) == rows
+    # A row of a format this code does not read is no statement vector: the search ranks by
+    # page embedding until a sync has embedded the page's statements again, as int8 codes.
+    with closing(sqlite3.connect(index.path)) as conn, conn:
+        conn.execute("UPDATE statements SET format = '2' WHERE filename = 'garage.md'")
+    assert all(hit.by_page for hit in index.search("saffron threads", k=4, min_score=-1.0))
+    assert index.sync() == SyncReport(added=0, updated=1, removed=0, unchanged=3)
+    assert statement_rows(index) == rows | {"garage.md": (5, "1b", rows["garage.md"][2])}
+
+
+def wide_embedding(text: str) -> list[float]:
+    """A vector of 8,192 dimensions that only *text* decides."""
+    rng = np.random.RandomState(zlib.crc32(text.encode()))
+    vector: list[float] = rng.standard_normal(8192).tolist()
+    return vector
+
+
+def test_scoring_statements_runs_on_the_calling_thread(tmp_path: Path) -> None:
+    """Searching pages of 100 wide statement vectors takes no CPU time on other threads.
+
+    OpenBLAS runs the product of 100 vectors of 8,192 dimensions with a query on all
+    its threads, which then spin (2.3 s of CPU for one product, measured with 64 threads):
+    with such a product in the scoring of a page's statements, the process uses many times
+    the CPU time of the searching thread on a machine with four cores or more.  Where the
+    library has one thread, or puts idle threads to sleep at once (Accelerate), the test
+    cannot tell.
+    """
+    memory = MemoryDir(tmp_path)
+    for page in range(4):
+        memory.write(f"page-{page}", "".join(f"- Note {i} of page {page}.\n" for i in range(100)))
+    index = VectorIndex(memory, embed=wide_embedding, model_code="m")
+    assert index.sync().added == 4
+    queries = [
+        page_statements(f"page-{page}", memory.read(f"page-{page}").raw)[7] for page in range(4)
+    ]
+    for layout in ("1b", "1"):  # int8 codes as the sync stored them, then float16 vectors
+        assert {row[1] for row in statement_rows(index).values()} == {layout}
+        process, own = time.process_time(), time.thread_time()
+        for _ in range(10):
+            for page, query in enumerate(queries):
+                hit = index.search(query, k=1)[0]
+                assert (hit.name, hit.statement) == (f"page-{page}", 7)
+        process, own = time.process_time() - process, time.thread_time() - own
+        assert process < 2 * own
+        for page in range(4):
+            as_float16_row(index, f"page-{page}")
+
+
+def spiky_embedding(text: str) -> list[float]:
+    """1,536 dimensions: nearly all of a text with "spike" in the first, none of one with "tail"."""
+    if "spike" in text:
+        return [1.0] + [0.0038] * 1535
+    if "tail" in text:
+        return [0.0] + [1.0] * 1535
+    rng = np.random.RandomState(zlib.crc32(text.encode()))
+    vector: list[float] = rng.standard_normal(1536).tolist()
+    return vector
+
+
+def test_vectors_that_int8_codes_would_distort_are_stored_as_float16(tmp_path: Path) -> None:
+    memory = MemoryDir(tmp_path)
+    memory.write("spike", "- one spike\n")
+    memory.write("dense", "- a dense note\n- another dense note\n")
+    index = VectorIndex(memory, embed=spiky_embedding, model_code="m")
+    index.sync()
+    # Scaled to a largest component of 127, the 1,535 small components of the spike all
+    # round to zero, a seventh of its length: that page's row holds float16 vectors.
+    rows = statement_rows(index)
+    assert [(rows[name][1], len(rows[name][2])) for name in sorted(rows)] == [
+        ("1b", 4 + 2 * 1540),
+        ("1", 2 * 1536),
+    ]
+    # Alone in the memory the page scores its similarity: the cosine of the spike to the
+    # tail, for the page and for its statement.
+    memory.delete("dense")
+    index.sync()
+    (hit,) = index.search("tail", k=2)
+    cosine = math.sumprod(normalize(spiky_embedding("spike")), normalize(spiky_embedding("tail")))
+    assert cosine == pytest.approx(0.1472574) and hit.score == pytest.approx(cosine, abs=1e-4)
 
 
 def test_search_ranks_a_page_by_itself_and_its_best_statement(tmp_path: Path) -> None:
@@ -183,36 +342,44 @@ def test_search_ranks_a_page_by_itself_and_its_best_statement(tmp_path: Path) ->
     page_hits = by_page.search("saffron threads", k=3)
     assert [hit.name for hit in page_hits] == ["saffron-shop", "kitchen"]
     assert all(hit.statement is None for hit in page_hits)
-    # The score is the mean of the page's cosine and its best statement's.
-    statement = page_statements("kitchen", memory.read("kitchen").raw)[40]
-    cosine = math.sumprod(hashed_embedding(statement), hashed_embedding("saffron threads"))
-    assert hits[0].score == pytest.approx((page_hits[1].score + cosine) / 2, abs=1e-3)
     # Asked to, an index with statements ranks by page embedding alone.
     assert ranking(by_page) == [
         (hit.name, hit.score) for hit in index.search("saffron threads", k=3, by_page=True)
     ]
+    # Alone in its memory a page is compared with nothing, and its score is its
+    # similarity: a quarter its own cosine and three quarters its best statement's.
+    statement = page_statements("kitchen", memory.read("kitchen").raw)[40]
+    cosine = math.sumprod(hashed_embedding(statement), hashed_embedding("saffron threads"))
+    memory.delete("saffron-shop")
+    memory.delete("garage")
+    assert index.sync().removed == 2
+    (alone,) = index.search("saffron threads", k=3)
+    similarity = PAGE_COSINE_SHARE * page_hits[1].score + (1 - PAGE_COSINE_SHARE) * cosine
+    assert (alone.name, alone.statement) == ("kitchen", 40)
+    assert alone.score == pytest.approx(similarity, abs=1e-3)
 
 
-def test_only_the_shortlist_of_the_page_scan_is_ranked_by_statement(
+def test_only_the_shortlists_of_the_two_sides_are_ranked_by_statement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     memory = cooking_memory(tmp_path)
     index = VectorIndex(memory, embed=hashed_embedding, model_code="m")
     index.sync()
     monkeypatch.setattr(index_module, "SHORTLIST_PAGES", 1)
-    # The page scan puts saffron-shop first; kitchen never reaches the second stage.
-    assert [hit.name for hit in index.search("saffron threads", k=1)] == ["saffron-shop"]
-    # A larger k widens the shortlist, read here in chunks of two pages.
-    monkeypatch.setattr(index_module, "_STATEMENT_QUERY_PAGES", 2)
-    assert [hit.name for hit in index.search("saffron threads", k=3)] == ["kitchen", "saffron-shop"]
-    # The shortlist is exactly that long: a page whose score ties with its last page
-    # (a copy, here without statement vectors) is not read and causes no fallback.
+    # One page from each side: saffron-shop is the nearest by page embedding, and
+    # kitchen, far from the query as a page, is the best by its words.
+    hits = index.search("saffron threads", k=1, min_score=-1.0)
+    assert [(hit.name, hit.statement) for hit in hits] == [("kitchen", 40)]
+    # The shortlists are exactly that long: a page that ties with saffron-shop on
+    # both sides (a copy, here without statement vectors) is not read and causes
+    # no fallback.
     memory.write("zz-copy", memory.read("saffron-shop").body, title="saffron shop")
     index.sync()
     with closing(sqlite3.connect(index.path)) as conn, conn:
         conn.execute("DELETE FROM statements WHERE filename = 'zz-copy.md'")
     (hit,) = index.search("saffron threads", k=1)
-    assert (hit.name, hit.statement, hit.by_page) == ("saffron-shop", 0, False)
+    assert (hit.name, hit.statement, hit.by_page) == ("kitchen", 40, False)
+    # A larger k widens them, and the copy is among the pages to rank.
     assert all(hit.by_page for hit in index.search("saffron threads", k=2))
 
 
@@ -258,47 +425,74 @@ def test_a_row_rewritten_without_statements_outdates_them(tmp_path: Path) -> Non
     assert index.search("vanilla", k=1)[0].statement == 1
 
 
-def test_statement_vectors_follow_deletes_clears_and_orphans(tmp_path: Path) -> None:
+def test_a_removed_page_takes_its_statement_vectors_and_a_clear_takes_all(tmp_path: Path) -> None:
     memory = cooking_memory(tmp_path)
     index = VectorIndex(memory, embed=hashed_embedding, model_code="m")
     index.sync()
-    # A process that predates statement vectors drops the row of a deleted page
-    # and leaves its statements, which the next removal by this code sweeps.
+    rows = statement_rows(index)
+    # Removed by a sync of its name and by one of the whole memory: the statement vectors
+    # of the deleted page go with its row, and the other pages' stay as they were.
     memory.delete("garage")
-    with closing(sqlite3.connect(index.path)) as conn, conn:
-        conn.execute("DELETE FROM pages WHERE filename = 'garage.md'")
-    assert index.sync() == SyncReport(added=0, updated=0, removed=0, unchanged=2)
-    assert statement_rows(index) == 3
+    assert index.sync(names=["garage"]) == SyncReport(added=0, updated=0, removed=1, unchanged=0)
+    del rows["garage.md"]
+    assert statement_rows(index) == rows
     memory.delete("saffron-shop")
     assert index.sync() == SyncReport(added=0, updated=0, removed=1, unchanged=1)
-    assert sorted(stored(index)) == ["kitchen.md"] and statement_rows(index) == 1
+    del rows["saffron-shop.md"]
+    assert statement_rows(index) == rows and sorted(stored(index)) == ["kitchen.md"]
     index.clear()
-    assert statement_rows(index) == 0
+    assert statement_rows(index) == {}
 
 
-def test_pages_without_usable_statement_vectors_keep_their_page_score(tmp_path: Path) -> None:
+def test_a_page_without_statements_keeps_its_page_score(tmp_path: Path) -> None:
     memory = MemoryDir(tmp_path)
     memory.write("headings", "# Saffron\n## Saffron threads\n", title="Saffron threads")
-    memory.write("damaged", "- saffron threads are red\n")
     memory.write("whole", "- saffron threads are dried stigmas\n")
     index = VectorIndex(memory, embed=hashed_embedding, model_code="m")
     index.sync()
     assert stored(index)["headings.md"][2] == 0
-    with closing(sqlite3.connect(index.path)) as conn, conn:
-        conn.execute("UPDATE statements SET embeddings = x'0102' WHERE filename = 'damaged.md'")
     hits = {hit.name: hit for hit in index.search("saffron threads", k=3)}
-    assert hits["whole"].statement == 0
-    assert hits["headings"].statement is None and hits["damaged"].statement is None
-    # The search did rank with statements: these two pages just have none to offer.
+    assert hits["whole"].statement == 0 and hits["headings"].statement is None
+    # The search did rank with statements: this page just has none to offer.
     assert not any(hit.by_page for hit in hits.values())
     by_page = VectorIndex(memory, embed=hashed_embedding, model_code="m", statements=False)
     page_hits = by_page.search("saffron threads", k=3)
     assert all(hit.by_page for hit in page_hits)
-    page_scores = {hit.name: hit.score for hit in page_hits}
-    # Their own cosine stands in for a best statement's, to the last bit.
-    assert hits["headings"].score == page_scores["headings"]
-    assert hits["damaged"].score == page_scores["damaged"]
-    assert hits["whole"].score > page_scores["whole"]
+    # Its own cosine stands in for a best statement's: alone in the memory, where a
+    # score is the similarity, the page scores what it does as a page.
+    memory.delete("whole")
+    index.sync()
+    (hit,) = index.search("saffron threads", k=3)
+    assert (hit.name, hit.statement, hit.by_page) == ("headings", None, False)
+    assert hit.score == pytest.approx(page_hits[0].score, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "embeddings = substr(embeddings, 1, LENGTH(embeddings) - 1028)",
+        "embeddings = zeroblob(4)",
+        "format = '1', embeddings = zeroblob(2049)",
+    ],
+    ids=["int8-cut", "int8-of-none", "float16"],
+)
+def test_statement_vectors_that_cannot_be_read_count_as_missing(
+    tmp_path: Path, damage: str
+) -> None:
+    memory = cooking_memory(tmp_path)
+    index = VectorIndex(memory, embed=hashed_embedding, model_code="m")
+    index.sync()
+    assert not any(hit.by_page for hit in index.search("saffron threads", k=3))
+    # The 41 vectors of the long page less the bytes of one, a count of none, and float16
+    # vectors with one byte more than a vector.
+    with closing(sqlite3.connect(index.path)) as conn, conn:
+        conn.execute(f"UPDATE statements SET {damage} WHERE filename = 'kitchen.md'")
+    damaged = index.search("saffron threads", k=3)
+    with closing(sqlite3.connect(index.path)) as conn, conn:
+        conn.execute("DELETE FROM statements WHERE filename = 'kitchen.md'")
+    # The search ranks by page embedding, as it does for a page whose row is missing.
+    assert damaged == index.search("saffron threads", k=3)
+    assert len(damaged) == 2 and all(hit.by_page for hit in damaged)
 
 
 def test_an_index_from_before_statement_vectors_is_migrated(tmp_path: Path) -> None:
@@ -314,7 +508,7 @@ def test_an_index_from_before_statement_vectors_is_migrated(tmp_path: Path) -> N
     assert [hit.name for hit in index.search("saffron threads", k=1)] == ["kitchen"]
     with closing(sqlite3.connect(path)) as conn:
         version = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-    assert version[0] == SCHEMA_VERSION == "4"
+    assert version[0] == SCHEMA_VERSION == "7"
 
 
 def as_last_release(index: VectorIndex, embedder: CountingEmbedder) -> None:

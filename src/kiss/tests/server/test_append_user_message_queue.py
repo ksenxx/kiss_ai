@@ -38,13 +38,18 @@ from typing import Any
 import pytest
 
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.core import config as config_module
 from kiss.core.models.model import Model
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
-from kiss.server.server import AgentServer
 from kiss.tests.server.conftest import make_capturing_server
 
 pytestmark = pytest.mark.usefixtures("clean_registry")
+
+# How long a run's thread is joined for.  A run refused at the model check
+# waits there for the daemon's prewarm thread to finish importing the
+# Anthropic SDK: 4.7 to 12.3 s in a fresh process on a loaded Windows VM.
+_RUN_WAIT_S = 60.0
 
 
 def _register_active_state(task_id: str, tab_id: str) -> AgentState:
@@ -628,7 +633,9 @@ class TestPendingMessagesClearedOnTaskFinish:
         other.pending_user_messages.append("only-on-other")
         assert st.pending_user_messages == []
 
-    def test_task_runner_clears_pending_messages_after_run(self) -> None:
+    def test_task_runner_clears_pending_messages_after_run(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """End-to-end: pending_user_messages must be empty after _run_task.
 
         Drives the real :meth:`_TaskRunnerMixin._run_task` with a stub
@@ -638,9 +645,13 @@ class TestPendingMessagesClearedOnTaskFinish:
         cleared the queue so the next task starts fresh.  The two
         undrained prompts are not dropped: the runner re-submits them
         as the tab's next run, which exits at the runner's own "No
-        model available" check (the stub renames the command's model
-        to an unknown one) and leaves the tab idle with those prompts
-        as its last prompt.
+        model available" check (the stub picks an unknown model for
+        the tab) and leaves the tab idle with those prompts as its
+        last prompt.  The registry lists the tab, as it lists every
+        tab a run is submitted on: it keeps no pick for an unlisted
+        tab, and the follow-up would call the default model.  The
+        daemon is given a credential, so the first run is admitted
+        on its default model whatever keys the environment holds.
         """
         import os
         import queue
@@ -648,8 +659,13 @@ class TestPendingMessagesClearedOnTaskFinish:
         from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 
         os.environ.setdefault("KISS_WORKDIR", "/tmp")
-        server = AgentServer()
+        # With a credential the catalog's model is one the daemon offers.
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "sk-ant-a-test-key")
+        server, events = make_capturing_server()
         tab_id = "tab-clear-after-run"
+        # A run is submitted on a tab the registry lists, and the
+        # registry keeps a model pick for a listed tab alone.
+        server._registry_update_tab(tab_id, create=True)
         agent = ChatSorcarAgent("Sorcar")
         st = AgentState(
             "task-clear-after-run",
@@ -691,7 +707,7 @@ class TestPendingMessagesClearedOnTaskFinish:
         )
         st.task_thread = task_thread
         task_thread.start()
-        task_thread.join(timeout=15)
+        task_thread.join(timeout=_RUN_WAIT_S)
         assert not task_thread.is_alive()
 
         assert st.pending_user_messages == []
@@ -705,7 +721,14 @@ class TestPendingMessagesClearedOnTaskFinish:
             nxt = agent_state.find_by_tab(tab_id)
             thread = nxt.task_thread if nxt is not None else None
         if thread is not None:
-            thread.join(timeout=15)
+            thread.join(timeout=_RUN_WAIT_S)
         assert nxt is not None and nxt.task_thread is None
         assert nxt.last_user_prompt == "queued during task\n\nalso queued"
         assert nxt.pending_user_messages == []
+        # The follow-up ran on the tab's pick: its refusal at the model
+        # check is the only result, and no model was called.
+        results = [e for e in events if e.get("type") == "result"]
+        assert [e.get("taskId") for e in results] == [nxt.task_id]
+        assert results[0]["text"].startswith(
+            'No model available under the name "kiss-clear-after-run-no-such-model".',
+        )

@@ -82,7 +82,7 @@ async function main() {
     h.runMenuItem(win, h.explorerRow(win, h.WD), 'Add Folder to Explorer...');
     const picker = h.byId(win, 'folder-picker');
     assert.ok(!picker.hidden, 'the picker is open');
-    assert.ok(picker.closest('#content-pane .kapp-tab-view #explorer-app'));
+    assert.ok(picker.closest('#meta-app-host #explorer-app:not([hidden])'));
     inline("the Explorer app's folder picker");
 
     h.send(win, {type: 'signin', providers: [{id: 'g', label: 'Google'}]});

@@ -33,6 +33,7 @@ test talks to the wrong daemon.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import functools
 import json
 import os
@@ -49,6 +50,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from kiss.agents.sorcar import local_endpoint
+from kiss.core.utils import read_text_waiting_for_writer
 
 
 def _python(script: str) -> str:
@@ -218,7 +220,7 @@ def start_remote_daemon(
     home: Path, *, password: str = "", seed: list[dict[str, Any]] | None = None,
     certfile: Path | None = None, keyfile: Path | None = None, timeout: float = 60.0,
     config: dict[str, Any] | None = None, port: int = 0, host: str = "127.0.0.1",
-    env: dict[str, str] | None = None, scheduler: bool = True,
+    env: dict[str, str] | None = None, scheduler: bool = True, updates: bool = True,
 ) -> RemoteDaemon:
     """Start a daemon under *home* on an OS-picked port and wait until it is bound.
 
@@ -258,6 +260,13 @@ def start_remote_daemon(
             installation, which start a run of their own on the hour
             (``cron_agent.DEFAULT_JOBS``).  ``False`` for a test that
             counts what its daemon ran.
+        updates: Whether the child looks at its running tasks every 30 s,
+            as an installed daemon does, and starts the first update of
+            each top-level one (``/eta``: a task of its own in the
+            history, which asks the model).  ``False`` for a test that
+            counts the tasks its daemon ran or scripts the answers of
+            its model: a run that a loaded machine keeps going until
+            the look gets one task and one answer more.
 
     Returns:
         The running daemon's handle.
@@ -301,6 +310,8 @@ def start_remote_daemon(
         cmd += ["--certfile", str(certfile), "--keyfile", str(keyfile)]
     if not scheduler:
         cmd.append("--no-scheduler")
+    if not updates:
+        cmd.append("--no-updates")
     # The child's output is kept in its home: a child that dies names the reason there.
     with (home / _STDERR_FILE).open("w", encoding="utf-8") as log:
         process = subprocess.Popen(cmd, env=child_env, cwd=str(home), stdout=log, stderr=log)
@@ -309,7 +320,9 @@ def start_remote_daemon(
         seeded: dict[str, Any] | None = None
         while time.monotonic() < deadline:
             if seeded is None and seeded_file.exists():
-                seeded = json.loads(seeded_file.read_text(encoding="utf-8"))
+                # Windows shows the name before the child's rename lets the file be
+                # opened: the read waits until the rename is over.
+                seeded = json.loads(read_text_waiting_for_writer(seeded_file))
                 seeded_file.unlink()
             if process.poll() is not None:
                 # The exit code is all there is to tell why when the child wrote
@@ -448,6 +461,11 @@ def _holding_flag_writes(
         db.set_trace_callback(None)
 
 
+async def _no_look() -> None:
+    """In the place of the daemon's look at its running tasks: nothing, until it is stopped."""
+    await asyncio.Event().wait()
+
+
 def main() -> None:
     """Child entry point: write the config, seed the database, serve on ``--port`` (0: any)."""
     parser = argparse.ArgumentParser()
@@ -460,6 +478,7 @@ def main() -> None:
     parser.add_argument("--certfile", default=None)
     parser.add_argument("--keyfile", default=None)
     parser.add_argument("--no-scheduler", action="store_true")
+    parser.add_argument("--no-updates", action="store_true")
     args = parser.parse_args()
 
     from kiss.agents.sorcar import persistence as th
@@ -531,6 +550,10 @@ def main() -> None:
         local_endpoint_file=home / local_endpoint.LOCAL_ENDPOINT_FILE,
         scheduler=not args.no_scheduler,
     )
+    if args.no_updates:
+        # The daemon takes its look from the instance when it starts its background
+        # tasks, so this one is what it runs (and what it cancels when it stops).
+        server._task_eta_sweep_loop = _no_look  # type: ignore[method-assign]
     server.start()
 
 

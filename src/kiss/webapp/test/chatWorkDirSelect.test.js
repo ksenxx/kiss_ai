@@ -248,8 +248,15 @@ function testStripShowsMachineThenDirectory() {
   const sep = byId(win, 'top-strip-sep');
   assert.strictEqual(
     Array.from(strip.children, el => el.id).join(','),
-    'top-strip-icon,chat-machine-wrap,top-strip-sep,chat-workdir-wrap,chat-project-sep,chat-project-wrap',
-    'the app\'s icon, machine, ">", directory -- in that order -- then the project',
+    'top-strip-icon,chat-machine-wrap,top-strip-sep,chat-workdir-wrap,chat-project-sep,chat-project-wrap,meta-apps-btn',
+    'the app\'s icon, machine, ">", directory -- in that order -- then the project, and the Apps icon of a collapsed side panel',
+  );
+  // The Apps icon is no part of the line: it takes no room in the
+  // strip while the side panel is on screen (paneLayout.test.js
+  // covers the collapsed panel).
+  assert.strictEqual(
+    win.getComputedStyle(byId(win, 'meta-apps-btn')).display,
+    'none',
   );
   // The strip is the first thing in the window, over everything else
   // the app shows.  The slot of the Stop of a phone's folded composer,

@@ -24,6 +24,7 @@ const {
   resizerAfter,
   sections,
   assertExpanded,
+  assertNeverFolds,
   bodyLayout,
   assertResizer,
 } = require('./metaPanelSections_helpers');
@@ -43,27 +44,72 @@ async function main() {
     const panel = el(win, 'meta-panel');
     assert.strictEqual(panel.querySelectorAll('.meta-section-resizer').length, 2);
     assert.strictEqual(panel.querySelector('[role="tablist"]'), null);
-    for (const [section, title, bodyId, share] of [
-      [apps, 'Apps', 'meta-launcher', 3],
-      [recommendations, 'Recommendations', 'meta-recommendations-body', 1],
+    // The Apps section has two bodies and shows one: the grid here,
+    // the window of an open app otherwise.  Its divider names both.
+    for (const [section, title, bodyId, share, controls] of [
+      [apps, 'Apps', 'meta-launcher', 3, 'meta-launcher meta-app-host'],
+      [
+        recommendations,
+        'Recommendations',
+        'meta-recommendations-body',
+        1,
+        'meta-recommendations-body',
+      ],
     ]) {
       assert.strictEqual(section.hidden, false, title + ' is visible at boot');
-      assertExpanded(section, true);
-      const toggle = toggleOf(section);
       const resizer = resizerAfter(section);
-      assert.strictEqual(section.firstElementChild.firstElementChild, toggle);
-      assert.strictEqual(toggle.textContent, title);
       assert.strictEqual(section.getAttribute('aria-label'), title);
       assert.strictEqual(
         resizer.getAttribute('aria-label'),
         'Resize the ' + title + ' section',
       );
-      for (const control of [toggle, resizer])
-        assert.strictEqual(control.getAttribute('aria-controls'), bodyId);
+      assert.strictEqual(resizer.getAttribute('aria-controls'), controls);
       const body = el(win, bodyId);
       assert.strictEqual(section.querySelector('.meta-section-body'), body);
       assert.strictEqual(bodyLayout(body), share);
     }
+    // The Recommendations have no title row.  Their fold button is
+    // an icon in the body, in the group that follows the list of the
+    // cards (the list is what it folds to one line), and it is named
+    // for what a press does.
+    assertExpanded(recommendations, true);
+    assert.strictEqual(recommendations.querySelector('.sidebar-hdr'), null);
+    const toggle = toggleOf(recommendations);
+    const tools = toggle.parentElement;
+    assert.strictEqual(tools.className, 'recommendation-tools');
+    assert.strictEqual(
+      tools.parentElement,
+      el(win, 'meta-recommendations-body'),
+    );
+    assert.strictEqual(
+      tools.previousElementSibling,
+      el(win, 'meta-recommendations-list'),
+    );
+    assert.strictEqual(toggle.textContent.trim(), '');
+    assert.strictEqual(
+      toggle.getAttribute('aria-label'),
+      'Collapse the recommendation',
+    );
+    assert.strictEqual(
+      toggle.getAttribute('aria-controls'),
+      'meta-recommendations-list',
+    );
+    // The Apps have no fold button and never fold: their first row is
+    // that of the search box, after the back button of an open app,
+    // which is away while the grid shows, and before the "_" that
+    // collapses the panel.
+    assertNeverFolds(apps);
+    const top = apps.firstElementChild;
+    assert.strictEqual(top.className, 'meta-section-top');
+    assert.deepStrictEqual(
+      Array.from(top.children, child => child.id).slice(0, 3),
+      ['meta-app-back', 'meta-launcher-search', 'meta-collapse-btn'],
+    );
+    assert.ok(el(win, 'meta-app-back').hidden, 'no app is open');
+    assert.ok(el(win, 'meta-app-host').hidden, 'no app is open');
+    assert.ok(
+      el(win, 'meta-launcher-search').contains(el(win, 'meta-launcher-query')),
+    );
     assertResizer(resizerAfter(apps), 'handle');
     assertResizer(resizerAfter(recommendations), 'hidden');
     // The task's progress is no section either: it is the first thing
@@ -113,16 +159,18 @@ async function main() {
     assertResizer(resizerAfter(recommendations), 'hidden');
   });
 
-  await test('a stored fold and height are restored; the last open body always fills', () => {
+  await test('a stored fold and height are restored, but no fold of the Apps; the last open body always fills', () => {
     const {win} = makePage({
       storage: {
+        // An older page, whose Apps had a chevron, stored their fold.
+        'kiss-meta-section-collapsed:meta-launcher-section': '1',
         'kiss-meta-section-collapsed:meta-recommendations': '1',
         [APPS_HEIGHT]: '123',
         [RECS_HEIGHT]: '234',
       },
     });
     const [apps, recs] = sections(win);
-    assertExpanded(apps, true);
+    assertNeverFolds(apps);
     assertExpanded(recs, false);
     assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), 3);
     assertResizer(resizerAfter(apps), 'static');
@@ -134,7 +182,7 @@ async function main() {
     assert.strictEqual(win.localStorage.getItem(APPS_HEIGHT), '123');
     click(win, toggleOf(recs));
     assertExpanded(recs, true);
-    assertExpanded(apps, true);
+    assertNeverFolds(apps);
     assertResizer(resizerAfter(apps), 'handle');
     assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), '123px');
     assert.strictEqual(bodyLayout(el(win, 'meta-recommendations-body')), 1);
@@ -325,18 +373,14 @@ async function main() {
     assert.strictEqual(fixed.localStorage.getItem(APPS_HEIGHT), '123');
     assert.strictEqual(fixed.localStorage.getItem(RECS_HEIGHT), '0');
 
-    // A folded or hidden Apps section must not get a fixed height.
+    // A hidden Apps section must not get a fixed height.
     const other = makePage({extraSection: true}).win;
     const [apps, recs] = sections(other);
-    click(other, toggleOf(apps));
-    key(other, resizerAfter(recs), 'ArrowDown');
-    assert.strictEqual(other.localStorage.getItem(APPS_HEIGHT), null);
-    assert.strictEqual(other.localStorage.getItem(RECS_HEIGHT), '0');
-    click(other, toggleOf(apps));
     apps.hidden = true;
     await flushMicrotasks();
     key(other, resizerAfter(recs), 'ArrowUp');
     assert.strictEqual(other.localStorage.getItem(APPS_HEIGHT), null);
+    assert.strictEqual(other.localStorage.getItem(RECS_HEIGHT), '0');
     assert.strictEqual(bodyLayout(el(other, 'meta-extra-body')), 1);
     click(other, toggleOf(recs));
     assert.strictEqual(bodyLayout(el(other, 'meta-extra-body')), 1);

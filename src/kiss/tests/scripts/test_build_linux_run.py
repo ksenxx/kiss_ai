@@ -307,12 +307,35 @@ def test_run_is_refused_while_another_install_holds_the_lock(
     assert (machine.home / STARTED).read_text() == f"{machine.work.resolve()}\n\n"
 
 
+def test_only_an_enterprise_installer_carries_the_private_package(tmp_path: Path) -> None:
+    """``--enterprise`` alone adds it, without its tests, whatever the environment says."""
+    root = small_checkout(tmp_path / "checkout")
+    for name in ("__init__.py", "multiuser/__init__.py", "multiuser/users.py", "tests/test_a.py"):
+        (root / "singularity" / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / "singularity" / name).write_text("")
+    carried = {}
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("PRIVATE_PACKAGE", "1")
+        for option in ([], ["--enterprise"]):
+            file = tmp_path / "KISS.run"
+            result = build(*option, "-o", str(file), script=root / "scripts/build-linux-run.sh")
+            assert result.returncode == 0, result.stdout + result.stderr
+            carried[bool(option)] = set(payload(file))
+    assert not [name for name in carried[False] if name.startswith("singularity")]
+    assert carried[True] - carried[False] == {
+        "singularity/__init__.py", "singularity/multiuser/__init__.py",
+        "singularity/multiuser/users.py",
+    }
+
+
 def test_help_prints_the_usage() -> None:
     """``-h`` prints the options and builds nothing."""
     result = build("-h")
     assert result.returncode == 0
     assert result.stdout.startswith("Build the Linux installer of KISS Sorcar.")
-    for option in ("scripts/build-linux-run.sh [-o RUN]", "--output", "--help"):
+    for option in (
+        "scripts/build-linux-run.sh [--enterprise] [-o RUN]", "--enterprise ", "--output", "--help",
+    ):
         assert option in result.stdout
     assert result.stdout.rstrip().endswith("print this text")
 

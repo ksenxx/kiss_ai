@@ -3,8 +3,9 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// The launcher, the windows of the apps listed in apps.json and their
-// content tabs on wide and narrow pages, with the real expansion controller.
+// The launcher and the windows of the apps listed in apps.json, which
+// open in the Apps section in the place of the grid, on wide and narrow
+// pages, with the real expansion controller.
 'use strict';
 
 const assert = require('assert');
@@ -17,7 +18,6 @@ const {
   ofType,
   openChat,
   send,
-  waitFor,
 } = require('./simplify2_harness');
 
 // Each *App.js in the manifest defines the app in its folder.  Use the
@@ -37,12 +37,26 @@ const LABELS = {
   spend: 'Spend',
 };
 
+/**
+ * A tile as the server writes one for another view of the daemon,
+ * put into the Apps grid before the page's scripts run: its name is
+ * its text, with no line of its own under a drawing.
+ */
+function addViewTile(win) {
+  const tile = win.document.createElement('button');
+  tile.id = 'view-btn';
+  tile.className = 'launcher-tile';
+  tile.textContent = 'Other view';
+  byId(win, 'meta-launcher').prepend(tile);
+}
+
 /** Start a chat with either a docked sidebar or a drawer. */
 function appPage(desktop) {
   const page = makeLaunchedPage({
     bodyClass: desktop ? 'remote-chat remote-desktop' : 'remote-chat',
     extraScripts: ['machinesPane.js', 'panelExpand.js'],
     sourceUrl: {'appKit.js': 'apps-kit.js', 'main.js': 'apps-main.js'},
+    beforeScripts: addViewTile,
   });
   send(page.win, {type: 'daemonStatus', connected: true});
   openChat(page.win);
@@ -67,15 +81,50 @@ function testLauncher() {
       ],
     );
     const grid = byId(win, 'meta-launcher');
-    const dock = byId(win, 'app-dock');
-    assert.ok(dock.hidden);
+    const host = byId(win, 'meta-app-host');
+    assert.ok(host.hidden && !grid.hidden);
+    assert.ok(byId(win, 'meta-app-back').hidden);
     assert.deepStrictEqual(APP_IDS, Object.keys(LABELS));
     assert.deepStrictEqual(
       Array.from(win.KissApps.list(), app => app.id),
       APP_IDS,
     );
+    // The icons stand by the name under them, whatever its case, not
+    // in the order of definition, and each is a free app's.
     const tiles = grid.querySelectorAll('button.launcher-tile.kapp-tile');
-    assert.deepStrictEqual(Array.from(tiles, tile => tile.dataset.app), APP_IDS);
+    assert.deepStrictEqual(
+      Array.from(tiles, tile => [tile.dataset.app, 'free' in tile.dataset]),
+      [
+        'connectors',
+        'explorer',
+        'extensions',
+        'machines',
+        'plugins',
+        'schedule',
+        'skills',
+        'source-control',
+        'spend',
+      ].map(id => [id, true]),
+    );
+    // The free apps, the page's own Terminal and Browser among them,
+    // come before the tiles of the enterprise version.
+    const all = Array.from(grid.querySelectorAll('.launcher-tile'));
+    const free = all.filter(tile => 'free' in tile.dataset);
+    assert.deepStrictEqual(all.slice(0, free.length), free);
+    assert.deepStrictEqual(
+      [free[0].id, free[free.length - 1].id, all.length > free.length],
+      ['browser-btn', 'terminal-btn', true],
+    );
+    // A tile that is its name alone stands by that name among the
+    // others' (it was the grid's first in the page's HTML).
+    const names = all
+      .slice(free.length)
+      .map(tile => (tile.querySelector('.launcher-tile-name') || tile).textContent);
+    assert.ok(names.includes('Other view'));
+    assert.deepStrictEqual(
+      names,
+      names.slice().sort((a, b) => a.localeCompare(b, 'en', {sensitivity: 'base'})),
+    );
     for (const id of APP_IDS) {
       const app = win.KissApps.get(id);
       const tile = grid.querySelector(`#${id}-app-btn`);
@@ -87,7 +136,8 @@ function testLauncher() {
       );
       assert.strictEqual(tile.getAttribute('aria-label'), 'Open ' + LABELS[id]);
       assert.strictEqual(win.KissApps.appOf(tile), undefined);
-      assert.strictEqual(app.window, dock.querySelector(`#${id}-app`));
+      assert.strictEqual(app.window, host.querySelector(`:scope > #${id}-app`));
+      assert.ok(app.window.hidden);
       const body = app.window.querySelector('.kapp-main');
       assert.strictEqual(win.KissApps.appOf(body), app);
     }
@@ -96,111 +146,139 @@ function testLauncher() {
   }
 }
 
-/** Click an icon and check that its visible window belongs to the active tab. */
-async function showApp(win, id, count) {
-  const pane = byId(win, 'content-pane');
-  const tabList = byId(win, 'content-tab-list');
+// What the Apps section shows while no app is open, in the place an
+// open app's window and its back button take.
+const GRID_PARTS = ['meta-launcher-search', 'meta-launcher-status', 'meta-launcher'];
+
+/**
+ * Click an icon and check that its window, alone, has the place of
+ * the grid in the Apps section under the back button, which has the
+ * keyboard, and that no tab of the content window was opened for it.
+ */
+function showApp(win, id) {
   const {tile, window} = win.KissApps.get(id);
+  const host = byId(win, 'meta-app-host');
+  const back = byId(win, 'meta-app-back');
   click(win, tile.querySelector('svg'));
-  await waitFor(
-    () => pane.contains(window) && window.parentElement.style.display !== 'none',
-    `${id} window did not come forward`,
+  assert.ok(!host.hidden && !back.hidden);
+  assert.deepStrictEqual(
+    Array.from(host.children).filter(app => !app.hidden),
+    [window],
   );
-  const view = window.parentElement;
-  const tab = tabList.querySelector('.chat-tab.active');
-  assert.ok(view.classList.contains('kapp-tab-view'));
-  assert.strictEqual(tab.dataset.tabId, view.dataset.tabId);
+  for (const part of GRID_PARTS) assert.ok(byId(win, part).hidden, part);
+  assert.strictEqual(win.document.activeElement, back);
+  assert.strictEqual(back.textContent, 'Apps');
+  assert.strictEqual(back.getAttribute('aria-label'), 'Back to the apps');
   assert.strictEqual(
-    tab.querySelector('.kapp-tab-icon svg').innerHTML,
-    tile.querySelector('svg').innerHTML,
+    window.querySelector('.kapp-title').textContent,
+    id === 'connectors' ? 'Connectors (legacy)' : LABELS[id],
   );
-  const title = id === 'connectors' ? 'Connectors (legacy)' : LABELS[id];
-  assert.strictEqual(tab.querySelector('.chat-tab-label').textContent, title);
-  assert.strictEqual(tabList.querySelectorAll('.chat-tab').length, count);
-  assert.strictEqual(pane.querySelectorAll('.kapp-tab-view').length, count);
-  assert.ok(tile.classList.contains('kapp-open'));
-  assert.strictEqual(win.PanelExpand.expanded(), null);
-  return view;
+  // The window has the section's share of the panel's height.
+  assert.strictEqual(host.style.flex, '3 1 0px');
+  assert.strictEqual(win.document.querySelectorAll('.chat-tab.content').length, 0);
+  assert.strictEqual(byId(win, 'content-tab-list').children.length, 0);
+  return window;
 }
 
-/** Switch away before the second click so a duplicate or a no-op both fail. */
-async function testAppTabs() {
+/**
+ * Press the back button of the open app `id` and check that the grid
+ * has its place again, and the app's icon the keyboard.
+ */
+function goBack(win, id) {
+  click(win, byId(win, 'meta-app-back'));
+  assert.ok(byId(win, 'meta-app-host').hidden);
+  assert.ok(byId(win, 'meta-app-back').hidden);
+  for (const part of GRID_PARTS) assert.ok(!byId(win, part).hidden, part);
+  assert.ok(Array.from(win.KissApps.list()).every(app => app.window.hidden));
+  assert.strictEqual(byId(win, 'meta-launcher').style.flex, '3 1 0px');
+  assert.strictEqual(win.document.activeElement, byId(win, id + '-app-btn'));
+}
+
+/**
+ * Every app opens in the Apps section of a docked panel, where no
+ * opening fills the window, and the back button brings the grid back.
+ */
+function testAppsOpenInThePanel() {
   const {win} = appPage(true);
   try {
-    const dock = byId(win, 'app-dock');
-    const pane = byId(win, 'content-pane');
-    const list = byId(win, 'content-tab-list');
-    const expansions = [];
-    pane.addEventListener('kiss-panel-expand', e =>
-      expansions.push(e.detail.expanded),
-    );
-    const views = new Map();
     for (const id of APP_IDS) {
-      views.set(id, await showApp(win, id, views.size + 1));
-      assert.ok(!dock.contains(byId(win, id + '-app')));
+      showApp(win, id);
+      assert.strictEqual(win.PanelExpand.expanded(), null);
+      goBack(win, id);
     }
-    for (const id of APP_IDS) {
-      assert.strictEqual(await showApp(win, id, views.size), views.get(id));
-    }
-    assert.deepStrictEqual(expansions, [], 'opening never expands the pane');
 
-    // Only pressing the pane's own control should put it in full screen.
-    const expand = pane.querySelector('#content-tab-bar .kiss-expand-btn');
-    expand.click();
-    assert.strictEqual(win.PanelExpand.expanded(), pane);
-    expand.click();
-    // An example of the Machines app goes into the chat's box: the pane
-    // that fills the window gives the window back to the box.
-    await showApp(win, 'machines', views.size);
-    expand.click();
-    assert.strictEqual(win.PanelExpand.expanded(), pane);
-    win.KissApps.get('machines')
-      .window.querySelector('.machines-example button')
-      .click();
-    assert.strictEqual(win.PanelExpand.expanded(), null);
+    // The second press of a double click on an icon is not a press on
+    // what the app put under the pointer; the press after it is.  The
+    // grid that comes back is scrolled as far as it was: a browser
+    // forgets that of a box that is off the page, as this test does.
+    const grid = byId(win, 'meta-launcher');
+    grid.scrollTop = 40;
+    const refresh = showApp(win, 'explorer').querySelector('#explorer-refresh');
+    grid.scrollTop = 0;
+    let presses = 0;
+    refresh.addEventListener('click', () => presses++);
+    const press = (type, detail) => {
+      const e = new win.MouseEvent(type, {bubbles: true, cancelable: true, detail});
+      refresh.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    assert.deepStrictEqual(
+      ['mousedown', 'click', 'dblclick'].map(type => press(type, 2)),
+      [true, true, true],
+    );
+    assert.strictEqual(presses, 0);
+    assert.ok(!press('mousedown', 1) && !press('click', 1) && !press('click', 2));
+    assert.strictEqual(presses, 2);
+    goBack(win, 'explorer');
+    assert.strictEqual(grid.scrollTop, 40);
+
+    // An example of the Machines app goes into the chat's box, and
+    // the app stays open in the panel.
+    const machines = showApp(win, 'machines');
+    machines.querySelector('.machines-example button').click();
     assert.strictEqual(byId(win, 'task-input').value, '/machine add user@host');
-    assert.deepStrictEqual(expansions, [true, false, true, false]);
-    for (const [id, view] of views) {
-      const {tile, window} = win.KissApps.get(id);
-      const tab = list.querySelector(`[data-tab-id="${view.dataset.tabId}"]`);
-      tab.querySelector('.chat-tab-close').click();
-      await waitFor(() => window.parentElement === dock, `${id} did not dock`);
-      assert.ok(!view.isConnected);
-      assert.ok(!tile.classList.contains('kapp-open'));
-    }
-    assert.strictEqual(list.querySelectorAll('.chat-tab').length, 0);
+    assert.ok(!machines.hidden);
+    assert.strictEqual(win.PanelExpand.expanded(), null);
   } finally {
     win.close();
   }
 }
 
-/** On narrow pages the drawer closes and the app uses the shared tab strip. */
+/**
+ * On a narrow page an app opens in the drawer, which stays open; an
+ * app in a drawer that is shut is not on screen and asks for nothing
+ * until the drawer opens again.
+ */
 function testAppDrawer() {
-  const {win} = appPage(false);
+  const {win, posted} = appPage(false);
   try {
     const panel = byId(win, 'meta-panel');
-    const strip = byId(win, 'tab-list');
+    click(win, byId(win, 'meta-drawer-btn'));
     for (const id of APP_IDS) {
-      click(win, byId(win, 'meta-drawer-btn'));
+      showApp(win, id);
       assert.ok(panel.classList.contains('open'));
-      click(win, byId(win, id + '-app-btn'));
-      assert.ok(!panel.classList.contains('open'));
-      const view = byId(win, id + '-app').closest('.kapp-tab-view');
-      assert.ok(byId(win, 'content-pane').contains(view));
-      assert.notStrictEqual(view.style.display, 'none');
-      const tab = strip.querySelector('.chat-tab.active');
-      assert.strictEqual(tab.dataset.tabId, view.dataset.tabId);
-      assert.strictEqual(win.PanelExpand.expanded(), null);
-      tab.querySelector('.chat-tab-close').click();
-      assert.ok(byId(win, 'app-dock').contains(byId(win, id + '-app')));
+      goBack(win, id);
     }
+    showApp(win, 'explorer');
+    const {token, path} = ofType(posted, 'listDir').at(-1);
+    send(win, {type: 'dirListing', token, path, root: path, entries: []});
+    click(win, byId(win, 'meta-close'));
+    assert.ok(!panel.classList.contains('open'));
+    // Task news may have changed the folder: the Explorer in the shut
+    // drawer lists it again when the drawer opens, not before.
+    const asked = ofType(posted, 'listDir').length;
+    send(win, {type: 'tasks_updated'});
+    assert.strictEqual(ofType(posted, 'listDir').length, asked);
+    click(win, byId(win, 'meta-drawer-btn'));
+    assert.ok(!win.KissApps.get('explorer').window.hidden);
+    assert.strictEqual(ofType(posted, 'listDir').length, asked + 1);
   } finally {
     win.close();
   }
 }
 
 /** The badge changes in place and the kit's refresh tool reloads Explorer. */
-async function testBadgeAndRefresh() {
+function testBadgeAndRefresh() {
   const {win, posted} = appPage(true);
   try {
     const tile = byId(win, 'source-control-app-btn');
@@ -212,7 +290,7 @@ async function testBadgeAndRefresh() {
     assert.ok(badge.hidden);
     assert.strictEqual(badge.textContent, '');
 
-    const view = await showApp(win, 'explorer', 1);
+    const view = showApp(win, 'explorer');
     const refresh = view.querySelector('.kapp-tools button#explorer-refresh');
     assert.ok(refresh.querySelector('svg path[d]'));
     assert.strictEqual(refresh.getAttribute('aria-label'), 'Refresh explorer');
@@ -240,15 +318,8 @@ async function testBadgeAndRefresh() {
   }
 }
 
-async function main() {
-  testLauncher();
-  await testAppTabs();
-  testAppDrawer();
-  await testBadgeAndRefresh();
-  console.log('apps.test.js: all 4 tests passed');
-}
-
-main().catch(err => {
-  console.error(err);
-  process.exitCode = 1;
-});
+testLauncher();
+testAppsOpenInThePanel();
+testAppDrawer();
+testBadgeAndRefresh();
+console.log('apps.test.js: all 4 tests passed');

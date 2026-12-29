@@ -27,8 +27,8 @@
 //   panel stays and the theme button, which opens nothing, leaves its
 //   drawer open; closing the Settings sheet hands the focus to the row
 //   that opened it, or to the drawer's toggle when the row went off
-//   screen with its drawer; the Explorer's folder picker returns focus
-//   to its row in the app after the drawer closes;
+//   screen with its drawer, as the Explorer's folder picker does when
+//   it closes after the task-info drawer that shows the app;
 // * the two font buttons move the size of all text 1px at a time from
 //   10px to 20px, remembered in localStorage, and the Monaco editors
 //   and the terminals take it;
@@ -186,25 +186,24 @@ async function main() {
     const info = byId(win, 'meta-panel');
     const sheet = byId(win, 'settings-panel');
     // The Apps section shows tiles, each an icon over the app's
-    // name and named for a screen
-    // reader and on hover.  These are the first nine; what a press
-    // of Documents and of the tiles after it does is in
+    // name and named for a screen reader and on hover: the free apps
+    // by that name, then the features of the enterprise version by
+    // theirs.  What a press of one of those does is in
     // sidebarFooterStripViewButtons.test.js.
-    const tiles = stripButtons(win, 'meta-launcher').slice(0, APP_TILES.length);
-    assert.deepStrictEqual(tiles.map(buttonName), APP_TILES);
+    const tiles = stripButtons(win, 'meta-launcher');
+    const shown = tiles.map(tile => [
+      buttonName(tile),
+      tile.querySelector('.launcher-tile-name').textContent,
+    ]);
+    const free = APP_TILES.filter(tile => !tile[2]).map(([id, name]) => [id, name]);
+    assert.deepStrictEqual(shown.slice(0, free.length), free);
+    // (Which tiles come after the free ones differs between a release
+    // and the page of the enterprise version.)
+    const others = shown.slice(free.length).map(([, name]) => name);
+    assert.ok(others.length > 0);
     assert.deepStrictEqual(
-      tiles.map(tile => tile.querySelector('.launcher-tile-name').textContent),
-      [
-        'Terminal',
-        'Browser',
-        'Documents',
-        'Presentations',
-        'Spreadsheets',
-        'Meetings',
-        'Drive',
-        'Calendar',
-        'Chat',
-      ],
+      others,
+      others.slice().sort((a, b) => a.localeCompare(b, 'en', {sensitivity: 'base'})),
     );
     for (const tile of tiles) {
       assert.ok(tile.classList.contains('launcher-tile'), tile.id);
@@ -308,26 +307,37 @@ async function main() {
     assert.strictEqual(win.document.activeElement, byId(win, 'input-drawer-btn'));
   });
 
-  await test("the Explorer's folder picker returns focus to its row outside the closed drawer", async () => {
-    // The tile closes the drawer. The picker and the row that opened
-    // it are both in the content pane, on a phone as on a narrow page.
-    for (const userAgent of [undefined, PHONE_UA]) {
+  await test("the Explorer's folder picker closes after its drawer: the focus goes to the drawer's toggle, on a phone to the bubble", async () => {
+    // The Explorer app opens in the Apps section of the task-info
+    // drawer, which stays open for it.  "Add Folder to Explorer..."
+    // opens the folder picker there, for the Explorer row it was
+    // picked on, and adds a folder typed into it once the daemon has
+    // listed it.  Git commit closed the drawer meanwhile and, pressed
+    // with a pointer, left the focus on the page.  The row is out of
+    // reach then: the focus goes to the drawer's toggle or, on a
+    // phone, which shows none (the toggle stands in for its swipe
+    // here), to the bubble.
+    for (const [userAgent, standIn] of [
+      [undefined, 'meta-drawer-btn'],
+      [PHONE_UA, 'input-drawer-btn'],
+    ]) {
       const {win, posted} = makeStripPage({userAgent});
       const info = byId(win, 'meta-panel');
       click(win, byId(win, 'meta-drawer-btn'));
       openExplorer(win, posted, []);
-      assert.ok(info.hasAttribute('inert'), 'the app closed the drawer');
-      const row = rootRows(win)[0];
-      runMenuItem(win, row, 'Add Folder to Explorer...');
+      assert.ok(!info.hasAttribute('inert'), 'the app shows in the drawer');
+      runMenuItem(win, rootRows(win)[0], 'Add Folder to Explorer...');
       const dialog = byId(win, 'folder-picker');
       const app = byId(win, 'explorer-app');
-      assert.ok(byId(win, 'content-pane').contains(app));
+      assert.ok(info.contains(app) && !app.hidden, 'the app is in the drawer');
       assert.ok(app.contains(dialog) && !dialog.hidden, 'open in Explorer');
       dialog.querySelector('.folder-picker-input').value = '/data/other';
       click(win, dialog.querySelector('.folder-picker-select'));
       const asked = ofType(posted, 'listDir').pop();
       assert.strictEqual(asked.path, '/data/other', 'the daemon lists it');
-      assert.ok(info.hasAttribute('inert'), 'the drawer stays closed');
+      press(win, byId(win, 'autocommit-btn'));
+      assert.ok(info.hasAttribute('inert'), 'the drawer is out of reach');
+      assert.strictEqual(win.document.activeElement, win.document.body);
       send(win, {
         type: 'dirListing',
         token: asked.token,
@@ -337,7 +347,7 @@ async function main() {
       });
       assert.ok(dialog.hidden, 'the dialog closed');
       assert.strictEqual(rootRows(win).length, 2, 'the folder is added');
-      assert.strictEqual(win.document.activeElement, row);
+      assert.strictEqual(win.document.activeElement, byId(win, standIn));
     }
   });
 
@@ -345,11 +355,9 @@ async function main() {
     const {win} = makeStripPage();
     const rows = Array.from(win.document.querySelectorAll('.sidebar-nav-row'));
     assert.deepStrictEqual(rows.map(row => row.id), CHATS_ROWS);
-    // One after the other, between the row of the button that expands
-    // the panel and the search row: the Tab key reaches them in that
-    // order.
-    const expand = rows[0].previousElementSibling;
-    assert.ok(expand.classList.contains('sidebar-expand-row'));
+    // One after the other, from the panel's first row to the search
+    // row: the Tab key reaches them in that order.
+    assert.strictEqual(rows[0].previousElementSibling, null);
     assert.strictEqual(rows[0].nextElementSibling, rows[1]);
     assert.strictEqual(rows[1].nextElementSibling, rows[2]);
     const search = rows[2].nextElementSibling;

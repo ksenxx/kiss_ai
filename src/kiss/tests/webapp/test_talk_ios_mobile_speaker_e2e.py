@@ -38,7 +38,11 @@ mocks of production code, no synthetic buffers:
 4. The exact clip the Audio element played (its data URL payload) is
    rendered aloud through the device SPEAKERS with ``afplay``.
 5. The device MICROPHONE records the playback and the recording is
-   checked to contain audible speech well above the noise floor.
+   checked to contain that very clip: laid over the samples that were
+   played, it agrees with them at one delay far better than at any
+   other (``heard``).  How loud the recording is says nothing: after
+   some minutes of a full test run the fans of the Mac are as loud at
+   its own microphone as its speakers.
 
 The suite skips itself when the acoustic loop is unavailable (no
 input device, not macOS, jsdom missing, the output muted or its
@@ -49,6 +53,7 @@ playback inaudible to the microphone — headphones, etc.).
 from __future__ import annotations
 
 import base64
+import io
 import json
 import shutil
 import signal
@@ -58,6 +63,7 @@ import tempfile
 import threading
 import time
 import unittest
+import wave
 from pathlib import Path
 
 import numpy as np
@@ -72,6 +78,13 @@ SAMPLE_RATE = 44100
 # Held by the one process that uses the speakers and the microphone.  At a
 # fixed place: the suite gives every pytest process a temp folder of its own.
 AUDIO_LOCK = Path("/tmp/kiss-test-real-audio.lock")
+# The least by which a clip stands out of a recording that has it (``heard``).
+# On 2026-12-28 the talk clip stood out by 171 to 176 in a quiet room, and by
+# 96 to 137 while the fans, after minutes of a full run's load, were louder
+# at the microphone than the clip (0.02 to 0.03 against 0.014, where a quiet
+# room has 0.0004).  A recording without the clip never reached 10: the
+# room, the fans, another sentence in the same voice.
+HEARD = 30.0
 
 TALK_TEXT = (
     "Alright, I looked into it. "
@@ -213,14 +226,17 @@ setTimeout(() => {
 def synthesize_clip(text: str) -> str:
     """Synthesize *text* as a real speech clip and return its base64.
 
-    Uses macOS ``say -o`` to produce an AIFF file — a stand-in with
+    Uses macOS ``say -o`` to produce a WAV file — a stand-in with
     identical plumbing to the GPT clip speech_synthesis.py attaches to
-    live ``talk`` events as ``audioB64``.
+    live ``talk`` events as ``audioB64``.  Its samples come as fast as
+    the microphone's, so a recording can be laid over them (``heard``).
     """
     with tempfile.TemporaryDirectory() as tmpdir:
-        clip = Path(tmpdir) / "clip.aiff"
+        clip = Path(tmpdir) / "clip.wav"
         subprocess.run(
-            ["say", "-o", str(clip), text], check=True, timeout=120
+            ["say", "-o", str(clip), f"--data-format=LEI16@{SAMPLE_RATE}", text],
+            check=True,
+            timeout=120,
         )
         return base64.b64encode(clip.read_bytes()).decode("ascii")
 
@@ -273,7 +289,7 @@ def play_data_url_aloud(data_url: str) -> None:
     """
     b64 = data_url.split(";base64,", 1)[1]
     with tempfile.TemporaryDirectory() as tmpdir:
-        clip = Path(tmpdir) / "clip.aiff"
+        clip = Path(tmpdir) / "clip.wav"
         clip.write_bytes(base64.b64decode(b64))
         subprocess.run(["afplay", str(clip)], check=True, timeout=120)
 
@@ -336,9 +352,8 @@ def _said(recorder: subprocess.Popen[str]) -> str:
 def record_while(action) -> np.ndarray:
     """Record the default microphone while *action*() runs.
 
-    Returns the mono float32 recording, including ~0.4s of ambient
-    lead-in before the action (usable as the noise floor) and ~0.4s
-    of tail.
+    Returns the mono float32 recording, with ~0.4s of the room before
+    the action and ~0.4s after it.
     """
     with tempfile.TemporaryDirectory() as tmpdir:
         saved = Path(tmpdir) / "recording.npy"
@@ -371,21 +386,34 @@ def record_while(action) -> np.ndarray:
                     recorder.kill()
 
 
-def frame_rms(audio: np.ndarray) -> np.ndarray:
-    """Return the per-frame RMS energy track of *audio* (20ms hop)."""
-    frame = int(0.04 * SAMPLE_RATE)
-    hop = int(0.02 * SAMPLE_RATE)
-    out = []
-    for start in range(0, len(audio) - frame, hop):
-        window = audio[start:start + frame]
-        out.append(float(np.sqrt(np.mean(window * window))))
-    return np.asarray(out)
+def heard(recording: np.ndarray, data_url: str) -> float:
+    """Return how far the clip *data_url* stands out of *recording*.
+
+    The recording is laid over the clip's own samples at every delay.
+    What comes back is how well the two agree at the best delay, in
+    standard deviations of how they agree over all the delays: under
+    10 in the recordings made without the clip, 96 to 176 in those
+    made with it (``HEARD``).
+    Every pitch between 1 and 8 kHz counts the same, however loud it
+    is: a fan is loudest below, and at the Mac's own microphone it can
+    be louder than the speakers.  A recording that is all zeros (a
+    microphone turned off) agrees nowhere: 0.
+    """
+    with wave.open(io.BytesIO(base64.b64decode(data_url.split(";base64,", 1)[1]))) as clip:
+        shape = (clip.getframerate(), clip.getnchannels(), clip.getsampwidth())
+        assert shape == (SAMPLE_RATE, 1, 2), f"the clip is not as the microphone records: {shape}"
+        played = np.frombuffer(clip.readframes(clip.getnframes()), dtype="<i2")
+    size = len(recording) + len(played)
+    both = np.fft.rfft(recording, size) * np.conj(np.fft.rfft(played, size))
+    pitch = np.fft.rfftfreq(size, 1 / SAMPLE_RATE)
+    both = np.where((pitch >= 1000) & (pitch <= 8000), both / np.maximum(np.abs(both), 1e-30), 0)
+    agreement = np.fft.irfft(both, size)[: len(recording)]
+    return float(np.abs(agreement).max() / max(agreement.std(), 1e-30))
 
 
 class TestTalkIosMobileSpeakerE2E(unittest.TestCase):
     """The agent's ``talk`` clip must be audible on an iOS device."""
 
-    noise_floor: float
     clip_b64: str
 
     @classmethod
@@ -406,10 +434,8 @@ class TestTalkIosMobileSpeakerE2E(unittest.TestCase):
             sd.query_devices(kind="input")
         except Exception as exc:  # noqa: BLE001 - any device error
             raise unittest.SkipTest(f"no audio input device: {exc}")
-        # Asked of the system, not only heard: with the output muted the
-        # calibration below hears the room alone, whose loudest frames are
-        # about three times its average, so it took the room for speech
-        # in one run and the test then failed for hearing none.
+        # Asked of the system, which can say why: with the output muted
+        # the calibration below hears nothing either.
         volume = subprocess.run(
             ["osascript", "-e", "get volume settings"],
             capture_output=True,
@@ -437,28 +463,23 @@ class TestTalkIosMobileSpeakerE2E(unittest.TestCase):
             raise AssertionError(
                 f"another test process held the real-audio lock {AUDIO_LOCK} for 10 minutes"
             ) from None
+        calibration = "data:audio/wav;base64," + synthesize_clip("calibration check one two three")
         try:
-            recording = record_while(
-                lambda: subprocess.run(
-                    ["say", "calibration check one two three"],
-                    check=True,
-                    timeout=60,
-                )
-            )
+            recording = record_while(lambda: play_data_url_aloud(calibration))
         except MicrophoneWithheldError as withheld:
             raise unittest.SkipTest(
                 f"{withheld}: macOS holds it until somebody at the screen answers whether"
                 " the program that started the tests may use the microphone"
                 " (System Settings > Privacy & Security > Microphone)"
             ) from None
-        lead_in = recording[: int(0.3 * SAMPLE_RATE)]
-        cls.noise_floor = float(np.sqrt(np.mean(lead_in * lead_in)))
-        speech_rms = float(np.percentile(frame_rms(recording), 95))
-        if speech_rms < 3.0 * cls.noise_floor or speech_rms < 1e-4:
+        # Twice what the tests ask of their clip: a loop that only just
+        # hears the calibration is not one to judge another clip by.
+        clearly = heard(recording, calibration)
+        if clearly < 2 * HEARD:
             raise unittest.SkipTest(
                 "speaker playback is inaudible to the microphone "
-                f"(speech RMS {speech_rms:.6f}, "
-                f"noise floor {cls.noise_floor:.6f}) — speakers muted "
+                f"(the calibration clip stands out of its recording by {clearly:.1f}, "
+                f"{2 * HEARD:.0f} are asked) — speakers muted "
                 "or headphones in use"
             )
         cls.clip_b64 = synthesize_clip(TALK_TEXT)
@@ -475,15 +496,15 @@ class TestTalkIosMobileSpeakerE2E(unittest.TestCase):
         the queue still advances to the next clip.  ``speechSynthesis``
         must never be touched: the robotic fallback is gone.
         """
-        clip_url = "data:audio/aiff;base64," + self.clip_b64
+        clip_url = "data:audio/wav;base64," + self.clip_b64
         result = ios_talk_pipeline(
             [
                 {"text": TALK_TEXT, "talkId": "ios-e2e-talk-1",
-                 "audioB64": self.clip_b64, "audioMime": "audio/aiff"},
+                 "audioB64": self.clip_b64, "audioMime": "audio/wav"},
                 {"text": "this event carries no audio",
                  "talkId": "ios-e2e-talk-2"},
                 {"text": TALK_TEXT, "talkId": "ios-e2e-talk-3",
-                 "audioB64": self.clip_b64, "audioMime": "audio/aiff"},
+                 "audioB64": self.clip_b64, "audioMime": "audio/wav"},
             ],
             tap=True,
         )
@@ -498,12 +519,10 @@ class TestTalkIosMobileSpeakerE2E(unittest.TestCase):
         recording = record_while(
             lambda: play_data_url_aloud(result["played"][0])
         )
-        speech_rms = float(np.percentile(frame_rms(recording), 95))
         self.assertGreater(
-            speech_rms,
-            3.0 * self.noise_floor,
-            f"the microphone heard no talk audio (speech RMS "
-            f"{speech_rms:.6f} vs noise floor {self.noise_floor:.6f})",
+            heard(recording, result["played"][0]),
+            HEARD,
+            "the microphone heard no talk audio: the clip does not stand out of its recording",
         )
 
     def test_talk_without_any_user_gesture_stays_silent_on_ios(self) -> None:
@@ -515,11 +534,11 @@ class TestTalkIosMobileSpeakerE2E(unittest.TestCase):
         (the robotic fallback is gone for good), no hang — the talk is
         simply skipped.
         """
-        clip_url = "data:audio/aiff;base64," + self.clip_b64
+        clip_url = "data:audio/wav;base64," + self.clip_b64
         result = ios_talk_pipeline(
             [
                 {"text": TALK_TEXT, "talkId": "ios-e2e-talk-nogesture-1",
-                 "audioB64": self.clip_b64, "audioMime": "audio/aiff"},
+                 "audioB64": self.clip_b64, "audioMime": "audio/wav"},
             ],
             tap=False,
         )

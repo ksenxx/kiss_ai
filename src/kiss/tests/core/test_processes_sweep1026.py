@@ -376,6 +376,16 @@ def _take_the_stdout_told_at(told: Path, kept: list[int], over: threading.Event)
             pass  # the child is gone: the test reports that nothing was taken
 
 
+def _started_by(family: list[threading.Thread], frame_locals: dict[str, Any]) -> bool:
+    """Note in *family* the thread that one of *family* starts; a *matching* that holds none.
+
+    On ``Thread.start``: what a call left is what it started, as in ``test_claude_code_usage``.
+    """
+    if threading.current_thread() in family:
+        family.append(frame_locals["self"])
+    return False
+
+
 @pytest.mark.skipif(not IS_WINDOWS, reason="DuplicateHandle is Windows'")
 def test_a_timed_out_run_process_group_leaves_no_reader_on_a_pipe_held_elsewhere(
     tmp_path: Path,
@@ -389,18 +399,28 @@ def test_a_timed_out_run_process_group_leaves_no_reader_on_a_pipe_held_elsewhere
     reader stayed parked, with the pipe open, long after the timeout had
     killed the child.
 
+    A reader the call left is a thread the call started, itself or
+    through one it started (the test below shows that the watch sees
+    one).  The threads of the whole process say something else in a
+    process that ran other tests first: during the five seconds of the
+    call a daemon of an earlier test starts workers of its pools and a
+    thread for a request.
+
     Written on Linux, where it is skipped: Windows CI is its first run.
     """
     told = tmp_path / "told"
     kept: list[int] = []
     over = threading.Event()
-    before = set(threading.enumerate())
     taker = threading.Thread(
         target=_take_the_stdout_told_at, args=(told, kept, over), daemon=True
     )
     taker.start()
+    family = [threading.current_thread()]
     try:
-        with pytest.raises(subprocess.TimeoutExpired) as raised:
+        with (
+            Pause(threading.Thread.start.__code__, partial(_started_by, family)),
+            pytest.raises(subprocess.TimeoutExpired) as raised,
+        ):
             run_process_group([*_py(_TELLS_ITS_STDOUT), str(told)], timeout=5)
         over.set()
         taker.join(30)
@@ -412,13 +432,61 @@ def test_a_timed_out_run_process_group_leaves_no_reader_on_a_pipe_held_elsewhere
         proc = frame.tb_frame.f_locals["proc"]
         assert proc.returncode is not None, "the child was not reaped"
         assert proc.stdout.closed and proc.stderr.closed, "a held pipe was left open"
-        assert not set(threading.enumerate()) - before, "a reader of the held pipe was left"
+        left = [thread for thread in family[1:] if thread.is_alive()]
+        assert not left, "a reader of the held pipe was left"
     finally:
         over.set()
         taker.join(30)
         kernel32 = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
         for handle in kept:
             kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def _starts_when_told(told: threading.Event, thread: threading.Thread) -> None:
+    """Start *thread* once *told* is set, as a daemon of another test starts one meanwhile."""
+    if told.wait(30):
+        thread.start()
+
+
+def test_a_reader_that_a_call_leaves_is_seen_and_a_thread_of_another_is_not() -> None:
+    """The watch of the test above sees the reader it is there for, and nobody else's thread.
+
+    A call that reads a pipe on a thread it starts and does not wait for, as
+    ``Popen.communicate`` reads a Windows child's at its timeout: the thread is of the
+    call's family, and alive for as long as the pipe has a writer.  A thread that another
+    thread starts meanwhile is alive as well, and is none of the family.
+    """
+    reading, writing = os.pipe()
+    reader = threading.Thread(target=os.read, args=(reading, 1), daemon=True)
+    told, release = threading.Event(), threading.Event()
+    stranger = threading.Thread(target=release.wait, args=(30,), daemon=True)
+    other = threading.Thread(target=_starts_when_told, args=(told, stranger), daemon=True)
+    family = [threading.current_thread()]
+    started: list[threading.Thread] = []
+    try:
+        other.start()
+        started.append(other)
+        with Pause(threading.Thread.start.__code__, partial(_started_by, family)):
+            reader.start()
+            started.append(reader)
+            told.set()
+            other.join(30)
+        left = [thread for thread in family[1:] if thread.is_alive()]
+        meanwhile = stranger.is_alive()
+    finally:
+        # On every way out, a helper that was told too late among them (it starts no
+        # stranger then): the threads end and the pipe is closed, its writer first.
+        told.set()
+        release.set()
+        os.close(writing)  # the pipe ends, and its reader with it
+        for thread in started:
+            thread.join(30)
+        if stranger.ident is not None:
+            stranger.join(30)
+        os.close(reading)
+    assert meanwhile, "no thread of another was running when the family was looked at"
+    assert left == [reader]
+    assert not reader.is_alive(), "the reader outlived its pipe"
 
 
 # A child interpreter in which no thread can be started: a tebibyte of

@@ -13,7 +13,8 @@
   slices and leaves the pool without joining it.
 * A stopped search's abandoned worker starts no further embedding batch
   (``VectorIndex.sync`` had no stop check between batches, and interpreter
-  exit joins pool threads).
+  exit joins pool threads), and does not search again once it has indexed
+  the pages its first search found changed.
 * A tool panel Stop is honoured at the next wait slice
   (``tool_interrupt.result_interruptible``), without the watchdog's forced
   injection.
@@ -33,8 +34,15 @@ from pathlib import Path
 import pytest
 
 from kiss.core import tool_interrupt
-from kiss.core.memoryfield.index import EMBED_BATCH_INPUTS, Embedder, hashed_embedding
+from kiss.core.memoryfield import index as index_module
+from kiss.core.memoryfield.index import (
+    EMBED_BATCH_INPUTS,
+    Embedder,
+    VectorIndex,
+    hashed_embedding,
+)
 from kiss.core.memoryfield.tools import MemoryTools
+from kiss.tests.core.memoryfield.support import CallCount
 from kiss.tests.lock_injection import ignore_thread_interrupt, inject
 
 QUERY = "note about the build"
@@ -142,6 +150,39 @@ def test_a_stopped_search_starts_no_further_embedding_batch(
     # The batch in flight was kept; the next search embeds only the rest.
     assert "page-" in tools.memory_search(QUERY)
     assert embedding.batches == [EMBED_BATCH_INPUTS, 20]
+
+
+def test_a_search_stopped_while_it_indexes_a_changed_page_does_not_search_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(threading, "excepthook", ignore_thread_interrupt)
+    monkeypatch.setattr(index_module, "FULL_PASS_FREE_SECONDS", 0.0)  # no pass is free
+    monkeypatch.setattr(index_module, "FULL_PASS_INTERVAL", 1e9)
+    embedding = GatedEmbedding()
+    embedding.batch_started.set()  # no batch is held while the index is built
+    tools = _tools(tmp_path / "memory", embedding, 1)
+    assert "page-0" in tools.memory_search(QUERY) and not tools.index.full_pass_due()
+    # Saved by an editor: the next search finds the page by its old row and indexes it again.
+    tools.memory.page_path("page-0").write_text("the build note, edited", encoding="utf-8")
+    embedding.batch_started.clear()
+    searches = CallCount(VectorIndex.search.__code__)
+    outcome: list[object] = []
+    previous_profile = threading.getprofile()
+    threading.setprofile(searches)  # of the threads started from here on: the search's worker
+    task = _start(tools, "memory_search", outcome)
+    try:
+        assert embedding.batch_started.wait(SAFETY_SECONDS), "the changed page was never embedded"
+        assert inject(task) == 1
+        task.join(SAFETY_SECONDS)
+        assert not task.is_alive() and isinstance(outcome[0], KeyboardInterrupt)
+    finally:
+        threading.setprofile(previous_profile)
+        embedding.finish(task)
+    assert embedding.worker is not None and not embedding.worker.is_alive()
+    # The worker searched once, before it found the page changed, and not again once stopped.
+    assert searches.count == 1 and len(embedding.batches) == 2
+    # The batch in flight was kept: the next search embeds nothing and finds the page as edited.
+    assert "page-0" in tools.memory_search(QUERY) and len(embedding.batches) == 2
 
 
 def _tool_call_into(tools: MemoryTools, box: dict[str, object]) -> None:

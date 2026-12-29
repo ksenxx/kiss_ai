@@ -20,24 +20,31 @@ const {
 } = require('./simplify2_harness');
 
 // A third panel, added the way chat.html documents it: one more
-// section (header with a toggle, a body) plus its resizer.
+// section (a body and, as it folds, a fold button that names what a
+// press does) plus its resizer.
 const EXTRA_SECTION =
   '<section class="meta-section" id="meta-section-extra">' +
-  '<div class="sidebar-hdr meta-section-hdr">' +
+  '<div class="meta-section-top">' +
   '<button type="button" class="meta-section-toggle" aria-expanded="true" ' +
-  'aria-controls="meta-extra-body"><span>Extra</span></button></div>' +
+  'aria-controls="meta-extra-body" aria-label="Collapse Extra" ' +
+  'data-tooltip="Collapse Extra" data-folds="Collapse Extra" ' +
+  'data-unfolds="Show Extra"></button></div>' +
   '<div id="meta-extra-body" class="meta-section-body"><p>extra</p></div>' +
   '</section>' +
   '<div class="meta-section-resizer" role="separator" aria-orientation="horizontal" ' +
   'aria-label="Resize the Extra section" tabindex="0"></div>';
 
 const pages = [];
+// How tall layOutSectionBodies lays out the body of a folded section:
+// the one line it still shows.
+const FOLDED_BODY_HEIGHT = 40;
 
 /**
  * Lay out the section bodies, which jsdom does not: a body that shares
- * the panel is *height* px tall and a dragged one as tall as its fixed
- * flex-basis, as in a panel with room for both.  Every other element
- * keeps jsdom's empty geometry.
+ * the panel is *height* px tall, a dragged one as tall as its fixed
+ * flex-basis, as in a panel with room for both, and the body of a
+ * folded section (`flex: none`) as tall as its one line.  Every other
+ * element keeps jsdom's empty geometry.
  */
 function layOutSectionBodies(win, height) {
   const proto = win.Element.prototype;
@@ -45,8 +52,13 @@ function layOutSectionBodies(win, height) {
   proto.getBoundingClientRect = function () {
     if (!this.classList.contains('meta-section-body'))
       return jsdomRect.call(this);
+    const {flexGrow, flexBasis} = this.style;
     const h =
-      this.style.flexGrow === '0' ? parseFloat(this.style.flexBasis) : height;
+      flexBasis === 'auto'
+        ? FOLDED_BODY_HEIGHT
+        : flexGrow === '0'
+          ? parseFloat(flexBasis)
+          : height;
     return {top: 0, bottom: h, height: h, left: 0, right: 300, width: 300};
   };
 }
@@ -125,23 +137,60 @@ function sections(win) {
   );
 }
 
-/** A section's state: its class and what its chevron says. */
+/**
+ * A foldable section's state: its class, what its fold button says
+ * (aria-expanded) and what the button and its tooltip are named for,
+ * the press that comes next (the button's data-unfolds while the
+ * section is folded, its data-folds otherwise).
+ */
 function assertExpanded(section, expanded) {
   assert.strictEqual(
     section.classList.contains('collapsed'),
     !expanded,
     section.id + ' collapsed class',
   );
+  const toggle = toggleOf(section);
   assert.strictEqual(
-    toggleOf(section).getAttribute('aria-expanded'),
+    toggle.getAttribute('aria-expanded'),
     String(expanded),
     section.id + ' aria-expanded',
   );
+  const name = expanded ? toggle.dataset.folds : toggle.dataset.unfolds;
+  assert.ok(name, section.id + ' names its next press');
+  assert.deepStrictEqual(
+    [toggle.getAttribute('aria-label'), toggle.dataset.tooltip],
+    [name, name],
+    section.id + ' fold button name',
+  );
 }
 
-/** A body's share of free space (3 or 1) or its dragged height in px. */
+/**
+ * A section that cannot fold, as the Apps: it has no fold button and
+ * is not `collapsed`.
+ */
+function assertNeverFolds(section) {
+  assert.strictEqual(
+    toggleOf(section),
+    null,
+    section.id + ' has no fold button',
+  );
+  assert.ok(
+    !section.classList.contains('collapsed'),
+    section.id + ' is not folded',
+  );
+}
+
+/**
+ * A body's share of free space (3 or 1), its dragged height in px, or
+ * 'folded' for the body of a folded section, which is as tall as what
+ * it still shows (`flex: none`).
+ */
 function bodyLayout(body) {
   const {flexGrow, flexShrink, flexBasis} = body.style;
+  if (flexBasis === 'auto') {
+    assert.deepStrictEqual([flexGrow, flexShrink], ['0', '0']);
+    return 'folded';
+  }
   assert.strictEqual(flexShrink, '1');
   if (flexGrow === '0') return flexBasis;
   assert.strictEqual(flexBasis, '0px');
@@ -214,6 +263,7 @@ module.exports = {
   resizerAfter,
   sections,
   assertExpanded,
+  assertNeverFolds,
   bodyLayout,
   assertResizer,
   showTaskUpdate,

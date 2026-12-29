@@ -370,18 +370,78 @@ asset => {
 """
 
 
+# Whether the guard still waits for the script *asset* as it did when its
+# count of stalls was *stalls*: the parser still awaits the script and no
+# reload has been counted since.
+_GUARD_WAITS_JS = f"""
+([asset, stalls]) =>
+  ({_PARSER_AWAITS_JS})(asset) && sessionStorage.getItem('{STALLS_KEY}') === stalls
+"""
+
+
+# How many assets the document has seen arrive since it was first asked:
+# their ``load`` events, taken on their way down as the guard takes them
+# (assetLoadGuard.js ``_awaitAsset``), each of which begins its wait again.
+_ARRIVALS_JS = """
+() => {
+  if (window.__arrivals === undefined) {
+    window.__arrivals = 0;
+    document.addEventListener('load', () => { window.__arrivals += 1; }, true);
+  }
+  return window.__arrivals;
+}
+"""
+
+
+def _guard_waits(page: Page, loads: _Held, stalls: str | None) -> bool:
+    """Whether the guard still waits for the held script, no reload counted since *stalls*.
+
+    A reload that commits while the page is asked takes away the
+    document the question ran in: the guard has reloaded.
+    """
+    try:
+        waits: bool = page.evaluate(_GUARD_WAITS_JS, [loads.asset, stalls])
+    except PlaywrightError as exc:
+        if "Execution context was destroyed" not in str(exc):
+            raise
+        return False
+    return waits
+
+
 def _stall_a_minute(page: Page, loads: _Held) -> None:
-    """Let a minute of the page's clock pass once the parser waits for the held script.
+    """Let the guard's minute pass on the page's clock once the parser waits for the held script.
 
     Not before, as in a browser that waited a minute: the scripts ahead
     of the held one, the transport among them, have run by then.  A
     minute made to pass every 200 ms landed, on a busy machine, in a
     document a few milliseconds old: the guard gave one up that had no
-    socket yet, or had not asked for the script.  The one jump is the
-    guard's whole wait, whichever asset arrived last.
+    socket yet, or had not asked for the script.
+
+    One jump of the clock is not one moment.  The clock calls the timers
+    that are due one by one, the page's event loop taking a turn after
+    each, and the transport's check of its socket is due before the
+    guard's timer.  An asset that arrives in that turn begins the
+    guard's wait again from the time the jump ends at, and the jump is
+    over with no reload (the page's last image, 3 runs in 180 under 30
+    parallel ones; full-suite run of 2026-12-28).  So the minute passes
+    again while the page says that its guard still waits, in the same
+    document, never in one a reload has just committed: and only for
+    an asset that the document saw arrive since the jump began.  A
+    guard that lets a minute pass in which nothing arrived is one whose
+    minute is longer than a minute.
     """
     page.wait_for_function(_PARSER_AWAITS_JS, arg=loads.asset, timeout=30000)
-    page.clock.fast_forward(STALL_MS)
+    stalls: str | None = page.evaluate(f"sessionStorage.getItem('{STALLS_KEY}')")
+    deadline = time.monotonic() + 30
+    while True:
+        arrived: int = page.evaluate(_ARRIVALS_JS)
+        page.clock.fast_forward(STALL_MS)
+        if not _guard_waits(page, loads, stalls):
+            return
+        assert page.evaluate(_ARRIVALS_JS) > arrived, (
+            "the guard let its minute pass, and no asset had arrived to begin it again"
+        )
+        assert time.monotonic() < deadline, "the guard still waits for the script"
 
 
 def _check_given_up(page: Page) -> None:

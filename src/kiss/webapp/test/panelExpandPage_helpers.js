@@ -26,11 +26,18 @@ const {installTokenisedCss} = require('./designTokens');
 
 // Where a panel of each kind keeps its button: the rows whose last
 // button it may be (it is in the last of them), or null for a button
-// over the panel's own corner.  A suite whose page has more panels
-// adds their rows.
+// over the panel's own corner.  A sub panel of the right sidebar
+// that has one keeps it in the row of its search box; the
+// Recommendations, whose search row heads them only while they fill
+// the window, keep it at their size in the sidebar in the group of
+// buttons over their card's corner.  A suite whose page has more
+// panels adds their rows.
 const ROWS = [
-  ['.meta-section', ':scope > .meta-section-hdr'],
-  ['#sidebar', '.sidebar-expand-row'],
+  [
+    '.meta-section',
+    ':scope > .meta-section-top, ' +
+      ':scope:not(.kiss-expanded) > .meta-section-body > .recommendation-tools',
+  ],
   ['#app', null],
   ['#content-pane', ':scope > #content-tab-bar'],
   ['#settings-panel', null],
@@ -118,9 +125,9 @@ function sections(page) {
   return Array.from(page.doc.querySelectorAll('#meta-panel > .meta-section'));
 }
 
-/** The name of a sub panel of the right sidebar: the words of its header. */
+/** The name of a sub panel of the right sidebar: what it is labelled with. */
 function sectionName(section) {
-  return section.querySelector('.meta-section-toggle > span').textContent;
+  return section.getAttribute('aria-label');
 }
 
 /** What `panel` keeps its button in: the last of its header rows, or itself. */

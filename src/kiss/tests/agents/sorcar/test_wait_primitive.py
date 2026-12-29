@@ -13,6 +13,7 @@ a registered SSH machine.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import ctypes
 import functools
@@ -232,23 +233,44 @@ def _processes_naming(text: str) -> dict[int, float]:
     over 20 s raises instead of reporting no process.  An observation
     only: nothing is signalled by a pid it reports (the number may have
     passed to another process by then).
+
+    The listing holds the command line of every process of the machine,
+    so it is read as bytes and decoded leniently: read as text, one byte
+    of another test's process that is no UTF-8 ended the thread that
+    read it, and the whole listing was ``None``.  On Windows a command
+    line comes as the Base64 of its UTF-8 and is found whatever
+    characters *text* has; ``ps`` writes one as its locale lets it (a
+    character that the locale lacks as ``?`` or in meta notation), so
+    there a *text* that is not ASCII is sure to be found under a UTF-8
+    locale only.
     """
     if sys.platform == "win32":
         command = [
             "powershell", "-NoProfile", "-Command",
-            # [double]: a process whose times are not readable reports $null;
-            # one line per process: a ``-c`` program's newlines are joined.
-            "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1:F3} {2}' -f "
+            # [double]: a process whose times are not readable reports $null.
+            # InvariantCulture: the seconds have a point, whatever the user's
+            # regional format is (``-f`` writes "0,125" for a German one).
+            # Base64: PowerShell writes text in the console's code page, in which
+            # an "é" is a byte that is no UTF-8 and other characters are lost; a
+            # ``-c`` program's newlines stay inside the one line of its process.
+            "Get-CimInstance Win32_Process | ForEach-Object { [string]::Format("
+            "[Globalization.CultureInfo]::InvariantCulture, '{0} {1:F3} {2}', "
             "$_.ProcessId, [double](($_.UserModeTime + $_.KernelModeTime) / 1e7), "
-            "($_.CommandLine -replace '[\\r\\n]+', ' ') }",
+            "[Convert]::ToBase64String("
+            "[Text.Encoding]::UTF8.GetBytes([string]$_.CommandLine))) }",
         ]
     else:
         command = ["ps", "-A", "-ww", "-o", "pid=,time=,args="]
-    listing = subprocess.run(command, capture_output=True, text=True, check=True, timeout=20)
+    listing = subprocess.run(command, capture_output=True, check=True, timeout=20)
     found = {}
-    for line in listing.stdout.splitlines():
+    for line in listing.stdout.decode(errors="replace").splitlines():
         fields = line.split(None, 2)
-        if len(fields) == 3 and text in fields[2]:
+        if len(fields) != 3:  # a process without a command line
+            continue
+        named = fields[2]
+        if sys.platform == "win32":
+            named = base64.b64decode(named, validate=True).decode(errors="replace")
+        if text in named:
             found[int(fields[0])] = _cpu_seconds(fields[1])
     return found
 
@@ -588,6 +610,33 @@ def _nothing_names(log: Path) -> bool:
 def _matcher_cpu(log: Path, owner: int) -> float:
     """Return the CPU seconds the processes naming *log* other than *owner* have used."""
     return sum(cpu for pid, cpu in _processes_naming(str(log)).items() if pid != owner)
+
+
+@pytest.mark.timeout(90)
+def test_a_process_is_listed_beside_one_named_in_another_encoding(
+    tmp_path: Path, marked: None
+) -> None:
+    """A process is found by its command line whatever the other processes are named.
+
+    The listing names every process of the machine.  On Windows PowerShell writes text in
+    the console's encoding, in which an ``é`` is one byte that is no UTF-8: a full run
+    there (2026-12-28) had such a process of another test beside it, and the listing,
+    read as text then, was ``None``.  There the name that is looked for has an accent as
+    well (a folder of a user who is called so): the listing gives it as it is.  ``ps``
+    writes it as its locale lets it, so elsewhere the name is plain.
+    """
+    sleeping = [sys.executable, "-c", "import time; time.sleep(60)"]
+    name = str(tmp_path / ("named-é" if IS_WINDOWS else "named"))
+    children = [subprocess.Popen([*sleeping, "café"]), subprocess.Popen([*sleeping, name])]
+    try:
+        deadline = time.monotonic() + 30
+        while children[1].pid not in _processes_naming(name) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert children[1].pid in _processes_naming(name)
+    finally:
+        for child in children:
+            child.kill()
+            child.wait(timeout=5)
 
 
 @pytest.mark.timeout(90)

@@ -31,7 +31,13 @@ from kiss.core.memoryfield.index import (
     normalize,
     serialize_float32,
 )
-from kiss.core.memoryfield.pages import MAX_PAGE_BYTES, MemoryDir, read_page_bytes
+from kiss.core.memoryfield.pages import (
+    AGENT,
+    KNOWLEDGE,
+    MAX_PAGE_BYTES,
+    MemoryDir,
+    read_page_bytes,
+)
 from kiss.tests.conftest import requires_openai_api_key
 from kiss.tests.core.memoryfield.support import Worker, assert_not_waited_on, profiled
 from kiss.tests.server.pause import Pause, any_call
@@ -139,6 +145,164 @@ def test_index_sync_is_incremental_and_search_ranks(tmp_path: Path) -> None:
     index.clear()  # idempotent
     assert index.count() == 0
     assert index.sync().added == 2
+
+
+WOKS_QUERY = "carbon fibre woks conduct heat"
+
+
+DEEP = "\n".join(["k0: &k0 [x]"] + [f"k{n}: &k{n} [*k{n - 1}]" for n in range(1, 1100)])
+# Frontmatter that SQLite reads otherwise than Python: of a generated page, of a written one.
+ODD = {
+    "nan": (f"writer: {KNOWLEDGE}\nmeasure: .nan", "writer: agent"),
+    "inf": (f"writer: {KNOWLEDGE}\nmeasure: -.inf", "writer: agent"),
+    "deep": (f"writer: {KNOWLEDGE}\n{DEEP}", "writer: agent"),
+    "nul": (
+        f'"writer\\0x": agent\nwriter: {KNOWLEDGE}',
+        f'"writer\\0x": {KNOWLEDGE}\nwriter: agent',
+    ),
+}
+
+
+@pytest.mark.parametrize("odd", ODD)
+def test_a_page_whose_frontmatter_sqlite_reads_otherwise_than_python_is_told_as_any_other(
+    tmp_path: Path, odd: str
+) -> None:
+    """A ``NaN``, an ``Infinity`` and a nesting of more than 1000 levels are no JSON to SQLite,
+    and a key ends for it at a NUL: by its reading the generated page here is none, and in
+    the last case the written one is.  Each is found as what its frontmatter says, and the
+    generated page takes no place among the others though it matches best."""
+    generated, written = ODD[odd]
+    memory = MemoryDir(tmp_path)
+    # As an editor leaves them: the memory itself writes none of these.
+    memory.page_path("pans").write_text(
+        f"---\n{written}\n---\n\nCast iron pans hold their heat; woks of carbon fibre conduct it.\n"
+    )
+    memory.page_path("kb-file-odd").write_text(
+        f"---\ntitle: Carbon fibre woks\n{generated}\n---\n\nCarbon fibre woks conduct heat.\n"
+    )
+    index = VectorIndex(memory, embed=hashed_embedding)
+    index.sync()
+    with closing(sqlite3.connect(index.path)) as conn:
+        by_sqlite = conn.execute(
+            "SELECT filename FROM pages WHERE json_valid(frontmatter)"
+            f" AND json_extract(frontmatter, '$.writer') = '{KNOWLEDGE}'"
+        ).fetchall()
+    assert by_sqlite == ([("pans.md",)] if odd == "nul" else [])
+    for by_page in (False, True):
+        assert found_names(index, by_page, None, k=1) == ["kb-file-odd"]
+        assert found_names(index, by_page, False, k=1) == ["pans"]
+        assert found_names(index, by_page, True) == ["kb-file-odd"]
+
+
+def found_names(
+    index: VectorIndex,
+    by_page: bool,
+    generated: bool | None,
+    k: int = 5,
+    min_score: float = -1.0,
+) -> list[str]:
+    """The names of the pages that a search of *index* for the woks query finds, best first."""
+    hits = index.search(
+        WOKS_QUERY, k=k, min_score=min_score, by_page=by_page, generated=generated
+    )
+    assert {hit.by_page for hit in hits} <= {by_page}
+    return [hit.name for hit in hits]
+
+
+@pytest.mark.parametrize("by_page", [False, True])
+def test_search_leaves_generated_pages_out_or_takes_them_alone(
+    tmp_path: Path, by_page: bool
+) -> None:
+    """A generated page (frontmatter ``writer: knowledge``) is found by a search of every
+    page and by one of the generated pages, and not by one without them.  Each of the two
+    leaves the other pages out whatever *k* and *min_score*, ranked by statement or by page
+    embedding, gives fewer hits than *k* when that is all there is, and follows a page that
+    changes its kind."""
+    memory = MemoryDir(tmp_path)
+    text = "Carbon fibre woks conduct heat unevenly but heat up quickly."
+    memory.write("woks", text)
+    memory.write("pans", "Cast iron pans hold their heat.")
+    made_names = [f"kb-file-woks-{number}" for number in (1, 2, 3)]
+    for number, name in enumerate(made_names, 1):
+        memory.write(name, text + " Once more." * number, extra={"writer": KNOWLEDGE})
+    index = VectorIndex(memory, embed=hashed_embedding)
+    index.sync()
+    assert found_names(index, by_page, False) == ["woks", "pans"]
+    assert found_names(index, by_page, True) == made_names
+    assert sorted(found_names(index, by_page, None)) == sorted(["woks", "pans", *made_names])
+    if by_page:  # scored alone, a page has the score it has among every page
+        every = index.search(WOKS_QUERY, k=5, min_score=-1.0, by_page=True)
+        halves = [
+            hit
+            for generated in (False, True)
+            for hit in index.search(
+                WOKS_QUERY, k=5, min_score=-1.0, by_page=True, generated=generated
+            )
+        ]
+        assert sorted(halves, key=lambda hit: (-hit.score, hit.name)) == every
+    # No floor, however low, lets in a page of the other kind; nor does a small k.
+    assert found_names(index, by_page, False, min_score=-math.inf) == ["woks", "pans"]
+    assert found_names(index, by_page, True, min_score=-math.inf) == made_names
+    assert found_names(index, by_page, False, k=1) == ["woks"]
+    assert found_names(index, by_page, True, k=1) == made_names[:1]
+    # A page that is written over as a generated one changes sides, and back.
+    memory.write("pans", "Cast iron pans hold their heat.", extra={"writer": KNOWLEDGE})
+    index.sync()
+    assert found_names(index, by_page, False) == ["woks"]
+    assert sorted(found_names(index, by_page, True)) == sorted([*made_names, "pans"])
+    memory.write("pans", "Cast iron pans hold their heat.", extra={"writer": AGENT})
+    index.sync()
+    assert found_names(index, by_page, False) == ["woks", "pans"]
+    assert found_names(index, by_page, True) == made_names
+    # An index of an earlier schema lacks the indexes that tell its generated pages: it gets them.
+    has_index = (
+        "SELECT count(*) FROM sqlite_master WHERE name IN ('pages_generated', 'pages_unsure')"
+    )
+    with closing(sqlite3.connect(index.path)) as conn, conn:
+        conn.execute("DROP INDEX pages_generated")
+        conn.execute("DROP INDEX pages_unsure")
+        conn.execute("UPDATE meta SET value = '6' WHERE key = 'schema_version'")
+        assert conn.execute(has_index).fetchone() == (0,)
+    upgraded = VectorIndex(memory, embed=hashed_embedding)
+    assert found_names(upgraded, by_page, False) == ["woks", "pans"]
+    assert found_names(upgraded, by_page, True) == made_names
+    with closing(sqlite3.connect(index.path)) as conn:
+        assert conn.execute(has_index).fetchone() == (2,)
+    # Nothing is left of an index whose pages are all of the other kind.
+    memory.delete("woks")
+    memory.delete("pans")
+    upgraded.sync()
+    assert found_names(upgraded, by_page, False) == []
+    assert found_names(upgraded, by_page, True) == made_names
+
+
+def test_generated_pages_take_no_place_among_the_candidates_of_a_search_without_them(
+    tmp_path: Path,
+) -> None:
+    """A written page that only its words propose (100 written pages and more are nearer
+    to the query) is found by the search without the generated pages, though more than 100
+    generated pages match the words better: the best pages by BM25 are taken from the
+    kind of page searched, and so are the nearest."""
+    memory = MemoryDir(tmp_path)
+    common = "alpha beta gamma delta"
+    for number in range(150):
+        filler = " ".join(f"w{number}x{word}" for word in range(5 * (number % 4)))
+        memory.write(f"v-{number:03d}", f"{common} {filler}".strip() + ".")
+    memory.write("notes", "Zanzibar " + " ".join(f"filler{word}" for word in range(30)) + ".")
+    for number in range(120):
+        memory.write(
+            f"kb-file-{number:03d}", f"{common} zanzibar g{number}.", extra={"writer": KNOWLEDGE}
+        )
+    index = VectorIndex(memory, embed=hashed_embedding)
+    index.sync()
+    query = "alpha beta gamma delta zanzibar"
+    every = [hit.name for hit in index.search(query, k=5, min_score=-1.0)]
+    # What the search guards against: generated pages take places, the page is not found.
+    assert "notes" not in every and any(name.startswith("kb-file-") for name in every)
+    written = [hit.name for hit in index.search(query, k=5, min_score=-1.0, generated=False)]
+    assert written[0] == "notes" and all(name.startswith("v-") for name in written[1:])
+    made = [hit.name for hit in index.search(query, k=150, min_score=-1.0, generated=True)]
+    assert len(made) == 120 and all(name.startswith("kb-file-") for name in made)
 
 
 @pytest.mark.parametrize("statements", [True, False])
@@ -258,7 +422,8 @@ def test_pre_column_index_schema_is_migrated_and_reembedded(tmp_path: Path) -> N
     index = VectorIndex(memory, embed=hashed_embedding)
     assert index.sync().added == 2
     with closing(sqlite3.connect(index.path)) as conn, conn:
-        conn.execute("DROP INDEX pages_sync")  # old files predate the covering index too
+        conn.execute("DROP INDEX pages_sync")  # old files predate the covering indexes too
+        conn.execute("DROP INDEX pages_revision")
         conn.execute("ALTER TABLE pages DROP COLUMN input_format")  # simulate the old schema
         conn.execute("ALTER TABLE pages DROP COLUMN revision")
         # Files from before these columns also predate the schema_version key.

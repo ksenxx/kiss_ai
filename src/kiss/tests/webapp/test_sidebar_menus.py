@@ -54,6 +54,7 @@ from kiss.tests.server.test_scm_worktrees_and_actions import (
 )
 from kiss.tests.webapp.test_content_context_menu_paste_sweep1026 import _clipboard_after
 from kiss.tests.webapp.test_content_tab_file_links import _inject_file_link
+from kiss.tests.webapp.test_history_chat_move import _LIST_AT_REST_JS
 from kiss.tests.webapp.test_iphone_display_corners import _COMPOSER_AT_REST_JS
 from kiss.tests.webapp.test_remote_tricks_sheet_chat_pane import _ROW_AT_REST_JS
 from kiss.tests.webapp.test_workspace_sections import (
@@ -3346,6 +3347,10 @@ def test_history_click_survives_mid_press_refresh(browser, harness, worktree, re
             f".history-chat-group[data-chat-id='{chat_a}']"
             " .history-chat-header > .history-chat-collapse"
         ).click()
+        # The panel of the other chat glides down from the place the
+        # row comes to (``settleHistoryRows`` of main.js): until the
+        # list rests, a press there is that panel's and opens its chat.
+        page.wait_for_function(_LIST_AT_REST_JS)
         row = page.locator(".sidebar-item", has_text="hold target")
         row.scroll_into_view_if_needed()
         pressed = row.element_handle()

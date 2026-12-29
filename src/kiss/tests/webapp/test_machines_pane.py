@@ -38,6 +38,7 @@ from kiss.tests.conftest import goto_retrying_network_change, mark_version_seen
 from kiss.tests.remote_daemon import start_remote_daemon
 from kiss.tests.server.test_explorer_scm_commands import ExplorerHarness
 from kiss.tests.webapp.test_history_filter_menu import _after_page_timers
+from kiss.tests.webapp.test_meta_panel_sections import _open_app
 from kiss.tests.webapp.test_workspace_sections import (
     browser,  # noqa: F401  (module fixture used by param name)
 )
@@ -66,9 +67,9 @@ def _row(name: str) -> str:
 
 
 def _show_pane(page: Page) -> None:
-    """Open or return to the Machines app in the content pane."""
-    page.click("#machines-app-btn")
-    expect(page.locator(".kapp-tab-view #machines-app #meta-machines-pane")).to_be_visible()
+    """Open or return to the Machines app in the side panel."""
+    _open_app(page, "machines")
+    expect(page.locator("#meta-app-host #machines-app #meta-machines-pane")).to_be_visible()
 
 
 def _note_load_request(asked: list[str], frame: str | bytes) -> None:
@@ -155,17 +156,19 @@ def test_the_owner_adds_reboots_and_deletes_a_machine(
         expect(here.locator("button:visible")).to_have_text(["", "Reboot"])
         _expect_load(here)
 
-        # Another app hides Machines. Requests stop until its tab is shown again.
-        page.click("#explorer-app-btn")
-        expect(page.locator(".kapp-tab-view #explorer-app")).to_be_visible()
+        # Another app takes the place of Machines in the panel. Requests stop
+        # until Machines is open again.
+        _open_app(page, "explorer")
         expect(pane).to_be_hidden()
         _expect_no_load_asked(page, asked)
         _show_pane(page)
         _expect_load_asked(page, asked)
-        # Closing its tab returns the window to the hidden dock. Opening it
-        # again restores the unfolded row and starts polling again.
-        page.click("#content-tab-list .chat-tab.active .chat-tab-close")
-        expect(page.locator("#app-dock #machines-app")).to_be_attached()
+        # The back button puts the Apps grid in the window's place: the window
+        # stays in the panel, hidden. Opening the app again restores the
+        # unfolded row and starts polling again.
+        page.click("#meta-app-back")
+        expect(page.locator("#meta-launcher")).to_be_visible()
+        expect(page.locator("#meta-app-host #machines-app")).to_be_attached()
         expect(pane).to_be_hidden()
         _expect_no_load_asked(page, asked)
         _show_pane(page)

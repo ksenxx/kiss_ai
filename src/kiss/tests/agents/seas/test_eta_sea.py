@@ -220,10 +220,12 @@ def test_llm_call_hook_adds_the_task_context_to_the_prompt_once_a_run() -> None:
     text blocks (Chat Completions' ``text``, the Responses API's ``input_text``, which must
     not be mixed with ``text``).  Once a task is read, later calls go out as they are.
     Every reader is asked the prompt first, as a run is: the context is then dated at the
-    instant the target names, not at the clock's.
+    instant the target names, not at the clock's.  That instant is a second old: the clock's
+    own millisecond is still the present to a reader that comes within it, and the present
+    is dated at the clock's, in the next second already when the read is slow.
     """
     task_id = persist_task("Count the stars", [], "", success=None)
-    target = target_text(task_id, time.time())
+    target = target_text(task_id, time.time() - 1)
     reader = EtaSea()
     reader.prompt(target)
     shown = reader.task_context(task_id)

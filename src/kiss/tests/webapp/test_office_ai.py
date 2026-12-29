@@ -19,6 +19,10 @@ Branches that no test reaches, and why:
   one whose row for the spend is gone right after it was made (the other warning).  The
   database of the suite is a file of its own that can always be written, and only a deletion
   between two statements of one call takes the row away.
+* ``office_ai._account_late``: the second credit of one generation (the ``return``).  The
+  helper record of a model may credit a key twice (``Model.end_helper_usage``); a chat makes
+  one request on a model of its own and asks for its partial usage once, so one thread reads
+  the record of its generation and credits it once.
 * ``office_ai._models`` and ``_model_name``: a user without any model (no key at all).  The
   module needs a key to run.
 * ``office_ai._answer``: the second call without ``temperature``.  Only a model that refuses
@@ -63,6 +67,13 @@ from kiss.core.processes import run_process_group
 from kiss.server import office_ai
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import posix_only, requires_anthropic_api_key, wait_for
+from kiss.tests.core.models.openai_sse_harness import serve_loopback
+from kiss.tests.core.models.test_stream_failure_partial_usage import (
+    _CHAT_CHUNKS,
+    _FINISH,
+    _RECORD,
+    _OpenRouter,
+)
 from kiss.tests.server.conftest import no_verify_ssl
 from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.test_explorer_scm_commands import (
@@ -916,6 +927,56 @@ def test_a_model_removed_from_the_settings_is_refused_by_the_next_chat(
     assert refused == {"c1": "model_not_allowed"}
 
 
+def _tokens_grew(harness: ExplorerHarness, model: str, before: int) -> bool:
+    """Whether the Spend panel counts more tokens of *model* than *before*."""
+    return bool(_spent(harness, model)["tokens"] > before)
+
+
+def _calls(model: str) -> int:
+    """How many calls of *model* the history has booked: the steps of its rows."""
+    with contextlib.closing(sqlite3.connect(persistence._DB_PATH)) as db:
+        counted = db.execute(
+            "SELECT COALESCE(SUM(steps), 0) FROM task_history WHERE model = ?", (model,)
+        ).fetchone()
+    return int(counted[0])
+
+
+@pytest.mark.parametrize(
+    ("stream", "ending"),
+    [([_CHAT_CHUNKS[0]], "error"), ([_CHAT_CHUNKS[0], _FINISH], "result")],
+    ids=["cut", "finished"],
+)
+def test_a_chat_whose_stream_reports_no_usage_costs_what_openrouter_billed_for_it(
+    harness: ExplorerHarness, stream: list[bytes], ending: str
+) -> None:
+    """Invariant 4: a chat is the user's spend also when its stream ends without its usage.
+
+    OpenRouter bills a stream that the client left or lost for its whole prompt, and says so
+    seconds later, in its record of the generation.  The chat ends with an error where the
+    stream was cut, and with its reply where only the usage was lost; the cost and the tokens
+    of the record reach the Spend panel either way, as the one call the chat made.
+    """
+    name = "openrouter/office-ai/cut-stream"  # a model of the test's own, on its loopback
+    _OpenRouter.streams, _OpenRouter.records, _OpenRouter.asked = [stream], [_RECORD], []
+    _OpenRouter.record_gate = None
+    before, calls = _spent(harness, name), _calls(name)
+    with serve_loopback(_OpenRouter) as base_url:
+        added = {"type": "saveMyModel", "name": name, "endpoint": base_url, "apiKey": "test-key"}
+        try:
+            _request(harness, added, "myModelsData")
+            ended = harness.run(_ends(harness.ws_url, {"c1": {"messages": [PONG], "model": name}}))
+            # The record is asked for two seconds after the stream ended.
+            booked = wait_for(functools.partial(_tokens_grew, harness, name, before["tokens"]), 15)
+        finally:  # no later test finds it in the settings
+            _request(harness, {"type": "deleteMyModel", "name": name}, "myModelsData")
+    after = _spent(harness, name)
+    assert ending in ended["c1"], ended
+    assert _OpenRouter.asked == ["/v1/generation?id=chatcmpl-usage"]
+    assert booked and after["tokens"] - before["tokens"] == 3004
+    assert after["cost"] - before["cost"] == pytest.approx(0.0125)
+    assert _calls(name) - calls == 1
+
+
 @asks_a_model
 def test_a_router_of_the_picker_runs_a_chat_on_its_session_model(
     harness: ExplorerHarness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1037,6 +1098,8 @@ def _open_gate(gate: Path) -> bool:
         return False
     try:
         os.write(writer, b"x")
+    except BrokenPipeError:  # the reader, let go by an earlier write, closed it since the open
+        return False
     finally:
         os.close(writer)
     return True
