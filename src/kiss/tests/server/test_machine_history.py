@@ -58,6 +58,11 @@ ID_SHARED = "c" * 32
 class MachineHistoryCase(IsolatedAsyncioTestCase):
     """One local daemon, one remote daemon, one registry: what the suites of CHATS share."""
 
+    remote_config: dict[str, Any] = {}
+    """More ``config.json`` keys of the remote daemon (the settings its projects stand over)."""
+    remote_seed: tuple[dict[str, str], ...] = ()
+    """More tasks of the remote daemon, after the two every suite here counts on."""
+
     async def asyncSetUp(self) -> None:
         # Cleanups, each registered as its resource starts, not asyncTearDown:
         # unittest skips the tear-down when the set-up fails.
@@ -95,7 +100,9 @@ class MachineHistoryCase(IsolatedAsyncioTestCase):
             seed=[
                 {"chat_id": "chat-r", "task": "remote alpha"},
                 {"chat_id": "chat-shared", "task": "shared task", "task_id": ID_SHARED},
+                *self.remote_seed,
             ],
+            config=self.remote_config,
         )
         self.addCleanup(self.remote.stop)
         await asyncio.to_thread(mach.add_and_introduce, "box", self.remote.url, "pw-remote")
@@ -140,6 +147,14 @@ class MachineHistoryCase(IsolatedAsyncioTestCase):
                     return msg
                 if generation is None:
                     self.assertNotEqual(msg.get("type"), "notice", msg)
+
+    async def _write(
+        self, cmd: dict[str, Any], reply_type: str = "tasks_updated",
+    ) -> dict[str, Any]:
+        """Send *cmd*, a page's command, and return the first *reply_type* message."""
+        self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
+        await self.writer.drain()
+        return await self._next(reply_type)
 
     async def _redirect_remote_database(self, target: Path | None) -> None:
         """Ask the remote test daemon to use *target*, then wait for its acknowledgement."""
@@ -508,14 +523,6 @@ class TestMachineHistory(MachineHistoryCase):
         self.assertEqual(
             th._top_level_task(ID_SHARED), {"id": ID_SHARED, "chat_id": "chat-shared", "user": ""},
         )
-
-    async def _write(
-        self, cmd: dict[str, Any], reply_type: str = "tasks_updated",
-    ) -> dict[str, Any]:
-        """Send the CHATS-panel write *cmd* and return the first *reply_type* message."""
-        self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-        await self.writer.drain()
-        return await self._next(reply_type)
 
     async def test_writes_to_a_remote_row_reach_its_machine(self) -> None:
         """Favourite, rename, chat star and delete stamped ``machine`` change that machine only."""

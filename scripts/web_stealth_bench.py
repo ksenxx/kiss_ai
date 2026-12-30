@@ -75,6 +75,14 @@ URLS = [
     "https://patents.justia.com/patent/6064064",
     "https://worldwide.espacenet.com/publicationDetails/biblio?CC=US&NR=6064064",
     "https://www.mdpi.com/1999-4893/7/4/523",
+    # A search with quoted terms, which DuckDuckGo answered with its
+    # picture puzzle while Chromium ran without its field-trial experiments
+    # (29 Dec 2026), and Anubis under a site's own title and wording.
+    # DuckDuckGo shows the puzzle to any browser for a query repeated
+    # within the hour: ask its row again later before reading one block
+    # as a regression.
+    "https://html.duckduckgo.com/html/?q=%22koushik+sen%22+%22concolic+testing%22",
+    "https://www.netcup.com/en/server/root-server",
     # AWS WAF: a silent token challenge on every page, and since 30 Oct
     # 2026 the CAPTCHA puzzle on paper and search pages (KNOWN_PUZZLES).
     "https://www.semanticscholar.org/paper/Enhancing-the-performance-of-kNN-for-glass-dataset"

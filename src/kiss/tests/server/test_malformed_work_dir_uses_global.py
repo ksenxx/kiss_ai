@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
@@ -48,8 +49,14 @@ class TestMalformedWorkDirUsesGlobal(IsolatedAsyncioTestCase):
         (self.dir_b / "only-in-b.txt").write_text("B\n", encoding="utf-8", newline="\n")
 
     async def _auth(self, ws: Any) -> None:
-        """Authenticate *ws*; the daemon's first reply must be ``auth_ok``."""
-        await ws.send(json.dumps({"type": "auth", "password": ""}))
+        """Authenticate *ws* with the local token; first reply must be ``auth_ok``.
+
+        Moving the daemon-wide ``work_dir`` to arbitrary folders is a local-owner
+        capability (a token-less loopback session is confined to its admitted
+        workspace), so these windows authenticate as local clients.
+        """
+        token = json.loads(Path(self.server._local_endpoint_file).read_text())["token"]
+        await ws.send(json.dumps({"type": "auth", "token": token}))
         reply = json.loads(await asyncio.wait_for(ws.recv(), 30))
         self.assertEqual(reply.get("type"), "auth_ok", reply)
 

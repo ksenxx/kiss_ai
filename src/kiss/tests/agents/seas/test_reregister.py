@@ -259,7 +259,8 @@ def test_a_machine_that_no_longer_answers_is_registered_again_over_ssh(
         with ThreadPoolExecutor(max_workers=1) as pool:
             with exclusive_file_lock(hosts_lock):
                 lines = pool.submit(reregister, stale, "old did not answer")
-                assert wait_for(stale.cert_file().exists)  # _put publishes it, then waits
+                # _put publishes it, once the add has gone over ssh, then waits.
+                assert wait_for(stale.cert_file().exists, timeout=120)
                 [staged] = stale.cert_file().parent.glob(f".{stale.cert_file().name}.*.own")
                 staged.write_text("not a certificate")
             report = lines.result(timeout=120).splitlines()

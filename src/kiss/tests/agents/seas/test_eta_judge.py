@@ -28,6 +28,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -48,6 +49,7 @@ from kiss.agents.sorcar import (
 from kiss.agents.sorcar.eta_aging import aged
 from kiss.agents.sorcar.sea_settings import SeaError
 from kiss.agents.sorcar.time_left import Split, TimeLeft
+from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.agents.seas.conftest import persist_task
 from kiss.tests.agents.seas.sea_contract import tool_results
 from kiss.tests.agents.sorcar.local_model_server import (
@@ -392,6 +394,98 @@ def test_predictions_are_one_observation_per_estimate_that_states_numbers() -> N
         known = eta_observations.query(made, task, one["asked_at"], agent)
         assert known == {key: one[key] for key in eta_observations.QUERY_KEYS}
     assert eta_observations.query(made, "0" * 32, start, AGENT) is None
+
+
+def test_predictions_are_read_at_once_next_to_a_thread_that_computes() -> None:
+    """The read waits for the interpreter lock a few times, not once per estimate.
+
+    A computing thread gives the lock up after a switch interval, made 50 ms here: one wait
+    for each of the 100 estimates would take 5 s.
+    """
+    now = time.time()
+    persist_run(now - 900, now - 60, *[(now - 800 + n, answer(AGENT)) for n in range(100)])
+    done = threading.Event()
+
+    def compute() -> None:
+        while not done.is_set():
+            sum(range(1000))
+
+    interval = sys.getswitchinterval()
+    busy = threading.Thread(target=compute, daemon=True)
+    sys.setswitchinterval(0.05)
+    try:
+        busy.start()
+        began = time.monotonic()
+        found = eta_observations.predictions()
+        took = time.monotonic() - began
+    finally:
+        done.set()
+        sys.setswitchinterval(interval)
+        busy.join()
+    assert len(found) == 100 and took < 2.5
+
+
+def test_estimates_made_at_once_share_the_read_that_waits_for_its_turn() -> None:
+    """Callers join a read of the same rows that has not begun, never one that has.
+
+    The joined read finds what was recorded before they asked.  A read of other rows is
+    another one.  A script that changes its rows changes no other run's.
+    """
+
+    class InPlace(eta_sea.EtaSea):
+        def calibrate(self, known: dict[str, Any], past: list[dict[str, Any]]) -> TimeLeft:
+            for one in past:
+                one["actual_s"] /= 60.0
+            return TimeLeft(60.0, 60.0 * past[0]["actual_s"], 6e4)
+
+    now = time.time()
+    every, nobody = persistence._EVERY_ROW, ("AND user = ?", ["nobody"])
+    with Pause(eta_observations.predictions.__code__, lambda _locals: True) as begun:
+        first = eta_observations.reading(every)
+        assert begun.paused.wait(10)
+        second = eta_observations.reading(every)
+        persist_run(now - 900, now - 60, (now - 660, answer(AGENT)))
+        third, others = eta_observations.reading(every), eta_observations.reading(nobody)
+        assert first is not second and second is third and others is not second
+    assert [one["actual_s"] for one in second.result(10)] == [pytest.approx(600.0, abs=0.01)]
+    assert others.result(10) == []
+
+    running = persist_run(now - 300, 0)
+    for _run in range(2):
+        sea = InPlace()
+        sea.history = second
+        assert sea.corrected(running, now, AGENT).best == pytest.approx(600.0, abs=0.01)
+
+
+def test_a_stop_of_one_estimate_leaves_the_read_it_shares_to_the_others() -> None:
+    """The stopped run raises; the read it waited for ends, and so does the next one."""
+    now = time.time()
+    running = persist_run(now - 300, 0)
+    ended: list[type[BaseException]] = []
+
+    def estimate() -> None:
+        try:
+            sea.corrected(running, now, AGENT)
+        except KeyboardInterrupt as stop:
+            ended.append(type(stop))
+
+    sea = eta_sea.EtaSea()
+    with Pause(eta_observations.predictions.__code__, lambda _locals: True) as begun:
+        shared = sea.history = eta_observations.reading(persistence._EVERY_ROW)
+        assert begun.paused.wait(10)
+        run = threading.Thread(target=estimate)
+        run.start()
+        assert run.ident is not None
+        while "result_interruptible" not in {  # until it waits for the read
+            frame.f_code.co_name for frame, _line in traceback.walk_stack(
+                sys._current_frames().get(run.ident))
+        }:
+            assert run.is_alive()
+            time.sleep(0.01)
+        inject_async_exception(run.ident, KeyboardInterrupt)
+        run.join(10)
+        assert ended == [KeyboardInterrupt] and not shared.done()
+    assert shared.result(10) == eta_observations.reading(persistence._EVERY_ROW).result(10)
 
 
 def test_a_target_is_a_task_and_the_millisecond_it_is_asked_about_at() -> None:
@@ -943,7 +1037,7 @@ def test_context_as_of_a_past_instant_is_the_task_as_it_stood() -> None:
     assert "All three steps done" not in past and "== Sub-agent tasks (3) ==" in past
     assert f"[{early}] steps=5, cost=$0.50, started {began}, finished: part 0 reviewed" in past
     assert f"[{charged}] steps=5, cost=$0.50, started " in past  # as its row stood then
-    assert f"[{late}] steps=0, cost=$0.00, started {resumed}, running" in past
+    assert f"[{late}] started {resumed}, running" in past
     assert later not in past and "part 1 reviewed" not in past
     assert task_digest.context(task, as_of_ms=start_ms - 1000).startswith(
         f"Error: task {task!r} had not started at "

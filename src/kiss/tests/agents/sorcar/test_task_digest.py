@@ -137,9 +137,10 @@ def test_context_lists_a_child_row_with_text_in_its_number_columns() -> None:
     db.execute("UPDATE task_history SET cost = 'n/a', end_ts = 'soon' WHERE id = ?", (child,))
     db.commit()
     try:
-        (line,) = [ln for ln in task_digest.context(task_id).splitlines() if child in ln]
-        assert line.startswith(f"[{child}] steps=0, cost=$0.00, started "), line
+        line, doing = [ln for ln in task_digest.context(task_id).splitlines() if child in ln]
+        assert line.startswith(f"[{child}] started "), line
         assert line.endswith(", running"), line
+        assert doing.startswith(f"[{child}] running for ") and "steps=" not in doing
         assert "Status: running" in task_digest.context(child)
     finally:
         # The history is the test session's, read by the tests that run
@@ -190,10 +191,10 @@ def test_context_as_of_an_instant_reads_the_usage_of_the_children_it_lists() -> 
     assert shown == [*listed, running]
     assert section[4] == "... 4 earlier sub-agent tasks omitted ..."
     assert all(f"[{one}] steps=5, cost=$0.50, started " in past for one in listed)
-    assert f"[{running}] steps=0, cost=$0.00, started " in past and ", running\n" in past
+    assert f"[{running}] started " in past and ", running\n" in past
     assert f"[{ids[0]}] steps=9, cost=$0.90, started " in task_digest.context(parent)
     queried = [one for one in ids if any(f"'{one}'" in sql for sql in statements)]
-    assert queried == listed
+    assert queried == [*listed, running]  # the running one for what it was doing
 
 
 # Another process of the same history: it brings the chat of a task back from the archive.
@@ -658,6 +659,108 @@ def test_context_states_the_rounds_the_newest_summary_plans() -> None:
     assert "Rounds still planned: 0 (reported unknown)" in task_digest.context(undated)
 
 
+def _doing(text: str) -> list[str]:
+    """Return the lines of the section on the running sub-agents of a context."""
+    section = text.partition("== What the running sub-agents are doing (")[2]
+    return section.partition("\n\n")[0].splitlines()
+
+
+def test_context_shows_what_the_running_sub_agents_were_doing() -> None:
+    """Each running one, and those it waits for: spend, silence, plan, summary, newest actions.
+
+    A look at a task that waited for its sub-agents saw "steps=0, cost=$0.00" of each,
+    however far it was.  Nothing dated after the instant asked about is told.
+    """
+    from kiss.agents.sorcar import persistence
+
+    now = int(time.time() * 1000) - 1000
+    parent = _persist("Fan out", [], extra={"startTs": now - 900_000})
+
+    def child(prompt: str, of: str, events: list[dict[str, Any]], **columns: Any) -> str:
+        extra = {"subagent": {"parent_task_id": of}, "startTs": now - 600_000} | columns
+        return _persist(prompt, events, extra=extra)
+
+    chunks = [{"type": "text_delta", "text": "x", "ts": now - 200_000}] * 40
+    # The spend shown while parallel sub-agents run is not the task's own.
+    shared = {"type": "usage_info", "text": "Tokens: 5, Budget: $10.50 (live)",
+              "total_steps": 99, "cost": "$10.5000", "ts": now - 85_000}
+    fixer = child("Fix the parser", parent, [
+        _summary_call(4, now - 500_000),
+        {"type": "usage_info", "text": "Steps: 33/100, ", "total_steps": 33, "cost": "$1.2500",
+         "ts": now - 450_000},
+        {"type": "tool_call", "name": "summary", "description": "Found the bug.\nFixing it.",
+         "ts": now - 400_000, "extras": {"rounds_left": 2}},
+        *[{"type": "tool_call", "name": "Read", "path": f"f{n}.py", "ts": now - 300_000}
+          for n in range(30)],
+        *chunks,
+        shared,
+        {"type": "tool_result", "content": "", "ts": now - 80_000},
+        {"type": "tool_call", "name": "Bash", "command": "pytest -q", "ts": now - 70_000},
+        {"type": "system_output", "text": "12 passed", "ts": now - 65_000},
+        {"type": "tool_result", "content": "LATER", "ts": now - 10_000},
+    ])
+    helper = child("Check the grammar", fixer, [
+        {"type": "tool_call", "name": "Bash", "command": "grep x", "ts": now - 100_000},
+    ])
+    silent = child("Not begun", parent, [])
+    others = [
+        child("Over", parent, [], endTs=now - 70_000),
+        child("how far?", parent, [], subagent={"parent_task_id": parent, "side_channel": True}),
+        child("Too late", parent, [], startTs=now - 5_000),
+    ]
+    db = persistence._get_db()
+    late = f'{{"type": "LATER", "ts": {now - 63_000}, "ts": {now}}}'  # two dates
+    strange = ['{torn', b'{"type": "blob"}', late, '{"type": "x", "name": "\\ud800"}']
+    db.executemany(
+        "INSERT INTO events (task_id, seq, event_json, timestamp) VALUES (?, ?, ?, ?)",
+        [(silent, 900 + n, row, now / 1000 - 61) for n, row in enumerate(strange)],
+    )
+    db.commit()
+    when = task_digest._fmt_ts(now - 400_000)
+    text = task_digest.context(parent, as_of_ms=now - 60_000)
+    assert _doing(text) == [
+        "2 of this task) ==",
+        f"[{fixer}] running for 9 min 0 s, steps=33, cost=$1.25, last event 0 min 5 s ago (OUTPUT)",
+        "    task: Fix the parser",
+        f"    Rounds still planned: 2 (reported {when}, 5 min 40 s ago)",
+        "    SUMMARY: Found the bug. Fixing it.",
+        *[f'    TOOL CALL Read({{"path": "f{n}.py"}})' for n in (27, 28, 29)],
+        '    TOOL CALL Bash({"command": "pytest -q"})',
+        "    OUTPUT: 12 passed",
+        "    waits for its own sub-agents:",
+        f"    [{helper}] running for 9 min 0 s, last event 0 min 40 s ago (tool_call)",
+        "        task: Check the grammar",
+        '        TOOL CALL Bash({"command": "grep x"})',
+        f"[{silent}] running for 9 min 0 s, last event 0 min 1 s ago (x)",
+        "    task: Not begun",
+    ]
+    assert not any(one in "\n".join(_doing(text)) for one in others)
+    assert "    RESULT: LATER" in _doing(task_digest.context(parent))
+    assert _doing(task_digest.context(silent)) == []
+
+
+def test_the_activity_of_a_large_fan_out_stays_within_its_room() -> None:
+    """The newest running sub-agents share a fixed room; the others are counted."""
+    now = int(time.time() * 1000)
+    parent = _persist("Fan out", [])
+    calls = [
+        {"type": "tool_call", "name": "summary", "description": "s" * 3000, "ts": now},
+        *[{"type": "tool_call", "name": "Bash", "command": str(n) * 900, "ts": now}
+          for n in range(9)],
+    ]
+    ids = [
+        _persist("Part " * 200, calls, extra={"subagent": {"parent_task_id": parent}})
+        for _n in range(task_digest._ACTIVE_SHOWN + 3)
+    ]
+    _persist("Nested", [], extra={"subagent": {"parent_task_id": ids[-1]}})  # no room for it
+    lines = _doing(task_digest.context(parent))
+    assert lines[0] == f"{len(ids)} of this task) =="
+    assert [ln[1:33] for ln in lines if ln.startswith("[")] == ids[3:]
+    assert lines[-1] == "... 3 running sub-agents that started earlier omitted ..."
+    assert sum("TOOL CALL" in ln and "8888" in ln for ln in lines) == len(ids) - 3
+    assert len("\n".join(lines)) < 1.5 * task_digest._ACTIVE_CHARS
+
+
 def test_only_the_tasks_own_complete_declarations_update_its_plan() -> None:
     """A plan may precede the first summary, or change between summaries."""
     at = int(time.time() * 1000) - 10_000
@@ -740,7 +843,7 @@ def test_context_of_a_running_task_with_children_and_progress_log(tmp_path: Path
     assert row is not None and int(row["start_ts"] or 0) == 0
     created = task_digest._fmt_ts(int(float(row["timestamp"]) * 1000))
     assert (
-        f"[{running_worker}] steps=0, cost=$0.00, started {created}, running\n"
+        f"[{running_worker}] started {created}, running\n"
         "    task: Run the tests" in children
     )
     assert task_digest._fmt_ts(0) == "unknown"

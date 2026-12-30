@@ -99,7 +99,13 @@ from kiss.core.processes import (
     run_process_group,
 )
 from kiss.core.secret_redaction import StreamRedactor, _secrets, redact_secrets
-from kiss.core.tool_verdict import ToolRedirect, followup_result
+from kiss.core.tool_verdict import (
+    ToolRedirect,
+    followup_result,
+    parallel_bash_end_run,
+    parallel_bash_veto,
+    refusal_result,
+)
 from kiss.core.utils import unlink_waiting_for_holders
 
 logger = logging.getLogger(__name__)
@@ -2534,12 +2540,44 @@ def run_commands_pool(
         # (the stdlib's ``Condition``) left that lock held, a worker
         # blocked on it for good and the interpreter's exit waiting for
         # that worker: it is held back for each submit and each slice.
-        futures = [
-            tool_interrupt.call_without_injection(
-                pool.submit, _run_in_context, contextvars.copy_context(), run_one, command, cancel,
+        # Inner commands are vetted SEQUENTIALLY on this (calling agent)
+        # thread before dispatch: hooks and guards then run with their
+        # normal thread-local state and without racing each other.  A
+        # refused command never reaches the pool; ``end_run`` also stops
+        # every command after it.  Allowed commands still run concurrently
+        # in pool workers.
+        veto = parallel_bash_veto.get()
+        end_cb = parallel_bash_end_run.get()
+        presets: dict[int, tuple[int | None, str, float]] = {}
+        notes: dict[int, str] = {}
+        futures: list[Future[Any]] = []
+        fut_indices: list[int] = []
+        stopped = False
+        for index, command in enumerate(command_list):
+            if stopped:
+                presets[index] = (-1, NOT_STARTED, 0.0)
+                continue
+            if veto is not None:
+                verdict = veto(command)
+                if not verdict.allowed:
+                    presets[index] = (126, refusal_result("Bash", verdict.text), 0.0)
+                    if verdict.ends_run:
+                        if end_cb is not None:
+                            end_cb(verdict)
+                        stopped = True
+                    continue
+                if verdict.text:
+                    notes[index] = verdict.text
+            fut = tool_interrupt.call_without_injection(
+                pool.submit,
+                _run_in_context,
+                contextvars.copy_context(),
+                run_one,
+                command,
+                cancel,
             )
-            for command in command_list
-        ]
+            futures.append(fut)
+            fut_indices.append(index)
         # Short slices keep this loop in Python, where an injected
         # KeyboardInterrupt / ToolCallInterrupted lands.
         while not tool_interrupt.call_without_injection(_commands_ended, futures, cancel):
@@ -2550,7 +2588,13 @@ def run_commands_pool(
         raise
     pool.shutdown(wait=True)
     tool_interrupt.raise_if_interrupted()
-    results = [(-1, NOT_STARTED, 0.0) if f.cancelled() else f.result() for f in futures]
+    by_index = dict(presets)
+    for index, fut in zip(fut_indices, futures):
+        code, out, elapsed = (-1, NOT_STARTED, 0.0) if fut.cancelled() else fut.result()
+        if index in notes and code != -1:
+            out = f"{out}{notes[index]}"
+        by_index[index] = (code, out, elapsed)
+    results = [by_index[i] for i in range(len(command_list))]
     report = _format_parallel_report(command_list, results, max_output_chars)
     if spill is not None and len(report) > DEFAULT_CONFIG.tool_output_max_chars:
         shown = spill(report)

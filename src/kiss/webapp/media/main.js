@@ -4255,19 +4255,22 @@ window.KissPresence = (function () {
   // step of the list that scrolls there (scrollHistoryUnderFinger), 0
   // while none is due.
   let historyTouchPress = null;
-  // For each chat, the `moveId`s, oldest first, of its moves to a
-  // project, or out of one, that the daemon has not answered yet
-  // (moveChatToProject).  What the daemon says meanwhile is from before
-  // the newest: a first page of a project's rows, the answer to an
-  // older move of the chat, another page's move of it and a list of the
-  // chats in projects.
+  // For each machine (its name, '' for this daemon's) and each chat
+  // of it, the chat's moves to a project, or out of one, that the
+  // machine's daemon has not answered yet, oldest first
+  // (moveChatToProject, chatMovesOn): {moveId, from}, from being the
+  // project the chat was in before the move ('' for none), where a
+  // refusal puts it back (noteChatProjectRefused).  What that daemon
+  // says meanwhile is from before the newest: a first page of a
+  // project's rows, the answer to an older move of the chat, another
+  // page's move of it and a list of the chats in projects.
   const historyChatMoves = new Map();
   // What this page's moveIds begin with: no other page's are its own.
   const CHAT_MOVE_PREFIX = Math.random().toString(36).slice(2) + ':';
   let chatMoveCount = 0;
-  // Whether the daemon has echoed the moveId of a move of this page's:
-  // one older than the page echoes none (settleChatMove).
-  let daemonEchoesMoves = false;
+  // The machines whose daemon has echoed the moveId of a move of this
+  // page's: one older than the page echoes none (settleChatMove).
+  const daemonsEchoingMoves = new Set();
   // Settings of the active tab's OWN current task (model, worktree /
   // parallel modes, budget, start time, chat / task / parent ids) —
   // what the Task Info line of that task shows (#task-info). Mirrors
@@ -4392,21 +4395,43 @@ window.KissPresence = (function () {
   // project does not override (paintProjectsPage).
   let productConfig = {};
   let productApiKeys = {};
-  // The daemon's projects (its last `projects` event, oldest first)
-  // and the project of every chat that is in one (chat id -> project
-  // id).  A project is a named group of chats whose tasks run with
-  // settings of their own (kiss/agents/sorcar/projects.py).
+  // The same of every registered machine that has sent its settings
+  // (a forwarded configData, noteMachineConfig): {config, apiKeys} by
+  // the machine's name.  A project of that machine stands over them.
+  const machineSettings = new Map();
+  // The registered machines whose settings the Projects page has asked
+  // for, to show a panel of theirs (requestProjectMachineSettings):
+  // each is asked once, until the daemon connection is made anew.
+  const machineSettingsAsked = new Set();
+  // A project is a named group of chats whose tasks run with settings
+  // of their own (kiss/agents/sorcar/projects.py).  It is the
+  // machine's whose daemon holds it, and a chat is in a project of its
+  // own machine only.  projectLists holds the projects of each machine
+  // as its last `projects` event listed them (oldest first): this
+  // daemon's under '', a registered machine's under its name, from
+  // the moment the page asks that machine for them (an empty list
+  // until it answers, requestMachineProjects).
+  // `projects` is all of them in one list, this daemon's first, each
+  // saying whose it is as `machine` (mergeProjectLists).  chatProjects
+  // holds, for each of those machines, the project of every chat the
+  // machine has in one (chat id -> project id), in its daemon's
+  // words: a chat that two machines hold (a history.db copied from
+  // one to the other) is in a project, or in none, on each
+  // (chatProjectOn).
+  const projectLists = new Map([['', []]]);
   let projects = [];
-  const chatProjects = new Map();
-  // Whether the daemon has listed its projects on this page: until its
+  const chatProjects = new Map([['', new Map()]]);
+  // Whether this daemon has listed its projects on this page: until its
   // first `projects` event, no project is not the daemon's word that
   // it has none (paintCachedHistory).
   let projectsKnown = false;
   // Per tab, the project its chat goes into while the daemon has not
   // created that chat yet (the strip's pick on a new chat, or the
   // project row the chat was opened from): sent as `projectId` with
-  // the chat's first task.  The project of a chat that exists is the
-  // daemon's word (chatProjects).  Persisted like tabMachinePicks.
+  // the chat's first task.  The project of a chat that exists is its
+  // daemon's word (chatProjects).  Persisted like tabMachinePicks, and
+  // dropped when the machine the chat is to start on lists the project
+  // no longer (handleProjectsEvent).
   const tabProjectPicks = new Map();
   // Raised by every change of the projects, of the chats in them and of
   // the rows the Chats list holds for an unfolded project: what the
@@ -4650,9 +4675,9 @@ window.KissPresence = (function () {
    * The model the next task of the chat in tab *tabId* runs on: the
    * one the user picked for the chat in the composer's picker
    * (tabModelPicks), while the chat's tasks go to the machine it was
-   * picked for; else, for a chat of this machine, the default model of
-   * the chat's project; else the default model of the machine the
-   * tasks go to (its last `models` reply).
+   * picked for; else the default model of the chat's project, which
+   * is a project of that machine (tabProjectId); else the default
+   * model of the machine the tasks go to (its last `models` reply).
    *
    * @param {string} tabId The tab.
    * @returns {string} The model; '' until the machine has named one.
@@ -4662,8 +4687,7 @@ window.KissPresence = (function () {
     const pick = tabModelPicks.get(tabId);
     if (pick && pick.machine === machine) return pick.model;
     const tab = getTab(tabId);
-    const own =
-      !machine && tab && projectSetting(tabProjectId(tab), 'default_model');
+    const own = tab && projectSetting(tabProjectId(tab), 'default_model');
     if (own) return own;
     const known = machineModels.get(machine);
     return known ? known.selected : '';
@@ -5149,15 +5173,17 @@ window.KissPresence = (function () {
   // chatdefaults-coverage:start
   /**
    * The folder of this machine a tab's chat runs in while the user has
-   * picked none for it: the default folder of the chat's project, else
-   * the Settings sheet's "Default working directory" (configWorkDir).
+   * picked none for it: the default folder of the chat's project when
+   * that is a project of this machine (tabFolderProjectId), else the
+   * Settings sheet's "Default working directory" (configWorkDir).
    *
    * @param {string} tabId The tab.
    * @returns {string} The folder; '' until the daemon has named one.
    */
   function defaultWorkDirForTab(tabId) {
     const tab = getTab(tabId);
-    const own = tab && projectSetting(tabProjectId(tab), 'default_work_dir');
+    const own =
+      tab && projectSetting(tabFolderProjectId(tab), 'default_work_dir');
     if (own) return own;
     return configWorkDir && !isRootDir(configWorkDir) ? configWorkDir : '';
   }
@@ -6298,10 +6324,78 @@ window.KissPresence = (function () {
     ['drive', 'Drive'],
   ]);
 
+  // The files KISS Office opens, by the ending of their names: the
+  // endings of each app.  A click on a file of OFFICE_AUTO opens it
+  // there (officeKindOf).  One of OFFICE_MENU is what an editor or a
+  // preview of this page shows: it opens there when that is asked for
+  // (officeMenuFor).  OFFICE_LEGACY are the binary formats of old,
+  // which the daemon converts first (convertOfficeFile).
+  const OFFICE_AUTO = {
+    doc: 'doc dot docx docm dotx dotm odt rtf'.split(' '),
+    sheet: 'xls xlt xlsx xlsm xltx xltm ods'.split(' '),
+    slides: 'ppt pps pot pptx pptm ppsx ppsm potx potm odp'.split(' '),
+  };
+  const OFFICE_MENU = {
+    doc: 'txt md markdown html htm'.split(' '),
+    sheet: 'csv tsv tab'.split(' '),
+  };
+  const OFFICE_LEGACY = 'doc dot xls xlt ppt pps pot'.split(' ');
+
+  /** The ending of the file name *name*, in lower case: 'docx'. */
+  function nameEnding(name) {
+    const m = /\.([^./\\]+)$/.exec(String(name));
+    return m ? m[1].toLowerCase() : '';
+  }
+
+  /** The app of *table* that has the ending of *name*; '' for none. */
+  function officeAppIn(table, name) {
+    const ending = nameEnding(name);
+    return Object.keys(table).find(app => table[app].includes(ending)) || '';
+  }
+
+  /**
+   * The app of KISS Office that a click on a file opens it in.
+   * @param {string} name The file's name.
+   * @returns {string} 'doc', 'sheet' or 'slides'; '' for a file that
+   *     a click does not open there.
+   */
+  function officeKindOf(name) {
+    return officeAppIn(OFFICE_AUTO, name);
+  }
+
+  /**
+   * The app of KISS Office that opens a file when that is asked for
+   * ("Open in KISS Office"): what a click opens there, and the text
+   * and the tables that this page shows itself.
+   * @param {string} name The file's name.
+   * @returns {string} 'doc', 'sheet' or 'slides'; '' for a file KISS
+   *     Office does not open.
+   */
+  function officeMenuFor(name) {
+    return officeKindOf(name) || officeAppIn(OFFICE_MENU, name);
+  }
+
+  /**
+   * Whether this page has KISS Office: the tiles of its apps are on
+   * it.  A release shows the placeholders of the enterprise version
+   * in their place, and there a file opens as it always did.
+   */
+  function hasOffice() {
+    return !!document.querySelector('.launcher-tile[data-office-app]');
+  }
+
   // The daemon opens one app at a time. Keep each request's intent
-  // (create a file or navigate) and the chat its click came from
-  // until its signed link comes back.
-  const officeAsked = new Map();
+  // (create a file, navigate, or hand something over: `hand`, a
+  // `file` to make a document of or the item of the Drive to `open`)
+  // and the chat its click came from until its signed link comes
+  // back.  The first is the one the daemon is asked for, under the
+  // token its command carries (`request`).  One for a clicked file
+  // says what opens the file where the office does not (`otherwise`).
+  const officeAsked = [];
+  // The address KISS Office was last shown at, which its signed link
+  // has before the fragment ("https://relay/office/"); '' before the
+  // first Office tab.  A link to an item of its Drive begins with it.
+  let officeAddress = '';
 
   /**
    * Start a blank file from an editor tile, or show Drive.
@@ -6325,22 +6419,34 @@ window.KissPresence = (function () {
       switchToTab(tab.id);
       return;
     }
-    if (officeAsked.has(app)) return;
-    officeAsked.set(app, {create, owner: frameLinkHere()});
-    if (officeAsked.size === 1) askForOfficeApp(app);
+    if (officeAsked.some(asked => asked.app === app && !asked.hand)) return;
+    queueOfficeApp({app, create, hand: null, owner: frameLinkHere()});
+  }
+
+  /**
+   * Ask for an app of KISS Office in a tab of its own, behind the ones
+   * that are asked for already.
+   * @param {{app: string, create: boolean, hand: ?Object,
+   *     owner: Object, otherwise: (Function|undefined)}} asked What is
+   *     wanted (officeAsked).
+   */
+  function queueOfficeApp(asked) {
+    officeAsked.push(asked);
+    if (officeAsked.length === 1) askForOfficeApp(asked);
   }
 
   /**
    * Ask the daemon for the link that shows an app of KISS Office to
    * this page's user, in the palette of this page, for the chat its
-   * click came from.
-   * @param {string} app The app: a key of officeAsked.
+   * click came from.  The answer is known by the token of the command
+   * (openOfficeTab).
+   * @param {{app: string, owner: Object}} asked The first of
+   *     officeAsked.
    */
-  function askForOfficeApp(app) {
-    api.officeOpen({
-      app: app,
-      ...frameLinkAsk('officeOpen', officeAsked.get(app).owner),
-    });
+  function askForOfficeApp(asked) {
+    const ask = frameLinkAsk('officeOpen', asked.owner);
+    asked.request = ask.request;
+    api.officeOpen({app: asked.app, ...ask});
   }
 
   /**
@@ -6348,7 +6454,9 @@ window.KissPresence = (function () {
    * the requested Office app in a tab of its own, named after the app,
    * or say why it cannot be opened.  The link is good for one use, so
    * every answer gets a new frame; the frame is another origin's and
-   * talks to the office alone.  Of this page it asks two things: a
+   * talks to the office alone.  A clicked file that an office which
+   * cannot be opened was asked for opens in a tab of this page, as it
+   * did (openPathInOffice).  Of this page it asks two things: a
    * chat with a model of the user's (the AI bridge below) and another
    * app of the office (onOfficeAppMessage); it says the nonce this
    * page adds to its link (`ai`) when it does.  An office of this
@@ -6366,14 +6474,24 @@ window.KissPresence = (function () {
   function openOfficeTab(ev) {
     // @@singularity:office-pass@@
     const owner = frameLinkOwner(ev, 'officeOpen');
-    // A link for a click this page forgot is not the answer its app
-    // waits for now: that press, and the apps behind it, wait on.
-    const asked = owner && officeAsked.get(ev.app);
-    if (owner) {
-      officeAsked.delete(ev.app);
-      const [next] = officeAsked.keys();
-      if (next) askForOfficeApp(next);
-    }
+    // The link answers the first that is asked for when it is for its
+    // app and says its token, or says none (an older daemon's).  A
+    // link for a click this page forgot, or for another one, is not
+    // the answer the first waits for: that press, and the apps behind
+    // it, wait on.
+    const [first] = officeAsked;
+    const answers =
+      owner &&
+      first &&
+      first.app === ev.app &&
+      (!ev.request || ev.request === first.request);
+    const asked = answers ? officeAsked.shift() : null;
+    // The next one is asked for; so is the first again when this link
+    // took its token and was not its answer (a link that says none,
+    // for another app).
+    const [next] = officeAsked;
+    if (next && !frameLinkOwners.has(next.request)) askForOfficeApp(next);
+    const hand = (asked && asked.hand) || {};
     const name = OFFICE_APPS.get(ev.app);
     const own =
       ev.url && new URL(ev.url, location.href).origin === location.origin;
@@ -6390,6 +6508,7 @@ window.KissPresence = (function () {
             ? 'KISS Office must be served from another origin than this page.'
             : ev.error || 'KISS Office could not be opened.'),
       });
+      if (asked && asked.otherwise) asked.otherwise();
       return;
     }
     if (!owner || resultOwnerClosed(owner.tabId)) return;
@@ -6418,9 +6537,16 @@ window.KissPresence = (function () {
       nonce: nonce,
       // What bounds a chat: the daemon's answer to the frame's hello.
       limits: null,
+      // The file its page is to make a document of, once it has said
+      // hello (sendOfficeImport).
+      file: hand.file || null,
     };
+    const link = new URL(ev.url, location.href);
+    officeAddress = link.origin + link.pathname;
     const newFile = asked && asked.create ? '&new=' + ev.app : '';
-    openAppFrame(tab.officeAi, ev.url + newFile + '&ai=' + nonce);
+    // The item of the Drive that the page is to show (followOfficeLink).
+    const item = hand.open ? '&open=' + encodeURIComponent(hand.open) : '';
+    openAppFrame(tab.officeAi, ev.url + newFile + item + '&ai=' + nonce);
     newContentViewEl(tab, 'office-tab-view').appendChild(frame);
     showFrameTab(tab);
   }
@@ -6732,6 +6858,8 @@ window.KissPresence = (function () {
       command.audio = msg.audio;
     }
     if (!error && transport.postLive(command)) return;
+    // A page whose hello is not answered hears nothing from here on.
+    if (op === 'hello') officeImportLost(tab);
     if (op === 'hello' || op === 'cancel') return;
     postToOffice(tab, {
       type: 'error',
@@ -6757,6 +6885,8 @@ window.KissPresence = (function () {
     delete message.bridge;
     delete message.event;
     postToOffice(tab, message);
+    // The frame hears this page from its `ready` on.
+    if (ev.event === 'ready') sendOfficeImport(tab);
   }
 
   /**
@@ -6765,13 +6895,26 @@ window.KissPresence = (function () {
    * Nor does an app that was asked for on that connection get its
    * answer: its tile asks again.  An app that was asked for and still
    * waits in the transport is given up there (transport.js,
-   * _GIVEN_UP_AT_DROP), so it is not sent beside the next one.
+   * _GIVEN_UP_AT_DROP), so it is not sent beside the next one.  Nor is
+   * a file the daemon was converting answered for (convertOfficeFile).
+   * A file that was on its way into an app is named: it does not
+   * arrive.
    */
   function officeAiDown() {
     tabs.forEach(t => {
-      if (t.officeAi) postToOffice(t, {type: 'down'});
+      if (!t.officeAi) return;
+      postToOffice(t, {type: 'down'});
+      officeImportLost(t);
     });
-    officeAsked.clear();
+    officeAsked.forEach(asked => {
+      if (asked.hand && asked.hand.file) {
+        officeFileRefused(asked.hand.file.name, DAEMON_LOST);
+      }
+    });
+    officeAsked.length = 0;
+    Array.from(officeConverting.keys()).forEach(request =>
+      onOfficeConverted({request, error: DAEMON_LOST}),
+    );
   }
 
   /**
@@ -6844,22 +6987,31 @@ window.KissPresence = (function () {
   const googleAsked = [];
 
   /**
-   * Post a message of the sync with Google into the office frame of a
-   * tab.  It arrives only while the frame shows the office.
+   * Post a message of a protocol of KISS Office into the office frame
+   * of a tab.  It arrives only while the frame shows the office.
    * @param {Object} tab An Office tab.
+   * @param {string} protocol The protocol: 'kiss-office-google' or
+   *     'kiss-office-files'.
    * @param {Object} message The message: its op and its fields.
    */
-  function postGoogleToOffice(tab, message) {
+  function postProtocolToOffice(tab, protocol, message) {
     const bridge = tab.officeAi;
     const frameWindow = bridge.frame.contentWindow;
     if (!frameWindow) return;
     frameWindow.postMessage(
-      Object.assign(
-        {protocol: 'kiss-office-google', version: 1, nonce: bridge.nonce},
-        message,
-      ),
+      Object.assign({protocol, version: 1, nonce: bridge.nonce}, message),
       bridge.origin,
     );
+  }
+
+  /**
+   * Post a message of the sync with Google into the office frame of a
+   * tab.
+   * @param {Object} tab An Office tab.
+   * @param {Object} message The message: its op and its fields.
+   */
+  function postGoogleToOffice(tab, message) {
+    postProtocolToOffice(tab, 'kiss-office-google', message);
   }
 
   /**
@@ -6998,6 +7150,324 @@ window.KissPresence = (function () {
       // A note that says nothing is not the daemon's business.
       if (said.length) api.googleSyncNote(note);
     }
+  }
+
+  // ---- The files of KISS Office (protocol "kiss-office-files" 1) ----
+  //
+  // A file that this page has becomes a document of KISS Office, or a
+  // file of its Drive, without a download: the page posts the File
+  // into the frame of an Office tab, whose page stores it as it stores
+  // a file its user picked there.  With `import` the frame makes a
+  // document of the file and shows it (openInOffice); with `put` it
+  // stores files in the folder of the Drive that is under a point of
+  // the frame (dropOnDrive).  The frame answers `imported` and
+  // `stored`, and says itself what became of the files.  It asks one
+  // thing, `convert`: a file in a format of old (.doc, .xls, .ppt) as
+  // its modern one, which the daemon makes (convertOfficeFile), and is
+  // answered `converted`.  A frame is heard under the rule of the AI
+  // bridge.  A file goes into one frame, the one the user opened it
+  // in or dropped it on or the one that asked for it, and to the
+  // origin of that frame's link.
+
+  // The most bytes of a file the daemon converts, and the most it
+  // sends of a file whole (its `_OPEN_BINARY_MAX_BYTES`).
+  const OFFICE_CONVERT_MAX_BYTES = 24 * 1024 * 1024;
+
+  // The types of the files a conversion gives, by their endings.
+  const OFFICE_MODERN_TYPES = {
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  };
+
+  // What is said of a command that could not leave, or whose answer
+  // the connection that dropped took with it.
+  const DAEMON_LOST = 'KISS Sorcar has lost the connection to its daemon.';
+
+  // The conversions the daemon was asked for and has not answered: the
+  // `request` of each -> {resolve, reject} of its promise.
+  const officeConverting = new Map();
+
+  // The messages this page began on the files bridge, counted: each
+  // has its number in its id.
+  let officeFilesSent = 0;
+
+  /**
+   * Post a message of the files bridge into the office frame of a tab.
+   * @param {Object} tab An Office tab.
+   * @param {Object} message The message: its op, its id and its fields.
+   */
+  function postFilesToOffice(tab, message) {
+    postProtocolToOffice(tab, 'kiss-office-files', message);
+  }
+
+  /**
+   * The page of an Office tab has said hello, and so hears this page
+   * (the office's ai.js): hand it the file the tab was opened for
+   * (openInOffice), once.  It makes a document of the file and shows
+   * it, or says there why it does not.
+   * @param {Object} tab An Office tab.
+   */
+  function sendOfficeImport(tab) {
+    const bridge = tab.officeAi;
+    if (!bridge.file) return;
+    postFilesToOffice(tab, {
+      op: 'import',
+      id: 'import-' + ++officeFilesSent,
+      file: bridge.file,
+    });
+    bridge.file = null;
+  }
+
+  /**
+   * The file an Office tab was opened for does not reach its page:
+   * the connection to the daemon dropped before the page's hello was
+   * answered, and a page whose hello is not answered hears nothing.
+   * @param {Object} tab An Office tab.
+   */
+  function officeImportLost(tab) {
+    const bridge = tab.officeAi;
+    if (!bridge.file) return;
+    officeFileRefused(bridge.file.name, DAEMON_LOST);
+    bridge.file = null;
+  }
+
+  /**
+   * A message some window posted to this page: when the frame of an
+   * Office tab asks for a file in a format of old to be converted
+   * (`convert`), have the daemon do it and answer the frame with the
+   * converted file, or with why there is none (`converted`), under
+   * the `id` the frame gave, as it gave it.  What a frame says of the
+   * files this page gave it (`imported`, `stored`) it has told its
+   * user itself.  The frame is heard under the rule of the AI bridge:
+   * it is the frame of an Office tab, shows the office and says the
+   * nonce this page wrote into its link.
+   * @param {MessageEvent} event The message.
+   */
+  function onOfficeFilesMessage(event) {
+    const msg = event.data;
+    if (!msg || msg.protocol !== 'kiss-office-files' || !event.source) return;
+    const tab = tabs.find(
+      t => t.officeAi && t.officeAi.frame.contentWindow === event.source,
+    );
+    if (!tab || msg.version !== 1) return;
+    const bridge = tab.officeAi;
+    if (event.origin !== bridge.origin || msg.nonce !== bridge.nonce) return;
+    if (msg.op !== 'convert') return;
+    const {id} = msg;
+    convertOfficeFile(msg.file).then(
+      file => postFilesToOffice(tab, {op: 'converted', id, ok: true, file}),
+      err =>
+        postFilesToOffice(tab, {
+          op: 'converted',
+          id,
+          ok: false,
+          error: err.message,
+        }),
+    );
+  }
+
+  /**
+   * A file in a format of old (.doc, .xls, .ppt and their templates)
+   * as the modern one, which the daemon makes of it (officeConvert,
+   * kiss/server/office_convert.py).  The command leaves on the
+   * connection that is up or not at all: the daemon answers the
+   * connection that asked.
+   * @param {File} file The file.
+   * @returns {Promise<File>} The converted file, named as the daemon
+   *     names it ("report.docx").  Rejects, with the reason as a
+   *     sentence, for a file that is not converted.
+   */
+  function convertOfficeFile(file) {
+    if (!(file instanceof Blob)) {
+      return Promise.reject(new Error('There is no file to convert.'));
+    }
+    if (file.size > OFFICE_CONVERT_MAX_BYTES) {
+      return Promise.reject(
+        new Error('The file is over 24 MiB, the most that is converted.'),
+      );
+    }
+    return blobToBase64(file).then(data => askOfficeConvert(file.name, data));
+  }
+
+  /**
+   * Send the daemon the officeConvert for the file named *name*, whose
+   * bytes are the base64 text *data*.
+   * @returns {Promise<File>} As convertOfficeFile's.
+   */
+  function askOfficeConvert(name, data) {
+    return new Promise((resolve, reject) => {
+      const request = frameNonce();
+      officeConverting.set(request, {resolve, reject});
+      if (transport.postLive({type: 'officeConvert', request, name, data}))
+        return;
+      onOfficeConverted({request, error: DAEMON_LOST});
+    });
+  }
+
+  /**
+   * The daemon's answer to an officeConvert: the conversion that asked
+   * has its file, or the daemon's reason for none.  An answer that no
+   * conversion awaits any more is dropped.
+   * @param {{request: string, name: (string|undefined),
+   *     data: (string|undefined), error: (string|undefined)}} ev The
+   *     officeConverted event.
+   */
+  function onOfficeConverted(ev) {
+    const asked = officeConverting.get(ev.request);
+    if (!asked) return;
+    officeConverting.delete(ev.request);
+    if (typeof ev.data !== 'string') {
+      asked.reject(new Error(ev.error || 'The file could not be converted.'));
+      return;
+    }
+    const type = OFFICE_MODERN_TYPES[nameEnding(ev.name)];
+    asked.resolve(new window.File([base64Bytes(ev.data)], ev.name, {type}));
+  }
+
+  /**
+   * Tell the user why a file did not open in KISS Office, in a notice
+   * of that file: several files may fail at one moment (the
+   * connection drops), and each is named.  A file that was clicked
+   * then opens in a tab of this page, as it did (openPathInOffice).
+   * @param {string} name The file's name.
+   * @param {string} why The reason, a sentence.
+   * @param {Function} [otherwise] Opens the file in a tab of this
+   *     page.
+   */
+  function officeFileRefused(name, why, otherwise) {
+    showNotification({
+      id: 'office-file-error:' + name,
+      severity: 'error',
+      message: name + ': ' + why,
+    });
+    if (otherwise) otherwise();
+  }
+
+  /**
+   * Open a file in KISS Office: in a new tab of the app that edits its
+   * kind (officeMenuFor), whose page makes a document of the file and
+   * shows it.  A file in a format of old is converted by the daemon
+   * first (convertOfficeFile).  What keeps the file from opening is
+   * said in a notice.
+   * @param {File} file The file.
+   * @param {Function} [otherwise] Opens the file in a tab of this
+   *     page where the office does not open it: a click's
+   *     (openPathInOffice).
+   */
+  function openInOffice(file, otherwise) {
+    const app = officeMenuFor(file.name);
+    if (!app) {
+      officeFileRefused(
+        file.name,
+        'KISS Office does not open this kind of file.',
+        otherwise,
+      );
+      return;
+    }
+    // The chat on screen now: a conversion may end in another.
+    const owner = frameLinkHere();
+    const legacy = OFFICE_LEGACY.includes(nameEnding(file.name));
+    (legacy ? convertOfficeFile(file) : Promise.resolve(file)).then(
+      modern =>
+        queueOfficeApp({
+          app,
+          create: false,
+          hand: {file: modern},
+          owner,
+          otherwise,
+        }),
+      err => officeFileRefused(file.name, err.message, otherwise),
+    );
+  }
+
+  /**
+   * Whether a click on the file named *name* opens it in KISS Office:
+   * this page has the office, and the file is in a format of its apps.
+   * @param {string} name The file's name, or its path.
+   */
+  function clickOpensOffice(name) {
+    return hasOffice() && !!officeKindOf(name);
+  }
+
+  /**
+   * Open a file of a machine in KISS Office (openInOffice): the file
+   * of a row of the Explorer or of a file link of a transcript.  A
+   * click says how the file opens in a tab of this page (*otherwise*):
+   * a file that does not come, is not converted or finds no office
+   * (this machine is signed in to no tunnel server) then opens as it
+   * did before the office, under the notice that says why.  The
+   * Explorer's "Open in KISS Office" asks for the office alone.
+   * @param {Object} item The file, as a 'path' item of a drag
+   *     (pathItem).
+   * @param {Function} [otherwise] Opens the file in a tab of this
+   *     page, for the chat of the click.
+   */
+  function openPathInOffice(item, otherwise) {
+    closeMetaDrawerForContent();
+    wholeMachineFile(item).then(
+      file => openInOffice(file, otherwise),
+      err => officeFileRefused(item.name, err.message, otherwise),
+    );
+  }
+
+  /**
+   * The file of a machine that *item* names, whole.  Its bytes come as
+   * those of a dropped file do (requestDroppedFile), which is good for
+   * 24 MiB; a larger one is fetched another way (largeMachineFile).
+   * @param {Object} item A 'path' item of a drag.
+   * @returns {Promise<File>} Rejects, with the reason, for a file that
+   *     cannot be had.
+   */
+  async function wholeMachineFile(item) {
+    const ev = await requestDroppedFile(item);
+    if (/^File too large/.test(ev.error || '')) return largeMachineFile(item);
+    if (ev.error) throw new Error(ev.error);
+    if (ev.isDirectory) throw new Error('It is a folder.');
+    return repliedFile(ev);
+  }
+
+  /**
+   * A file of a machine that is too large to come as a dropped file
+   * does: one of this daemon's own machine is fetched from its /file/
+   * link, which answers 64 MiB whole (an `openFile` without `download`
+   * names the link, and `noDownload` for a file beyond that).  The
+   * link of a file of another machine is not in this page's reach.
+   * @param {Object} item A 'path' item of a drag.
+   * @returns {Promise<File>} Rejects, with the limit, for a file that
+   *     is too large.
+   */
+  async function largeMachineFile(item) {
+    const ev = item.machine ? {} : await requestDroppedFile(item, false);
+    if (!ev.url || ev.noDownload === true) {
+      throw new Error(
+        'The file is too large to open from here: at most ' +
+          (item.machine ? '24 MiB from another machine.' : '64 MiB.'),
+      );
+    }
+    return fileFromUrl(ev.url, ev.name);
+  }
+
+  /**
+   * Follow a link of KISS Office to an item of its Drive
+   * (`<office>/#open=<id>.<key>`, which a chat sends in place of a
+   * file too large for a message): the Drive opens in a tab of its
+   * own, at that item.  A link that names no item shows the Drive.
+   * @param {string} url The link.
+   */
+  function followOfficeLink(url) {
+    const hash = new URL(url, location.href).hash.slice(1);
+    const item = new window.URLSearchParams(hash).get('open');
+    if (!item) {
+      openOfficeApp('drive');
+      return;
+    }
+    queueOfficeApp({
+      app: 'drive',
+      create: false,
+      hand: {open: item},
+      owner: frameLinkHere(),
+    });
   }
 
   /**
@@ -12812,10 +13282,11 @@ window.KissPresence = (function () {
     // Freeze the folder (and machine) the file belongs to, so the
     // Explorer / Source Control views keep browsing it while this tab
     // is up even once the owner closes, and a save or reload of the
-    // file goes to the machine it came from.
+    // file goes to the machine it came from, in the folder of the
+    // owner's chat there.
     tab.ownerBrowseMachine = machine;
     tab.ownerBrowseWorkDir = machine
-      ? machineDirs(machine).workDir
+      ? machineTabWorkDir(owner, machine)
       : workDirForTab(owner);
     tabs.push(tab);
     renderContentView(tab, ev);
@@ -19448,15 +19919,15 @@ window.KissPresence = (function () {
   }
 
   /**
-   * The active tab's machine may have changed without a pick or a
-   * binding (the global pick moved, or the chat came to show a task --
-   * a history row opened, another surface's submit -- and no longer
-   * follows the global pick): when the drop-down shows another
-   * machine, repaint it and what follows it (the directory drop-down,
-   * the side panels).
+   * The machine of the chat the strip is for (headerMachine) may have
+   * changed without a pick or a binding (the global pick moved, or the
+   * chat came to show a task -- a history row opened, another
+   * surface's submit -- and no longer follows the global pick): when
+   * the drop-down shows another machine, repaint it and what follows
+   * it (the directory drop-down, the side panels).
    */
   function syncChatMachine() {
-    const machine = activeMachine();
+    const machine = headerMachine();
     if (chatMachineSelect.value === machine) return;
     renderChatMachine();
     showMachineWorkDirs(machine);
@@ -19531,7 +20002,9 @@ window.KissPresence = (function () {
   }
 
   /**
-   * Repaint the drop-down for the active tab: this machine first, then
+   * Repaint the drop-down for the chat the strip is for (headerMachine:
+   * the strip stays on screen while a page stands in the chat's place,
+   * and goes on showing that chat's machine): this machine first, then
    * every registered machine, one that does not answer marked so
    * (machineOptionLabel), plus the tab's own machine (tabMachine) when
    * it is not registered any more (the pick is kept, the daemon
@@ -19550,7 +20023,7 @@ window.KissPresence = (function () {
    * change, so a reply that changes nothing must not touch them.
    */
   function renderChatMachine() {
-    const chosen = activeMachine();
+    const chosen = headerMachine();
     const registered = registeredMachines || [];
     const named = chatMachineSelect.options.length > 0;
     const entries = [];
@@ -19582,8 +20055,11 @@ window.KissPresence = (function () {
     if (!named && entries.length)
       window.KissPresence.come(chatMachineSelect.parentNode);
     renderStripSeparator();
-    // The project drop-down beside it is for a chat of this machine.
+    // The project drop-down beside it lists the projects of the
+    // machine shown here, and the New project panel of the Projects
+    // page creates its project on that machine.
     renderChatProject();
+    paintProjectsPage();
     // The welcome screen greets with the machine's brand.
     paintWelcomeBrand();
   }
@@ -19608,6 +20084,7 @@ window.KissPresence = (function () {
         error: m.error ? String(m.error) : '',
       });
     }
+    const reached = JSON.stringify(reachableMachines);
     reachableMachines = rows
       .filter(m => m && !m.local && m.status === 'reachable')
       .map(m => String(m.name));
@@ -19638,6 +20115,9 @@ window.KissPresence = (function () {
     ) {
       requestHistoryFromStart();
     }
+    // A machine that came within reach has projects to list, and one
+    // that went out of reach is listed with what the page holds of it.
+    if (JSON.stringify(reachableMachines) !== reached) refreshMachineProjects();
   }
 
   /**
@@ -19700,11 +20180,11 @@ window.KissPresence = (function () {
     return changed;
   }
 
-  // A change comes from a chat tab: the strip (and so the drop-down)
-  // is hidden while a content tab is shown in the chat's place.
+  // A change is for the chat the strip is for: the chat on screen, or
+  // the one behind a page that stands in its place (chatTargetTabId).
   chatMachineSelect.addEventListener('change', () => {
     const picked = chatMachineSelect.value;
-    const shown = activeMachine();
+    const shown = headerMachine();
     // The pick is the global setting (what a new chat shows on every
     // surface until it is given a machine; the daemon persists and
     // broadcasts it), and a pick of another machine than the chat's
@@ -19718,7 +20198,7 @@ window.KissPresence = (function () {
     // belongs to a machine (a binding the daemon made for a chat that
     // shows no task yet): the pick is then where its next task goes,
     // kept until the submit, the binding standing meanwhile.
-    const tab = getTab(activeTabId);
+    const tab = getTab(chatTargetTabId());
     const own = tabChatMachine(tab);
     if (own !== null && picked !== own) tabMachinePicks.set(tab.id, picked);
     else tabMachinePicks.delete(tab.id);
@@ -22684,14 +23164,17 @@ window.KissPresence = (function () {
   /**
    * The workspace the side views browse: the folder of the chat they
    * browse for (workDirForTab) -- or, for a chat bound to a remote
-   * machine, that machine's working directory (machineDirs; '' until
-   * its reply came).  A content tab whose chat closed browses the
-   * folder frozen when it was opened, else the default folder.
+   * machine, its folder on that machine (machineTabWorkDir: the
+   * machine's working directory, '' until its reply came, unless the
+   * chat's project there has a folder of its own).  A content tab
+   * whose chat closed browses the folder frozen when it was opened,
+   * else the default folder; one of a remote machine browses that
+   * machine's working directory.
    */
   function sidebarWorkDir() {
     const machine = sidebarMachine();
-    if (machine) return machineDirs(machine).workDir;
     const tab = sidebarOwnerTab();
+    if (machine) return machineTabWorkDir(tab.id, machine);
     if (tab && tab.isContentTab) {
       // The owner closed: use the browse folder frozen at open time.
       const frozen = tab.ownerBrowseWorkDir;
@@ -22705,14 +23188,15 @@ window.KissPresence = (function () {
   /**
    * The folder a chat tab's next task runs in, which the side views
    * browse for it: the chat's folder on this machine (workDirForTab),
-   * or for a tab bound to a remote machine that machine's.
+   * or for a tab bound to a remote machine its folder on that machine
+   * (machineTabWorkDir).
    *
    * @param {string} tabId The chat tab.
    * @returns {string} The folder ('' while a machine's is unknown).
    */
   function tabBrowseWorkDir(tabId) {
     const machine = tabMachine(tabId);
-    return machine ? machineDirs(machine).workDir : workDirForTab(tabId);
+    return machine ? machineTabWorkDir(tabId, machine) : workDirForTab(tabId);
   }
 
   /**
@@ -22724,7 +23208,9 @@ window.KissPresence = (function () {
    * this machine, with the folder it froze then (ownerBrowseWorkDir,
    * which the side views browse for it: sidebarWorkDir), else the
    * default folder; a browser page froze none and stands, like a new
-   * chat, for the global pick (tabMachine).
+   * chat, for the global pick (tabMachine).  On a registered machine
+   * the folder is the chat's there (machineTabWorkDir), and the
+   * machine's own for a tab that stands in for its chat.
    *
    * @returns {{machine: string, workDir: string}} The registered
    *     machine's name ('' for this machine) and the folder browsed
@@ -22739,7 +23225,7 @@ window.KissPresence = (function () {
     return {
       machine: machine,
       workDir: machine
-        ? machineDirs(machine).workDir
+        ? machineTabWorkDir(ownerId, machine)
         : frozen || workDirForTab(ownerId),
     };
   }
@@ -22891,6 +23377,56 @@ window.KissPresence = (function () {
     if (!background) closeMetaDrawerForContent();
   }
 
+  /**
+   * What asks the daemon to open the file that a file link of a
+   * transcript names as a content tab (fileContent), at the line the
+   * link names: the request of a click, read off the link at the
+   * click and sent then or later (sendFileLinkOpen).
+   * The file is opened where the check found it: the directory the
+   * span was verified under (data-path-wd).  A link of a tab bound to
+   * a registered machine names a file there (verifyFileLinkCandidates
+   * stamped the machine and the machine's directory): the daemon
+   * forwards the openFile and that machine's daemon answers with the
+   * file's content.  This daemon's own directory would send the
+   * machine a path it has no file at.
+   *
+   * @param {Element} el The link (a span promoteFileLink stamped).
+   * @param {string} tabId The chat tab the file is opened for: the one
+   *     on screen at the click.
+   * @returns {Object} The `openFile` request, without the number of
+   *     its open.
+   */
+  function fileLinkOpen(el, tabId) {
+    const raw = el.dataset.path;
+    const wd = el.getAttribute('data-path-wd');
+    const msg = {
+      type: 'openFile',
+      path: raw,
+      workDir: wd === null ? workDirForTab(tabId) : wd,
+      tabId: tabId,
+    };
+    const machine = el.getAttribute('data-path-machine') || '';
+    if (machine) msg.machine = machine;
+    const match = raw.match(/^(.+):(\d+)$/);
+    if (match) {
+      msg.path = match[1];
+      msg.line = parseInt(match[2], 10);
+    }
+    return msg;
+  }
+
+  /**
+   * Send the request of a clicked file link (fileLinkOpen), numbered
+   * as the open it is now (fileOpenToken).  A chat that has closed
+   * since the click (the office was asked for the file first,
+   * openPathInOffice) opens nothing.
+   * @param {Object} open The request.
+   */
+  function sendFileLinkOpen(open) {
+    if (resultOwnerClosed(open.tabId)) return;
+    api.send({...open, token: fileOpenToken()});
+  }
+
   /** The phone layout's task-info drawer closes so a content tab
    *  opened from it (Explorer, Source Control, Users) is visible; the
    *  docked desktop panel stays. */
@@ -22953,8 +23489,8 @@ window.KissPresence = (function () {
   // (explorerExtraRoots, kept in localStorage) follow it; every row and
   // node remembers the top-level folder it belongs to (`root`), which
   // is the workDir its daemon requests are confined to.  For a chat
-  // bound to a remote machine the tree shows that machine's working
-  // directory alone (explorerMachine; the added folders are this
+  // bound to a remote machine the tree shows the chat's folder on
+  // that machine alone (explorerMachine; the added folders are this
   // machine's) and every request of the tree is stamped with the
   // machine, so the daemon forwards it there.
   let explorerRoot = '';
@@ -24195,9 +24731,22 @@ window.KissPresence = (function () {
     explorerDirs.delete(key);
   }
 
+  /**
+   * A click, or Enter, on the Explorer row *row*: a folder opens or
+   * folds, a file opens in a tab; a document, a spreadsheet or a
+   * presentation in KISS Office where the page has it
+   * (clickOpensOffice), and in a tab of the chat on screen now when
+   * the office does not open it.
+   */
   function onExplorerActivate(row) {
     if (row.classList.contains('is-dir')) toggleExplorerDir(row);
-    else
+    else if (clickOpensOffice(row.dataset.explorerPath)) {
+      const [item] = explorerItemsOf([row]);
+      const tabId = activeTabId;
+      openPathInOffice(item, () =>
+        openWorkspaceFile(item.path, item.workDir, item.machine, false, tabId),
+      );
+    } else
       openWorkspaceFile(
         row.dataset.explorerPath,
         explorerRowRoot(row),
@@ -26405,6 +26954,30 @@ window.KissPresence = (function () {
   // dragdrop-coverage:end
 
   /**
+   * The "Open in KISS Office" item for *rows*, in a list: the files
+   * among them that an app of the office opens (officeMenuFor), each
+   * in a tab of its own.  The list is empty where there is none, and
+   * on a page without the office.
+   */
+  function explorerOfficeItems(rows) {
+    const files = rows.filter(
+      r =>
+        !r.classList.contains('is-dir') &&
+        officeMenuFor(r.dataset.explorerPath),
+    );
+    if (!files.length || !hasOffice()) return [];
+    // Captured now, as the items of "Add to Chat" are.
+    const items = explorerItemsOf(files);
+    return [
+      {
+        id: 'open-in-office',
+        label: 'Open in KISS Office',
+        run: () => items.forEach(item => openPathInOffice(item)),
+      },
+    ];
+  }
+
+  /**
    * The Delete item for *rows*: asks first, since the server has no
    * trash, in the row that has the keyboard (the one the menu was
    * opened on, or the first).  Every row must still be the entry that
@@ -26498,6 +27071,7 @@ window.KissPresence = (function () {
           });
         },
       });
+      items.push(...explorerOfficeItems(files));
       items.push({separator: true});
     }
     if (files.length === 2 && rows.length === 2) {
@@ -26595,6 +27169,7 @@ window.KissPresence = (function () {
         run: () =>
           openWorkspaceFile(path, root || explorerRoot, machine, true, tabId),
       });
+      items.push(...explorerOfficeItems([row]));
     }
     items.push({separator: true});
     if (!isDir) {
@@ -28301,7 +28876,7 @@ window.KissPresence = (function () {
     // The views compare the folder they show with the one to browse
     // (explorerTreeInSync, refreshSourceControl), so a changed folder
     // reloads them and one that did not change -- a chat on another
-    // machine browses that machine's -- is refreshed in place.
+    // machine browses its folder there -- is refreshed in place.
     refreshSidebarDataViews(true);
     // The daemon records every selected directory at the front of
     // recent_work_dirs (record_recent_work_dir: one row per directory,
@@ -28631,8 +29206,10 @@ window.KissPresence = (function () {
    * The daemon's `machineWorkDirs` reply: remember the machine's
    * directories and default budget, and repaint the drop-down (and
    * the Task Info rows of a chat without task settings) when the
-   * active tab runs its tasks there, and the "Default working
-   * directory" of a Settings sheet open for the machine.  The
+   * active tab runs its tasks there, the "Default working
+   * directory" of a Settings sheet open for the machine, and the
+   * Projects page, whose panels of that machine show its folder and
+   * its budget as their defaults (projectDefaults).  The
    * machine's configData tells the same (noteMachineConfig).  The
    * reply to a pick (`set`) that failed is reported like a refused
    * local pick; a failed read is not (the drop-down shows no
@@ -28668,8 +29245,10 @@ window.KissPresence = (function () {
       recent: workDirRows(ev.recentWorkDirs),
       maxBudget: finiteBudget(ev.maxBudget),
     });
-    // The Settings sheet of the machine shows its default folder.
+    // The Settings sheet of the machine shows its default folder, and
+    // the panels of its projects its folder and its budget.
     if (machine === settingsMachine) renderDefaultWorkDirSetting();
+    paintProjectsPage();
     // chatdefaults-coverage:start
     if (activeMachine() === machine) {
       renderChatWorkDir();
@@ -28719,13 +29298,17 @@ window.KissPresence = (function () {
   /**
    * The directory the active chat's next task runs in: the chat's
    * folder on this machine (workDirForTab), or, for a tab bound to a
-   * remote machine, that machine's ('' until its reply came).
+   * remote machine, its folder on that machine (machineTabWorkDir:
+   * the folder of its project there, else the machine's, '' until its
+   * reply came).
    *
    * @param {string} machine The active tab's machine ('' for this one).
    * @returns {string} The directory.
    */
   function chatWorkDir(machine) {
-    return machine ? machineDirs(machine).workDir : workDirForTab(activeTabId);
+    return machine
+      ? machineTabWorkDir(activeTabId, machine)
+      : workDirForTab(activeTabId);
   }
 
   /**
@@ -28773,9 +29356,14 @@ window.KissPresence = (function () {
    * machine (asked from the daemon the first time the machine is
    * shown; machineWorkDirs): a machine directory nobody selected
    * leaves the placeholder selected, with the title still naming it.
-   * For a chat of this machine that is in a project the drop-down is
-   * locked (disabled) on the project's default folder, the one its
-   * tasks run in: that folder is changed in the project's settings.
+   * For a chat that is in a project the drop-down is locked (disabled)
+   * on the project's default folder, the one its tasks run in: that
+   * folder is changed in the project's settings.  A chat of this
+   * machine is locked in any project (tabInProject); a chat of a
+   * remote machine in a project that has a folder of its own
+   * (machineTabWorkDir), which is listed though nobody selected it
+   * there: in any other project it runs in the machine's directory,
+   * which stays the user's to change.
    * As in renderChatMachine, options that already read the same are
    * left alone: the list asks the daemon for the folders as it opens
    * (onWorkDirListOpen).
@@ -28793,9 +29381,14 @@ window.KissPresence = (function () {
       requestMachineWorkDirs(machine);
     }
     const current = chatWorkDir(machine);
-    const locked = !machine && tabInProject(activeTabId);
+    const locked = machine
+      ? !!projectSetting(tabProjectId(getTab(activeTabId)), 'default_work_dir')
+      : tabInProject(activeTabId);
     chatWorkDirSelect.disabled = locked;
     const dirs = chatWorkDirList(machine);
+    if (locked && machine && !dirs.some(p => samePath(p, current))) {
+      dirs.unshift(current);
+    }
     const listed = current ? dirs.find(p => samePath(p, current)) : undefined;
     // What the drop-down lists, each as its value, its text and, for
     // the two entries that are no directory, its id.  Both of those
@@ -28832,7 +29425,8 @@ window.KissPresence = (function () {
     if (locked) {
       button.title =
         'This chat runs in the default working directory of its project' +
-        (current ? ': ' + current : '');
+        (current ? ': ' + current : '') +
+        where;
     } else {
       button.title = current
         ? 'The next task runs in ' + current + where
@@ -29215,18 +29809,64 @@ window.KissPresence = (function () {
 
   // ---- Projects ---------------------------------------------------------
   // A project is a named group of chats whose tasks run with settings
-  // of their own (kiss/agents/sorcar/projects.py).  The daemon lists
-  // the projects (`projects`) and tells which chat is in which
-  // (`chatProjects` of the getProjects reply, then `chatProject`).
+  // of their own (kiss/agents/sorcar/projects.py).  Each daemon lists
+  // its projects (`projects`) and tells which chat is in which
+  // (`chatProjects` of the getProjects reply, then `chatProject`):
+  // this one, and through it every registered machine (the same
+  // events, `forwarded` and naming their `machine`).
 
   /**
    * The project with id *id*.
    *
    * @param {string} id A project's id.
-   * @returns {object|undefined} The project, if the daemon lists it.
+   * @returns {object|undefined} The project, if a daemon lists it.
    */
   function projectById(id) {
     return projects.find(p => p.id === id);
+  }
+
+  /**
+   * Project *id* as a project of *machine*.  A chat is in a project
+   * of its own machine only: what is said of a chat's project (a
+   * daemon's word, a tab's pick) counts where the chat runs, and
+   * names no project of a chat that runs elsewhere.
+   *
+   * @param {string} machine A registered machine's name, '' for this
+   *     daemon's machine.
+   * @param {string} [id] A project's id.
+   * @returns {string} *id* when *machine* lists that project, else ''.
+   */
+  function projectOn(machine, id) {
+    const project = projectById(id);
+    return project && project.machine === machine ? id : '';
+  }
+
+  /**
+   * The project that *machine* has chat *chatId* in: its daemon's
+   * word (chatProjects), while the machine lists that project.  A
+   * chat that two machines hold is in a project, or in none, on each:
+   * what one says of it is about its own copy.
+   *
+   * @param {string} machine A registered machine's name, '' for this
+   *     daemon's machine.
+   * @param {string} [chatId] The chat's id.
+   * @returns {string} The project's id; '' for a chat the machine has
+   *     in no project, and for a machine the page keeps no list of.
+   */
+  function chatProjectOn(machine, chatId) {
+    const chats = chatProjects.get(machine);
+    return chats ? projectOn(machine, chats.get(chatId)) : '';
+  }
+
+  /**
+   * The projects of *machine*, in the order its daemon lists them.
+   *
+   * @param {string} machine A registered machine's name, '' for this
+   *     daemon's machine.
+   * @returns {Array<object>} Its projects.
+   */
+  function projectsOf(machine) {
+    return projects.filter(p => p.machine === machine);
   }
 
   /**
@@ -29245,39 +29885,82 @@ window.KissPresence = (function () {
 
   /**
    * The id of the project *tab*'s chat is in: the daemon's word for a
-   * chat it has created, the tab's own pick for one it has not.
+   * chat it has created, the tab's own pick for one it has not.  It
+   * is a project of the machine the chat's tasks go to (tabMachine):
+   * a pick made for one machine names no project once the chat is to
+   * start on another.
    *
    * @param {object} tab A chat tab.
    * @returns {string} The project's id, '' for no project.
    */
   function tabProjectId(tab) {
-    return (
-      (tab.backendChatId
-        ? chatProjects.get(tab.backendChatId)
-        : tabProjectPicks.get(tab.id)) || ''
-    );
+    const machine = tabMachine(tab.id);
+    return tab.backendChatId
+      ? chatProjectOn(machine, tab.backendChatId)
+      : projectOn(machine, tabProjectPicks.get(tab.id));
   }
 
   /**
-   * Whether the chat of tab *tabId* is in a project: its tasks then
-   * run in the project's default folder (workDirForTab), and the
-   * strip's folder drop-down is locked on it (renderChatWorkDir).
+   * The id of the project whose default folder the chat of *tab* runs
+   * in on this machine: the chat's project (tabProjectId), for a chat
+   * of this machine.  A chat of a registered machine has none: the
+   * default folder of its project is a path of that machine, which
+   * names nothing here; the folder of such a chat is told by
+   * machineTabWorkDir.
+   *
+   * @param {object} tab A chat tab.
+   * @returns {string} The project's id, '' for none.
+   */
+  function tabFolderProjectId(tab) {
+    return tabMachine(tab.id) ? '' : tabProjectId(tab);
+  }
+
+  /**
+   * The folder the tasks of the chat of tab *tabId* run in on
+   * registered machine *machine*: the default folder of the chat's
+   * project, when that is a project of *machine* that has a folder of
+   * its own (the machine's daemon starts the tasks of such a chat
+   * there, whatever folder a submit names), else the machine's own
+   * folder (machineDirs).  It is a path of that machine, never one of
+   * this machine.
    *
    * @param {string} tabId A tab's id.
-   * @returns {boolean} False for no such tab and for a chat in no project.
+   * @param {string} machine The registered machine's name.
+   * @returns {string} The folder; the machine's own for a tab that is
+   *     no chat or is gone, '' while the machine has not sent it.
+   */
+  function machineTabWorkDir(tabId, machine) {
+    const tab = getTab(tabId);
+    const own =
+      tab &&
+      projectSetting(projectOn(machine, tabProjectId(tab)), 'default_work_dir');
+    return own || machineDirs(machine).workDir;
+  }
+
+  /**
+   * Whether the chat of tab *tabId* is a chat of this machine in a
+   * project: its tasks then run in the project's default folder
+   * (workDirForTab), and the strip's folder drop-down is locked on it
+   * (renderChatWorkDir).  Where a chat of a registered machine runs,
+   * in a project or not, is machineTabWorkDir's to say.
+   *
+   * @param {string} tabId A tab's id.
+   * @returns {boolean} False for no such tab, for a chat in no project
+   *     and for a chat of a registered machine.
    */
   function tabInProject(tabId) {
     const tab = getTab(tabId);
-    return !!tab && !!tabProjectId(tab);
+    return !!tab && !!tabFolderProjectId(tab);
   }
 
   /**
-   * The budget the next task of the chat *tabId*, a chat of this
-   * machine, runs under: its project's own when it has one, else the
-   * Settings sheet's.
+   * The budget the next task of the chat *tabId* runs under: its
+   * project's own when it has one, else that of the machine the task
+   * goes to: the Settings sheet's on this machine, a registered
+   * machine's own (its machineWorkDirs reply's maxBudget).
    *
    * @param {string} tabId The chat tab.
-   * @returns {?number} The budget in dollars; null while the daemon
+   * @returns {?number} The budget in dollars; null while the machine
    *     has not sent its settings.
    */
   function nextTaskBudget(tabId) {
@@ -29285,7 +29968,9 @@ window.KissPresence = (function () {
     const own = finiteBudget(
       tab && projectSetting(tabProjectId(tab), 'max_budget'),
     );
-    return own === null ? configMaxBudget : own;
+    if (own !== null) return own;
+    const machine = tabMachine(tabId);
+    return machine ? machineDirs(machine).maxBudget : configMaxBudget;
   }
 
   // projects-coverage:end
@@ -29317,33 +30002,46 @@ window.KissPresence = (function () {
   }
 
   /**
-   * What the project of chat *chatId* says about the "received" clip
-   * of a finished task (playReceiveSound).  The daemon names the chat
-   * in the task's end, so the project has its say whether or not this
-   * page has the tab the task was launched from.
+   * The project of the chat whose task ended with *ev*.  The daemon
+   * names the chat in the task's end, so the project has its say
+   * whether or not this page has the tab the task was launched from;
+   * the chat is one of the machine that tab is bound to
+   * (tabBoundMachine), whose word on it counts (chatProjectOn).
    *
-   * @param {string|undefined} chatId The finished task's chat.
+   * @param {object} ev The end of a task: its `tabId` (none: the tab
+   *     on screen) and its `chatId`.
+   * @returns {string} The project's id, '' for none.
+   */
+  function endedChatProject(ev) {
+    const tabId = ev.tabId !== undefined ? ev.tabId : activeTabId;
+    return chatProjectOn(tabBoundMachine(tabId), ev.chatId);
+  }
+
+  /**
+   * What the project of the chat whose task ended with *ev* says
+   * about the "received" clip of a finished task (playReceiveSound).
+   *
+   * @param {object} ev The end of the task (endedChatProject).
    * @returns {object} The project's "Chat finished", as projectSound.
    */
-  function projectChatSounds(chatId) {
-    return projectSound(chatProjects.get(chatId) || '', 'finish_sound');
+  function projectChatSounds(ev) {
+    return projectSound(endedChatProject(ev), 'finish_sound');
   }
 
   /**
    * The project that has its say on what sounds and what is told for
    * *tab*: the one of the chat the tab stands for.  A sub-agent's tab
    * stands for the chat of the user's task it works for, which waits
-   * with it for the answer to what it asks.  A chat whose tasks go to
-   * a registered machine is in no project of this daemon, whatever
-   * project was picked in the tab before the machine: a task sent
-   * there names none (sendMessage).
+   * with it for the answer to what it asks.  It is a project of the
+   * machine the chat's tasks go to (tabProjectId), whatever project
+   * was picked in the tab before the machine: a task sent there names
+   * no project of another machine (sendMessage).
    *
    * @param {object} tab A chat tab, or a sub-agent's.
    * @returns {string} The project's id, '' for none.
    */
   function tabNoticeProject(tab) {
-    const chat = rootTabOf(tab);
-    return tabMachine(chat.id) ? '' : tabProjectId(chat);
+    return tabProjectId(rootTabOf(tab));
   }
 
   /**
@@ -29364,16 +30062,17 @@ window.KissPresence = (function () {
 
   /**
    * Repaint the top strip's project drop-down for the chat on
-   * screen: "Default" (no project), then every project, the chat's
-   * own one selected.  Hidden while there is no project, and for a chat whose
-   * tasks run on a registered machine (a project's settings are this
-   * daemon's).  As in renderChatMachine, options that already read the
-   * same are left alone.
+   * screen: "Default" (no project), then every project of the machine
+   * the chat's tasks go to (a chat is in a project of its own machine
+   * only), the chat's own one selected.  Hidden while that machine has
+   * no project.  As in renderChatMachine, options that already read
+   * the same are left alone.
    */
   function renderChatProject() {
     const tab = getTab(activeTabId);
-    const shown =
-      projects.length > 0 && !!tab && !tab.isContentTab && !tabMachine(tab.id);
+    const listed =
+      tab && !tab.isContentTab ? projectsOf(tabMachine(tab.id)) : [];
+    const shown = listed.length > 0;
     showStripParts(
       [
         document.getElementById('chat-project-sep'),
@@ -29385,7 +30084,7 @@ window.KissPresence = (function () {
     // @@singularity:chat-project-shared@@
     const current = tabProjectId(tab);
     const entries = [['', 'Default']].concat(
-      projects
+      listed
         // @@singularity:chat-project-takes-chat@@
         .map(p => [p.id, p.name]),
     );
@@ -29411,7 +30110,7 @@ window.KissPresence = (function () {
    */
   function setTabProject(tab, id) {
     if (tab.backendChatId) {
-      moveChatToProject(tab.backendChatId, id);
+      moveChatToProject(tab.backendChatId, id, tabMachine(tab.id));
     } else {
       if (id) tabProjectPicks.set(tab.id, id);
       else tabProjectPicks.delete(tab.id);
@@ -29437,24 +30136,44 @@ window.KissPresence = (function () {
   }
 
   /**
-   * Record that chat *chatId* is in project *id* ('' for none) and
-   * repaint what shows it: the strip's drop-down and the Chats list.
+   * Record that *machine* has chat *chatId* in project *id* ('' for
+   * none) and repaint what shows it: the strip's drop-down and the
+   * Chats list.  Nothing is kept of a machine the page keeps no list
+   * of (one registered no longer, requestMachineProjects).
    *
    * @param {string} chatId The chat.
    * @param {string} id The project's id, '' for none.
+   * @param {string} machine The machine that holds the chat: a
+   *     registered machine's name, '' for this daemon's machine.
    */
-  function noteChatProject(chatId, id) {
-    if ((chatProjects.get(chatId) || '') === id) return;
-    if (id) chatProjects.set(chatId, id);
-    else chatProjects.delete(chatId);
+  function noteChatProject(chatId, id, machine) {
+    const chats = chatProjects.get(machine);
+    if (!chats || (chats.get(chatId) || '') === id) return;
+    if (id) chats.set(chatId, id);
+    else chats.delete(chatId);
     projectsChanged();
+  }
+
+  /**
+   * The machine project *id* is on.
+   *
+   * @param {string} id The project's id.
+   * @returns {string} The registered machine's name; '' for this
+   *     daemon's machine, and for a project the page lists no longer
+   *     (one deleted under a menu or a drag that still names it).
+   */
+  function projectMachine(id) {
+    const project = projectById(id);
+    return project ? project.machine : '';
   }
 
   /**
    * Move chat *chatId* to project *id* ('' takes it out of its
    * project), as the strip's drop-down, a drop in the Chats list and
-   * the chat's menu there ask: the daemon is told (setChatProject) and
-   * the page shows the chat in the project at once, ahead of the
+   * the chat's menu there ask: the daemon is told (setChatProject, for
+   * the chat's machine when that is a registered one, whose projects
+   * are the only ones the chat is offered)
+   * and the page shows the chat in the project at once, ahead of the
    * chatProject that confirms the move on every surface.  The command
    * goes before the requests that showing it sends (the rows of the
    * unfolded projects, projectsChanged), and the daemon answers a
@@ -29464,56 +30183,81 @@ window.KissPresence = (function () {
    * (noteHistoryProjectPage).  Neither is the daemon's answer to an
    * older move of the chat, nor another page's move of it, until the
    * daemon echoes the move's `moveId` (settleChatMove).  A move the
-   * daemon refuses is undone (noteChatProjectRefused).
+   * daemon refuses is undone: the chat goes back to the project it
+   * left, which the move keeps (noteChatProjectRefused).
    *
    * @param {string} chatId The chat.
    * @param {string} id The project's id, '' for none.
+   * @param {string} machine The machine that holds the chat: a
+   *     registered machine's name, '' for this daemon's machine.
    */
-  function moveChatToProject(chatId, id) {
+  function moveChatToProject(chatId, id, machine) {
     const moveId = CHAT_MOVE_PREFIX + ++chatMoveCount;
-    api.setChatProject({chatId, projectId: id, moveId});
-    holdHistoryChatRows(chatId, id);
-    awaitChatMove(chatId, moveId);
-    noteChatProject(chatId, id);
+    api.setChatProject(onMachine({chatId, projectId: id, moveId}, machine));
+    holdHistoryChatRows(chatId, id, machine);
+    awaitChatMove(chatId, moveId, machine);
+    noteChatProject(chatId, id, machine);
   }
 
   /**
-   * Await the daemon's answer to move *moveId* of chat *chatId*, after
-   * the moves of the chat it has not answered yet.
+   * The moves of the chats of *machine* that its daemon has not
+   * answered yet (historyChatMoves).
+   *
+   * @param {string} machine A registered machine's name, '' for this
+   *     daemon's machine.
+   * @returns {Map<string, Array<{moveId: string, from: string}>>} For
+   *     each chat with such a move, its moves, oldest first.
+   */
+  function chatMovesOn(machine) {
+    if (!historyChatMoves.has(machine))
+      historyChatMoves.set(machine, new Map());
+    return historyChatMoves.get(machine);
+  }
+
+  /**
+   * Await the answer of *machine*'s daemon to move *moveId* of chat
+   * *chatId*, after the moves of the chat it has not answered yet.
+   * The move keeps the project the chat leaves by it: where the chat
+   * goes back if the daemon refuses (noteChatProjectRefused).
    *
    * @param {string} chatId The chat.
    * @param {string} moveId The move's `moveId`.
+   * @param {string} machine The machine that holds the chat.
    */
-  function awaitChatMove(chatId, moveId) {
-    const pending = historyChatMoves.get(chatId) || [];
-    pending.push(moveId);
-    historyChatMoves.set(chatId, pending);
+  function awaitChatMove(chatId, moveId, machine) {
+    const moves = chatMovesOn(machine);
+    const pending = moves.get(chatId) || [];
+    pending.push({moveId, from: chatProjectOn(machine, chatId)});
+    moves.set(chatId, pending);
   }
 
   /**
-   * The daemon said where chat *chatId* is now, or refused to move it:
-   * the answer to this page's newest move of it when it echoes that
-   * move's *moveId*.  The daemon answers the moves of a chat in their
-   * order, to every page: while this page's newest move is unanswered,
-   * what it says of the chat is from before it, and the page shows
-   * that move.  The answer to one of the page's moves answers the
-   * older ones too.  A daemon older than the page echoes no `moveId`:
-   * until the daemon has echoed one, an answer that names no move is
-   * the answer to the oldest move awaited; after, it is another's (a
-   * task's move of its chat).
+   * The daemon of *machine* said where its chat *chatId* is now, or
+   * refused to move it: the answer to this page's newest move of it
+   * when it echoes that move's *moveId*.  A daemon answers the moves
+   * of a chat in their order, to every page: while this page's newest
+   * move is unanswered, what it says of the chat is from before it,
+   * and the page shows that move.  The answer to one of the page's
+   * moves answers the older ones too.  A daemon older than the page
+   * echoes no `moveId`: until that daemon has echoed one, an answer
+   * that names no move is the answer to the oldest move awaited;
+   * after, it is another's (a task's move of its chat).
    *
    * @param {string} chatId The chat.
    * @param {*} moveId The `moveId` the daemon echoed, if any.
+   * @param {string} machine The machine that holds the chat.
    * @returns {boolean} Whether a move of the chat is still unanswered.
    */
-  function settleChatMove(chatId, moveId) {
-    const pending = historyChatMoves.get(chatId);
+  function settleChatMove(chatId, moveId, machine) {
+    const moves = chatMovesOn(machine);
+    const pending = moves.get(chatId);
     if (!pending) return false;
-    let answered = pending.indexOf(moveId);
-    if (answered >= 0) daemonEchoesMoves = true;
-    else if (moveId === undefined && !daemonEchoesMoves) answered = 0;
+    let answered = pending.findIndex(move => move.moveId === moveId);
+    if (answered >= 0) daemonsEchoingMoves.add(machine);
+    else if (moveId === undefined && !daemonsEchoingMoves.has(machine))
+      answered = 0;
     pending.splice(0, answered + 1);
-    if (pending.length === 0) historyChatMoves.delete(chatId);
+    if (pending.length === 0) moves.delete(chatId);
     return pending.length > 0;
   }
 
@@ -29522,19 +30266,23 @@ window.KissPresence = (function () {
    * that the transport has yet to send (a setChatProject among
    * *unconfirmed*: made while the daemon was away) goes out on this
    * connection and is answered as usual: the page awaits its answer
-   * still.  The moves that went out on the connection that died get
-   * no answer on this one and are awaited no longer: the list of the
-   * projects, asked for at every reconnect (sendReady), says where
-   * their chats are.
+   * still, with the project its chat left.  The moves that went out
+   * on the connection that died get no answer on this one and are
+   * awaited no longer: the list of the projects, asked for at every
+   * reconnect (sendReady), says where their chats are.
    *
    * @param {Array<Object>} unconfirmed The commands the transport
    *     still owes the daemon (the `daemonStatus` event's).
    */
   function resumeChatMoves(unconfirmed) {
-    historyChatMoves.clear();
-    for (const cmd of unconfirmed) {
-      if (cmd && cmd.type === 'setChatProject') {
-        awaitChatMove(String(cmd.chatId), cmd.moveId);
+    const owed = unconfirmed
+      .filter(cmd => cmd && cmd.type === 'setChatProject')
+      .map(cmd => cmd.moveId);
+    for (const moves of historyChatMoves.values()) {
+      for (const [chatId, pending] of moves) {
+        const unsent = pending.filter(move => owed.includes(move.moveId));
+        if (unsent.length) moves.set(chatId, unsent);
+        else moves.delete(chatId);
       }
     }
   }
@@ -29542,58 +30290,198 @@ window.KissPresence = (function () {
   /**
    * The daemon refused to move chat *chatId* (an `error` that names
    * the move, commands.py refusal_event): the project is gone, or the
-   * chat or the project is not the user's to change.  A notification
-   * says why, and the projects and the chats in them are asked for
-   * again: the reply lists the chat where it is (handleProjectsEvent).
+   * chat or the project is not the user's to change.  The chat goes
+   * back to the project it was in before the moves the daemon has not
+   * agreed to, which the oldest move awaited keeps (awaitChatMove);
+   * while a later move of the chat is awaited the chat stays where
+   * that move shows it, and that move is the one that left the
+   * project.  A notification says why, and the projects and the chats
+   * in them are asked for again, of the machine that refused: its
+   * reply, when it can be asked, lists the chat where it is
+   * (handleProjectsEvent).
    *
    * @param {string} chatId The chat.
    * @param {*} moveId The `moveId` of the move refused, if the daemon echoed one.
    * @param {string} text The daemon's reason.
+   * @param {string} machine The registered machine that refused; ''
+   *     when this daemon did.
    */
-  function noteChatProjectRefused(chatId, moveId, text) {
-    settleChatMove(chatId, moveId);
+  function noteChatProjectRefused(chatId, moveId, text, machine) {
+    const moves = chatMovesOn(machine);
+    const [oldest] = moves.get(chatId) || [];
+    if (settleChatMove(chatId, moveId, machine)) {
+      moves.get(chatId)[0].from = oldest.from;
+    } else if (oldest) {
+      noteChatProject(chatId, oldest.from, machine);
+    }
     showNotification({
       id: 'chat-project-refused',
       severity: 'error',
       message: 'The chat was not moved: ' + text,
     });
-    api.getProjects();
+    api.getProjects(onMachine({}, machine));
   }
 
   /**
-   * The daemon's `projects` event: its list of projects and, in the
-   * reply to getProjects, the project of every chat that is in one.  A
-   * broadcast (after a save, a pin or a delete) carries the list
-   * alone: the chats and the pending picks of a project that is gone
-   * are dropped here.  The daemon answers a page in order: a move it
-   * has not answered yet (historyChatMoves) was sent after the list
-   * was asked for, and its chat stays where the page moved it until
-   * the move's own answer.
+   * Make `projects` anew from the lists of the machines
+   * (projectLists): this daemon's projects, then each registered
+   * machine's, every one saying whose it is as `machine`
+   * (handleProjectsEvent).  They are the lists' own objects: the
+   * projects of a machine that sent no new list are the ones the
+   * page had, which is how the Projects page tells that nothing was
+   * said of them (projects.js update).  An id two machines list (a
+   * history.db copied from one to the other) is the project of the
+   * machine listed first: this daemon's.  A chat is in no project
+   * that its machine lists no longer (chatProjectOn).
+   */
+  function mergeProjectLists() {
+    const merged = new Map();
+    for (const list of projectLists.values()) {
+      for (const project of list) {
+        if (!merged.has(project.id)) merged.set(project.id, project);
+      }
+    }
+    projects = Array.from(merged.values());
+  }
+
+  /**
+   * What the page holds of the projects of *machine*, as a text: its
+   * list and the chats in its projects.  A registered machine is
+   * asked for them at every refresh of the Chats list, and an answer
+   * that leaves this as it was changed nothing (handleProjectsEvent).
    *
-   * @param {{projects: Array<object>, chatProjects?: object}} ev The event.
+   * @param {string} machine A registered machine's name.
+   * @returns {string} The text.
+   */
+  function machineProjectsStamp(machine) {
+    return JSON.stringify([
+      projectLists.get(machine),
+      Array.from(chatProjects.get(machine)).sort(),
+    ]);
+  }
+
+  /**
+   * The registered machines the Chats list is of, as the first page
+   * of the list names them: each is asked for its projects and the
+   * chats in them, which come as its `projects` event
+   * (handleProjectsEvent), so that every refresh of the list brings
+   * what changed on a machine since.  What the page holds of a
+   * machine that is registered no longer is forgotten, and so is
+   * what that machine answers from then on: the page keeps a list,
+   * empty until the first answer, of the machines named here alone.
+   *
+   * @param {Array<string>} [machines] The registered machines' names,
+   *     as the `history` reply lists them; a daemon that knows no
+   *     registry lists none.
+   */
+  function requestMachineProjects(machines) {
+    const names = Array.isArray(machines) ? machines : [];
+    const gone = Array.from(projectLists.keys()).filter(
+      machine => machine && !names.includes(machine),
+    );
+    gone.forEach(machine => {
+      projectLists.delete(machine);
+      chatProjects.delete(machine);
+    });
+    if (gone.length) {
+      mergeProjectLists();
+      projectsChanged();
+    }
+    for (const machine of names) {
+      if (!projectLists.has(machine)) {
+        projectLists.set(machine, []);
+        chatProjects.set(machine, new Map());
+      }
+      api.getProjects({machine});
+    }
+  }
+
+  /**
+   * Ask the registered machines for their projects where the Chats
+   * list is not about to (the reply to its first page asks them,
+   * requestMachineProjects).  A list that is shut asks for no page,
+   * and the Projects page and the strip's drop-down show the
+   * machines' projects all the same: so they are asked for here at
+   * task news (this daemon tells it after every change it made on a
+   * machine: a project saved, pinned or deleted, a chat moved), when
+   * the connection is back and when a machine comes within reach.
+   * Nothing is asked before the registry is known.
+   */
+  function refreshMachineProjects() {
+    if (registeredMachines && !historyPageOneInFlight()) {
+      requestMachineProjects(registeredMachines);
+    }
+  }
+
+  /**
+   * A daemon's `projects` event: its list of projects and, in the
+   * reply to getProjects, the project of every chat that is in one.
+   * It is this daemon's, or a registered machine's that this daemon
+   * asked for the page (`machine`): the list replaces that machine's
+   * alone, each project saying whose it is from here on, and so do
+   * the chats, which are that machine's word on its own chats
+   * (chatProjects): what another machine says of a chat of the same
+   * id stands.  A machine that could not be asked answers with an
+   * `error` and no list: what the page holds of it stands.  The
+   * answer of a machine the page keeps no list of
+   * (requestMachineProjects: it was asked while it was registered) is
+   * not taken.  A broadcast (after a save, a pin or a delete) carries
+   * the list alone: a chat of a project that is gone is in none from
+   * here on (chatProjectOn), and the pick of a new chat that is to
+   * start on this machine is dropped with its project, which no
+   * other machine's list is asked about: a pick made among the
+   * projects of a machine that has yet to answer stands.  A daemon
+   * answers a page in order: a move it has not answered yet
+   * (chatMovesOn) was sent after the list was asked for, and its
+   * chat stays where the page moved it until the move's own answer.
+   * A machine's answer that changes nothing repaints nothing
+   * (machineProjectsStamp) and leaves the page the list it had: its
+   * projects are no new listing to the Projects page
+   * (mergeProjectLists).
+   *
+   * @param {{projects?: Array<object>, chatProjects?: object,
+   *     machine?: string, error?: string}} ev The event.
    */
   function handleProjectsEvent(ev) {
-    projects = ev.projects;
-    projectsKnown = true;
+    const machine = ev.machine || '';
+    if (ev.error || !projectLists.has(machine)) return;
+    const held = machineProjectsStamp(machine);
+    const had = projectLists.get(machine);
+    projectLists.set(
+      machine,
+      ev.projects.map(project => Object.assign({}, project, {machine})),
+    );
+    mergeProjectLists();
+    for (const [tabId, id] of tabProjectPicks) {
+      if (tabMachine(tabId) === machine && !projectById(id)) {
+        tabProjectPicks.delete(tabId);
+      }
+    }
     if (ev.chatProjects) {
-      const moved = Array.from(historyChatMoves.keys(), chatId => [
+      const chats = chatProjects.get(machine);
+      const moved = Array.from(chatMovesOn(machine).keys(), chatId => [
         chatId,
-        chatProjects.get(chatId),
+        chats.get(chatId),
       ]);
-      chatProjects.clear();
+      chats.clear();
       for (const chatId of Object.keys(ev.chatProjects)) {
-        chatProjects.set(chatId, ev.chatProjects[chatId]);
+        chats.set(chatId, ev.chatProjects[chatId]);
       }
       for (const [chatId, id] of moved) {
-        if (id) chatProjects.set(chatId, id);
-        else chatProjects.delete(chatId);
+        if (id) chats.set(chatId, id);
+        else chats.delete(chatId);
       }
     }
-    for (const picks of [chatProjects, tabProjectPicks]) {
-      for (const [key, id] of picks) {
-        if (!projectById(id)) picks.delete(key);
+    if (machine) {
+      if (machineProjectsStamp(machine) !== held) {
+        projectsChanged();
+      } else {
+        projectLists.set(machine, had);
+        mergeProjectLists();
       }
+      return;
     }
+    projectsKnown = true;
     projectsChanged();
     // The top strip's line waited for this list if the folder was
     // told first (revealWorkDir).
@@ -29656,10 +30544,16 @@ window.KissPresence = (function () {
       tab.ownerBrowseMachine = workspace.machine;
       tab.ownerBrowseWorkDir = workspace.workDir;
       tabs.push(tab);
+      // The page shows the settings of every machine it has a panel
+      // of as they are now: each is asked for its own again
+      // (requestMachineSettings).
+      machineSettingsAsked.clear();
       tab.projectsView = window.ProjectsView.create(
         newContentViewEl(tab, 'projects-tab-view'),
         {
           api: api,
+          machine: headerMachine,
+          machineLabel: projectMachineLabel,
           wirePickField: wirePickField,
           dressSecretInput: dressSecretInput,
           sounds: chatSoundLists(),
@@ -29688,26 +30582,108 @@ window.KissPresence = (function () {
   }
 
   /**
-   * Repaint the Projects page, if its tab is open: the daemon's
-   * projects over this daemon's settings and key values, with this
-   * browser's choices for the chat sounds and the notices of the
-   * chats (browserChatChoices) standing in for the settings the
-   * daemon does not hold.
+   * The machine the top strip's drop-down shows: the one the tasks of
+   * the chat the strip is for go to, which is the chat on screen or,
+   * while a page such as the Projects page has taken its place, the
+   * chat a swipe back returns to (chatTargetTabId).  A new project is
+   * created on that machine.
+   *
+   * @returns {string} The registered machine's name, '' for this
+   *     daemon's machine.
+   */
+  function headerMachine() {
+    return tabMachine(chatTargetTabId());
+  }
+
+  /**
+   * What the Projects page calls the machine a project is on: a
+   * registered machine's label, and this daemon's own name where the
+   * drop-down has other machines to tell it from.  A page with no
+   * registered machine names none: its projects are all this
+   * machine's.
+   *
+   * @param {string} machine A registered machine's name, '' for this
+   *     daemon's machine.
+   * @returns {string} The name to show, '' for none.
+   */
+  function projectMachineLabel(machine) {
+    if (machine) return machineLabel(machine);
+    if (!registeredMachines || !registeredMachines.length) return '';
+    return localMachineName || 'this machine';
+  }
+
+  /**
+   * What the panel of a project of *machine* shows for every setting
+   * its project does not override: that machine's settings and key
+   * values, with this browser's choices for the chat sounds and the
+   * notices of the chats (browserChatChoices) standing in for the
+   * settings no daemon holds, and the folder and the model of that
+   * machine's Settings sheet by the names a project stores its own
+   * under.  The folder and the budget of a registered machine are
+   * the ones it told last, in its settings or since (machineDirs).
+   *
+   * @param {string} machine A registered machine's name, '' for this
+   *     daemon's machine.
+   * @returns {?{config: object, apiKeys: object}} The settings; null
+   *     for a registered machine that has sent none yet.
+   */
+  function projectDefaults(machine) {
+    const own = machine
+      ? machineSettings.get(machine)
+      : {config: productConfig, apiKeys: productApiKeys};
+    if (!own) return null;
+    const models = machineModels.get(machine);
+    const config = Object.assign({}, own.config, browserChatChoices(), {
+      default_work_dir: configWorkDir,
+      default_model: models ? models.selected : '',
+    });
+    if (machine) {
+      const {workDir, maxBudget} = machineDirs(machine);
+      config.default_work_dir = workDir;
+      config.max_budget = maxBudget === null ? undefined : maxBudget;
+    }
+    return {config: config, apiKeys: own.apiKeys};
+  }
+
+  /**
+   * Ask registered machine *machine* for its settings, which the
+   * panels of its projects show as their defaults (projectDefaults),
+   * and for its models when it has listed none: once for every
+   * opening of the Projects page and every connection (an outage
+   * swallows the answer).  They come as the machine's configData and
+   * `models` (noteMachineConfig, noteMachineModels), which repaint the
+   * page.
+   *
+   * @param {string} machine The registered machine's name.
+   */
+  function requestMachineSettings(machine) {
+    if (machineSettingsAsked.has(machine)) return;
+    machineSettingsAsked.add(machine);
+    api.getConfig({machine: machine});
+    if (!machineModels.has(machine)) api.getModels({machine: machine});
+  }
+
+  /**
+   * Repaint the Projects page, if its tab is open: the projects of
+   * every machine, each over the settings and key values of its own
+   * machine (projectDefaults).  The machines the page has a panel of
+   * are those of the projects and the one a new project is created on
+   * (headerMachine); a registered one is asked for its settings
+   * (requestMachineSettings), and its panels show blank defaults until
+   * they come.
    */
   function paintProjectsPage() {
     const tab = projectsTab();
     if (!tab) return;
-    tab.projectsView.update({
-      projects: projects,
-      config: Object.assign({}, productConfig, browserChatChoices(), {
-        // The folder and the model of the Settings sheet, by the
-        // names a project stores its own under: a panel shows them
-        // for a project that has none of its own.
-        default_work_dir: configWorkDir,
-        default_model: machineModels.get('').selected,
-      }),
-      apiKeys: productApiKeys,
-    });
+    const settings = new Map();
+    const machines = new Set(projects.map(p => p.machine));
+    machines.add('').add(headerMachine());
+    for (const machine of machines) {
+      if (machine) requestMachineSettings(machine);
+      const defaults = projectDefaults(machine);
+      if (defaults) settings.set(machine, defaults);
+    }
+    tab.projectsView.update({projects: projects, settings: settings});
     reclaimModelDD();
     reclaimFolderPicker();
   }
@@ -29726,14 +30702,14 @@ window.KissPresence = (function () {
   /**
    * A new chat in project *id* on screen: the chat the user is on when
    * it is still new, else the one "+" opens (openNewChat).  It is a
-   * chat of this machine, whose projects these are, whatever machine
-   * the strip's drop-down showed, and starts in the project's default
+   * chat of the machine the project is on, whatever machine the
+   * strip's drop-down showed, and starts in the project's default
    * working directory.
    *
    * @param {string} id The project's id.
    */
   function openNewChatInProject(id) {
-    openNewChat('');
+    openNewChat(projectById(id).machine);
     setTabProject(getTab(activeTabId), id);
   }
 
@@ -29748,8 +30724,8 @@ window.KissPresence = (function () {
 
   /**
    * A pick in the top strip's project drop-down.  It comes from a
-   * chat tab: the strip is hidden while a content tab is shown in the
-   * chat's place.
+   * chat tab: the drop-down is hidden while a content tab is shown in
+   * the chat's place (renderChatProject).
    */
   function onChatProjectChange() {
     setTabProject(getTab(activeTabId), chatProjectSelect.value);
@@ -32046,8 +33022,8 @@ window.KissPresence = (function () {
    * transcript), so the rows need no machine stamp of their own.  A
    * task without settings
    * describes the tab's NEXT task instead (nextTaskDefaults): the
-   * machine it goes to, that machine's working directory and its
-   * configured default budget — this daemon's, or the picked
+   * machine it goes to, the folder it runs in there and the budget
+   * it gets — its project's, else this daemon's or the picked
    * machine's as its machineWorkDirs reply told them — and shows '—'
    * for the rest.  The progress block's poll target follows the same
    * tab (setMetaInfoTarget), keeping the rows and the task update on
@@ -32204,11 +33180,10 @@ window.KissPresence = (function () {
    * Task Info rows describe while the tab's task has no settings (a
    * new chat; a task whose task_settings have not arrived yet): the
    * machine it goes to (tabMachine: an unsent pick, else the daemon's
-   * binding, else the global pick), that machine's working directory
+   * binding, else the global pick), the chat's folder there
    * (tabBrowseWorkDir; '' while a registered machine's is unknown)
-   * and the budget it gets there (nextTaskBudget for this machine: the
-   * chat's project's, else the configured default; the machine's
-   * machineWorkDirs reply's maxBudget otherwise; null until known).
+   * and the budget it gets there (nextTaskBudget: the chat's
+   * project's, else the machine's default; null until known).
    * The top strip's drop-downs and
    * the Explorer follow the same machine and directory, so the panel
    * never contradicts them.
@@ -32217,13 +33192,10 @@ window.KissPresence = (function () {
    * @returns {{machine: string, workDir: string, maxBudget: ?number}}
    */
   function nextTaskDefaults(tabId) {
-    const machine = tabMachine(tabId);
     return {
-      machine: machine,
+      machine: tabMachine(tabId),
       workDir: tabBrowseWorkDir(tabId),
-      maxBudget: machine
-        ? machineDirs(machine).maxBudget
-        : nextTaskBudget(tabId),
+      maxBudget: nextTaskBudget(tabId),
     };
   }
 
@@ -35276,7 +36248,8 @@ window.KissPresence = (function () {
    * directory the tab's task ran in there (recorded from the task's
    * header while the tab was bound to it; the machine's working
    * directory may have moved since, for later tasks), else the
-   * machine's working directory, or none before it is known, which
+   * chat's folder there (machineTabWorkDir: its project's, else the
+   * machine's working directory), or none before it is known, which
    * its daemon takes as its own working directory.  A directory of
    * this daemon (`/Users/me/kiss` on a laptop) names nothing there:
    * every relative link of a bound tab stayed inert, or opened to
@@ -35300,7 +36273,7 @@ window.KissPresence = (function () {
       if (tab && tab.workDir && tab.workDirMachine === machine) {
         return tab.workDir;
       }
-      return machineDirs(machine).workDir || '';
+      return machineTabWorkDir(owner, machine) || '';
     }
     const settings =
       owner === activeTabId ? currentTaskSettings : tab && tab.taskSettings;
@@ -43738,8 +44711,7 @@ window.KissPresence = (function () {
    */
   function notifyChatEnded(ev, what) {
     const tab = getTab(ev.tabId !== undefined ? ev.tabId : activeTabId);
-    if (tab)
-      notifyOfChat(tab, chatProjects.get(ev.chatId) || '', what, '', ev.endTs);
+    if (tab) notifyOfChat(tab, endedChatProject(ev), what, '', ev.endTs);
   }
 
   // What a project's panel (media/projects.js) is given of the above:
@@ -44355,6 +45327,7 @@ window.KissPresence = (function () {
           // The next connection asks for the pending reports again.
           forgetReportRequests();
           machineWorkDirsAsked.clear();
+          machineSettingsAsked.clear();
           forgetClaudeUsageAsks();
           stopSidebarRefreshSpins();
           releaseSidebarFormSaves();
@@ -44604,6 +45577,7 @@ window.KissPresence = (function () {
           reissueFileLinkChecks();
           relistFolderPicker();
           refreshHistory(false);
+          refreshMachineProjects();
           if (cameUp) requestSidebarPanels(false);
           // @@singularity:users-request@@
           // @@singularity:drive-home-request@@
@@ -45118,11 +46092,15 @@ window.KissPresence = (function () {
         handleProjectsEvent(ev);
         break;
       // @@singularity:shares-events@@
-      case 'chatProject':
-        if (!settleChatMove(String(ev.chatId), ev.moveId)) {
-          noteChatProject(String(ev.chatId), String(ev.projectId));
+      case 'chatProject': {
+        // A registered machine's word on a chat of its own names the
+        // machine (this daemon relays it); this daemon's names none.
+        const machine = ev.machine || '';
+        if (!settleChatMove(String(ev.chatId), ev.moveId, machine)) {
+          noteChatProject(String(ev.chatId), String(ev.projectId), machine);
         }
         break;
+      }
       // The daemon's answer to a save sent by the Projects page.
       case 'projectSaved':
         if (projectsTab()) projectsTab().projectsView.onSaved(ev);
@@ -45288,6 +46266,9 @@ window.KissPresence = (function () {
         break;
       case 'officeAiReply':
         onOfficeAiReply(ev);
+        break;
+      case 'officeConverted':
+        onOfficeConverted(ev);
         break;
       case 'signin':
         // The brand's sign-in hook says the user is not logged in.
@@ -45488,9 +46469,12 @@ window.KissPresence = (function () {
         // The rows of one project's chats, asked for its unfolded panel:
         // not a page of the list's own stream.  An answer to a request
         // of an earlier view (another WORKDIR filter) is not this
-        // view's, which asked for its own rows (requestHistory).
+        // view's, which asked for its own rows (requestHistory).  A
+        // registered machine that could not be asked for its project's
+        // rows is answered for with none and an `error`: the panel
+        // keeps the rows it has.
         if (ev.project) {
-          if ((ev.generation || 0) >= historyProjectViewStart()) {
+          if (!ev.error && (ev.generation || 0) >= historyProjectViewStart()) {
             noteHistoryProjectPage(
               String(ev.project),
               ev.sessions || [],
@@ -45519,6 +46503,9 @@ window.KissPresence = (function () {
         const pageOne = !!sessions && offset === 0;
         if (pageOne && (ev.generation || 0) === historyGeneration) {
           rememberHistoryPage(sessions, ev.machineLabels || {});
+          // The projects of the registered machines are as fresh as
+          // the list: each machine is asked for its own.
+          requestMachineProjects(ev.machines);
         }
         // A stale reply (an older generation, dropped by renderHistory)
         // must not rebuild the filters either: its date range is the
@@ -45780,7 +46767,12 @@ window.KissPresence = (function () {
         // which the list showed before the daemon answered: the chat
         // goes back, and a notification says why, in the banner's stead.
         if (ev.code === 'chat_project_refused') {
-          noteChatProjectRefused(String(ev.chatId), ev.moveId, ev.text);
+          noteChatProjectRefused(
+            String(ev.chatId),
+            ev.moveId,
+            ev.text,
+            ev.machine || '',
+          );
           break;
         }
         // A remote chat the daemon could not fetch (the machine is
@@ -46087,6 +47079,7 @@ window.KissPresence = (function () {
       }
       case 'tasks_updated':
         refreshHistory();
+        refreshMachineProjects();
         requestInputHistory();
         // A suggestion the task asked for leaves the Recommendations
         // card now.
@@ -46622,7 +47615,7 @@ window.KissPresence = (function () {
         // end that sounds is told too (notifyChatEnded), as the tab
         // shows it: a task that says it did not succeed has failed.
         if (isUsersTaskEnd(ev)) {
-          const ofProject = projectChatSounds(ev.chatId);
+          const ofProject = projectChatSounds(ev);
           playReceiveSound(ofProject);
           buzzPhone(FINISH_SOUND_KEY, ofProject);
           notifyChatEnded(ev, ev.success === false ? 'failed' : 'finished');
@@ -48988,9 +49981,9 @@ window.KissPresence = (function () {
       closeSettingsPanel();
     }
     // The machine and folder the top strip's drop-down shows for the
-    // tab: a tab picked onto a registered machine commits that
-    // machine's folder (the daemon forwards the command there), any
-    // other this daemon's.
+    // tab: a tab picked onto a registered machine commits its folder
+    // on that machine (the daemon forwards the command there), any
+    // other its folder on this daemon.
     api.autocommitAction(
       onMachine(
         {tabId: commitTabId, workDir: tabBrowseWorkDir(commitTabId)},
@@ -50638,35 +51631,19 @@ window.KissPresence = (function () {
     // stamped) opens the file.  Only those: the folder picker's rows
     // (its "Recently opened" section included) carry their
     // folder in data-path too, and have click handlers of their own.
+    // A document, a spreadsheet or a presentation opens in KISS Office
+    // where the page has it (clickOpensOffice), and as any other file
+    // does when the office does not open it.  What that open asks for
+    // is read off the link at the click: while the office is asked,
+    // the link may lose its file (the worktree of its task is
+    // discarded) and the user may turn to another chat.
     document.addEventListener('click', e => {
       const el = e.target.closest('.kiss-filelink[data-path]');
-      if (el && el.dataset.path) {
-        const raw = el.dataset.path;
-        // The file is opened where the check found it: the directory
-        // the span was verified under (data-path-wd).  A link of a tab
-        // bound to a registered machine names a file there
-        // (verifyFileLinkCandidates stamped the machine and the
-        // machine's directory): the daemon forwards the openFile and
-        // that machine's daemon answers with the file's content.
-        // This daemon's own directory would send the machine a path
-        // it has no file at.
-        const wd = el.getAttribute('data-path-wd');
-        const msg = {
-          type: 'openFile',
-          path: raw,
-          workDir: wd === null ? workDirForTab(activeTabId) : wd,
-          tabId: activeTabId,
-          token: fileOpenToken(),
-        };
-        const machine = el.getAttribute('data-path-machine') || '';
-        if (machine) msg.machine = machine;
-        const match = raw.match(/^(.+):(\d+)$/);
-        if (match) {
-          msg.path = match[1];
-          msg.line = parseInt(match[2], 10);
-        }
-        api.send(msg);
-      }
+      if (!el || !el.dataset.path) return;
+      const open = fileLinkOpen(el, activeTabId);
+      if (clickOpensOffice(_stripLineSuffix(el.dataset.path)))
+        openPathInOffice(dragItemsOf(el)[0], () => sendFileLinkOpen(open));
+      else sendFileLinkOpen(open);
     });
 
     // A web link of the chat (a markdown link of a result, a URL in
@@ -50684,12 +51661,21 @@ window.KissPresence = (function () {
       const url = a.href;
       if (!/^https?:\/\//i.test(url)) return;
       e.preventDefault();
-      openWebLink(url);
+      // A link of KISS Office to an item of its Drive opens in a tab
+      // of this page, where the office knows the user.
+      if (officeAddress && url.startsWith(officeAddress + '#open='))
+        followOfficeLink(url);
+      else openWebLink(url);
     });
 
     inp.addEventListener('paste', e => {
       const items = (e.clipboardData || {}).items;
       if (!items) return;
+      // Copied text that comes with a picture of itself (the cells of
+      // a spreadsheet, a paragraph of a word processor) is the
+      // browser's to paste, as text (media/dragDrop.js).
+      const drag = window.KissDrag;
+      if (drag && drag.pasteChoice(e.clipboardData) === 'text') return;
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
         if (item.kind !== 'file') continue;
@@ -50713,6 +51699,7 @@ window.KissPresence = (function () {
     window.addEventListener('message', onOfficeAiMessage);
     window.addEventListener('message', onOfficeAppMessage);
     window.addEventListener('message', onOfficeGoogleMessage);
+    window.addEventListener('message', onOfficeFilesMessage);
     window.addEventListener('message', onConnectMessage);
     window.addEventListener('message', event => {
       // Daemon frames are re-dispatched by transport.js as synthetic
@@ -51216,11 +52203,14 @@ window.KissPresence = (function () {
    * `openFile` with `download`, as a file's Download button sends).
    *
    * @param {Object} item A 'path' item of a drag (media/dragDrop.js).
+   * @param {boolean} [download] False to ask without `download`: the
+   *     reply then names the /file/ link of a file that is too large
+   *     to come whole (largeMachineFile).
    * @returns {Promise<Object>} The daemon's `fileContent` reply; one
    *     that carries an `error` of the page's own when none came within
    *     DROPPED_FILE_TIMEOUT_MS or the connection dropped.
    */
-  function requestDroppedFile(item) {
+  function requestDroppedFile(item, download = true) {
     return new Promise(resolve => {
       const token = 'drop-' + ++droppedFileSeq;
       const late = {token, error: 'the daemon did not answer'};
@@ -51235,7 +52225,7 @@ window.KissPresence = (function () {
             workDir: item.workDir || '',
             tabId: item.tabId || chatTargetTabId(),
             token,
-            download: true,
+            download,
           },
           item.machine || '',
         ),
@@ -51417,6 +52407,20 @@ window.KissPresence = (function () {
   }
 
   /**
+   * The file that the daemon's `fileContent` reply *ev* holds
+   * (requestDroppedFile).
+   */
+  function repliedFile(ev) {
+    // The daemon names a type for every file, `application/octet-stream`
+    // where the name says none: the page's own reading of the name
+    // decides then (attachMimeOf).
+    const type = ev.mime === 'application/octet-stream' ? '' : ev.mime || '';
+    const bytes =
+      typeof ev.base64 === 'string' ? base64Bytes(ev.base64) : ev.content || '';
+    return new window.File([bytes], ev.name, {type});
+  }
+
+  /**
    * The file of a machine that *item* names, asked of the daemon.
    * What cannot be attached goes into the message as its path, which
    * the agent can read the file by: a link that turns out to name a
@@ -51443,24 +52447,27 @@ window.KissPresence = (function () {
       };
     }
     if (ev.error) throw new Error(ev.error);
-    // The daemon names a type for every file, `application/octet-stream`
-    // where the name says none: the page's own reading of the name
-    // decides then (attachMimeOf).
-    const type = ev.mime === 'application/octet-stream' ? '' : ev.mime || '';
-    const bytes =
-      typeof ev.base64 === 'string' ? base64Bytes(ev.base64) : ev.content || '';
-    if (!bytes.length) {
+    const file = repliedFile(ev);
+    if (!file.size) {
       return {
         word: pathWord(ev.path || item.path),
         notice:
           item.name + ' is empty. Its path was put in the message instead.',
       };
     }
-    return {
-      file: new window.File([bytes], ev.name, {type}),
-      path: ev.path,
-      machine: item.machine || '',
-    };
+    return {file, path: ev.path, machine: item.machine || ''};
+  }
+
+  /**
+   * The file of the item *item* of a drag whose bytes are in the
+   * page's reach: a picture the page shows ('media'), fetched from its
+   * address, or a file the item hands over itself ('file').
+   *
+   * @param {Object} item An item of a drag that is no 'path'.
+   * @returns {Promise<File>} Rejects for a file that cannot be had.
+   */
+  function itemFile(item) {
+    return item.kind === 'file' ? item.get() : fileFromUrl(item.url, item.name);
   }
 
   /**
@@ -51523,14 +52530,15 @@ window.KissPresence = (function () {
    *     to fetch first, each under the name its chip shows meanwhile;
    *     `got` settles as machineFile's promise does (a picture that
    *     is a file of a machine, as a preview shows one, with the
-   *     `path` and the `machine` of that file).  `notice`: what to
-   *     tell the user now, '' for nothing.
+   *     `path` and the `machine` of that file; a 'file' item has
+   *     neither).  `notice`: what to tell the user now, '' for
+   *     nothing.
    */
   function sortDrop(brought) {
     const sorted = {words: [], files: brought.files, arriving: [], notice: ''};
     for (const item of brought.items) {
-      if (item.kind === 'media') {
-        const got = fileFromUrl(item.url, item.name).then(file => ({
+      if (item.kind !== 'path') {
+        const got = itemFile(item).then(file => ({
           file,
           path: item.path,
           machine: item.machine,
@@ -51602,9 +52610,10 @@ window.KissPresence = (function () {
   // a tab takes none, it opens for the drop to go on into what it shows.
   const DROP_EFFECTS = {move: 'move', open: 'none'};
   // The most files one drop uploads into the Explorer, and the size
-  // of the largest: the daemon's limit for a file it is sent whole.
+  // of the largest: the daemon's limit for a file it is sent whole,
+  // which a file of a chat of the default limit (25 MiB) is within.
   const UPLOAD_MAX_FILES = 200;
-  const UPLOAD_MAX_BYTES = 24 * 1024 * 1024;
+  const UPLOAD_MAX_BYTES = 32 * 1024 * 1024;
 
   /** What the composer says a drop of the drag under way does. */
   function dropHintText(kind) {
@@ -51623,12 +52632,16 @@ window.KissPresence = (function () {
    * A drag the page takes is over the window (*kind*: what it
    * carries, KissDrag.carries), or no longer is (''): the composer
    * shows that it takes the drop, and says what a drop does, unless
-   * its box is disabled.
+   * its box is disabled.  While the things of the page are dragged,
+   * the frame of an app gives the pointer to the page (main.css): a
+   * drag over KISS Office is this document's then (officeTabAt), not
+   * the frame's, which knows nothing of what is dragged.
    */
   function showDropHint(kind) {
     const takes = !!kind && !inp.disabled;
     dropHint.textContent = takes ? dropHintText(kind) : '';
     inputContainer.classList.toggle('drop-ready', takes);
+    document.body.classList.toggle('dragging-items', kind === 'items');
     if (kind) return;
     inputContainer.classList.remove('drag-over');
     showDropPlace(null);
@@ -51802,6 +52815,10 @@ window.KissPresence = (function () {
   //     of the page: they are uploaded into it;
   //   * a terminal, for files and folders of the machine its shell
   //     runs on: their paths are typed into the shell;
+  //   * KISS Office, for the files of the page: they are stored in its
+  //     Drive, in the folder under the pointer (dropOnDrive).  Files
+  //     of the user's computer are the office's own to take: its frame
+  //     has that drag;
   //   * a tab that is not on show takes no drop, but opens under a
   //     drag that rests on it, so that what is dragged reaches the
   //     chat, the terminal or the file behind it;
@@ -51921,13 +52938,13 @@ window.KissPresence = (function () {
    * The files a drop brings to a folder of the Explorer, each with
    * the name it gets there ("a.png"; "photos/a.png" for a file of a
    * dropped folder): the files of the user's computer, those of its
-   * folders, and the pictures of the page.
+   * folders, and the pictures and the files the page holds (itemFile).
    *
    * @param {Object} brought What the drop carries (KissDrag.read).
    * @returns {Promise<{files: Array<{file: File, path: string}>,
    *     more: boolean, lost: Array<string>}>} At most
    *     UPLOAD_MAX_FILES files, `more` when there were more; `lost`
-   *     names what could not be read (a folder, a picture).
+   *     names what could not be read (a folder, a picture, a file).
    */
   async function uploadsOf(brought) {
     const files = brought.files.map(file => ({file, path: file.name}));
@@ -51935,7 +52952,7 @@ window.KissPresence = (function () {
     let more = false;
     for (const item of brought.items) {
       try {
-        const file = await fileFromUrl(item.url, item.name);
+        const file = await itemFile(item);
         files.push({file, path: item.name});
       } catch (_e) {
         lost.push(item.name);
@@ -52085,7 +53102,7 @@ window.KissPresence = (function () {
       said.push(
         'Too large (over ' +
           UPLOAD_MAX_BYTES / (1024 * 1024) +
-          ' MB): ' +
+          ' MiB): ' +
           fewOf(batch.large) +
           '.',
       );
@@ -52125,16 +53142,80 @@ window.KissPresence = (function () {
   }
 
   /**
+   * The Office tab on show, when the pointer of the drag *e* is of is
+   * over the place of its frame; null otherwise.  The frame gives the
+   * pointer to the page while things of the page are dragged
+   * (showDropHint), so the drag is this document's there.
+   */
+  function officeTabAt(e) {
+    const tab = getTab(shownContentTabId());
+    const bridge = tab && tab.officeAi;
+    return bridge && bridge.frame.parentElement.contains(e.target) ? tab : null;
+  }
+
+  /**
+   * What was dropped on the Office tab *tab* goes into its Drive: the
+   * files of the things *items*, handed to the tab's page with the
+   * point of its frame they were let go at (`put`, the files bridge),
+   * which stores them in the folder shown there.  A file of a machine
+   * comes whole (wholeMachineFile), an empty one too: the Drive
+   * keeps what the composer would name by its path.  A page that has
+   * not said hello yet hears nothing (the office's ai.js): nothing is
+   * handed to it.  A folder is not taken: the page gets no folder of
+   * a machine whole.  A file that could not be had is named.
+   *
+   * @param {Object} tab The Office tab.
+   * @param {Array<Object>} items What was dragged.
+   * @param {DragEvent} e The `drop`.
+   */
+  function dropOnDrive(tab, items, e) {
+    if (!tab.officeAi.limits) {
+      sayOfDrop(
+        'KISS Office is still opening. Drop the files again in a moment.',
+      );
+      return;
+    }
+    if (items.some(item => item.dir)) {
+      sayOfDrop('A folder cannot be dropped on KISS Office. Drop its files.');
+      return;
+    }
+    const box = tab.officeAi.frame.getBoundingClientRect();
+    const x = e.clientX - box.left;
+    const y = e.clientY - box.top;
+    const reads = items.map(item => {
+      const whole =
+        item.kind === 'path' ? wholeMachineFile(item) : itemFile(item);
+      return whole.then(
+        file => ({name: item.name, file}),
+        () => ({name: item.name}),
+      );
+    });
+    Promise.all(reads).then(read => {
+      const files = read.map(one => one.file).filter(Boolean);
+      const lost = read.filter(one => !one.file).map(one => one.name);
+      if (files.length) {
+        const id = 'put-' + ++officeFilesSent;
+        postFilesToOffice(tab, {op: 'put', id, files, x, y});
+      }
+      if (lost.length) {
+        sayOfDrop('Could not be put into the Drive: ' + fewOf(lost) + '.');
+      }
+    });
+  }
+
+  /**
    * What takes a drop at the pointer of the drag *e* is of, which
    * carries *kind* (KissDrag.carries), and what it does with it:
    * {el, does}; null where a drop does nothing.  `does` is 'chat'
    * (the composer takes it, over the chat), 'upload' (a folder row
-   * of the Explorer takes files of the user's computer or pictures
-   * of the page), 'move' or 'copy' (it takes entries dragged from
-   * the Explorer; only those: a file link or a tab is not moved by
-   * a drop), 'type' (a terminal takes paths; `view` is its view) and
-   * 'open' (a tab that is not on show, and not the one dragged, takes
-   * no drop: it opens under a drag that rests on it, showDropPlace).
+   * of the Explorer takes files of the user's computer, or pictures
+   * and files the page holds), 'move' or 'copy' (it takes entries
+   * dragged from the Explorer; only those: a file link or a tab is
+   * not moved by a drop), 'type' (a terminal takes paths; `view` is
+   * its view), 'drive' (KISS Office takes the things of the page;
+   * `tab` is its tab) and 'open' (a tab that is not on show, and not
+   * the one dragged, takes no drop: it opens under a drag that rests
+   * on it, showDropPlace).
    * What was dragged out of the transcript is not dropped back on it:
    * a picture let go where it was picked up is not attached.
    */
@@ -52152,9 +53233,18 @@ window.KissPresence = (function () {
     if (historyDragClosest(e.target, '#output'))
       return own && O.contains(dragSource) ? null : chat;
     if (kind === 'links') return null;
-    const pictures =
-      own && window.KissDrag.dragged().every(item => item.kind === 'media');
-    if (!own || pictures) {
+    const office = own ? officeTabAt(e) : null;
+    if (office) {
+      return {
+        el: office.officeAi.frame.parentElement,
+        does: 'drive',
+        tab: office,
+      };
+    }
+    // A picture or a file the page holds has no path to move or type.
+    const held =
+      own && window.KissDrag.dragged().every(item => item.kind !== 'path');
+    if (!own || held) {
       const folder = explorerUploadFolder(e);
       return folder ? {el: folder, does: 'upload'} : null;
     }
@@ -52246,6 +53336,8 @@ window.KissPresence = (function () {
       uploadDrop(window.KissDrag.read(e.dataTransfer), place.el);
     } else if (place.does === 'type') {
       typeIntoTerminal(place.view, window.KissDrag.dragged());
+    } else if (place.does === 'drive') {
+      dropOnDrive(place.tab, window.KissDrag.dragged(), e);
     } else if (place.does !== 'open') {
       dropIntoExplorerFolder(
         window.KissDrag.dragged(),
@@ -53152,16 +54244,16 @@ window.KissPresence = (function () {
   }
 
   /**
-   * The folder a task sent by *tab* would start in: the folder of the
-   * machine its chat is headed for, on this machine the tab's own
-   * (workDirForTab).
+   * The folder a task sent by *tab* would start in: the chat's folder
+   * on the machine it is headed for (machineTabWorkDir), on this
+   * machine the tab's own (workDirForTab).
    *
    * @param {object} tab The chat tab.
    * @returns {(string|undefined)} The folder, if one is known.
    */
   function sendDirOf(tab) {
     const machine = tabMachine(tab.id);
-    return machine ? machineDirs(machine).workDir : workDirForTab(tab.id);
+    return machine ? machineTabWorkDir(tab.id, machine) : workDirForTab(tab.id);
   }
 
   async function sendMessage() {
@@ -53382,11 +54474,12 @@ window.KissPresence = (function () {
     // it in the chat's tree instead of the chat's last task.
     if (tab.continueTaskId) msg.continueTaskId = tab.continueTaskId;
     // The project a chat the daemon has not created yet starts in (the
-    // strip's pick, or the project row the chat was opened from).  A
-    // project is this daemon's: a task for a registered machine names
-    // none.
-    if (!tab.backendChatId && tabProjectPicks.has(tab.id) && !msg.machine) {
-      msg.projectId = tabProjectPicks.get(tab.id);
+    // strip's pick, or the project row the chat was opened from): a
+    // project of the machine the task goes to, whose daemon puts the
+    // chat in it.  A pick made for another machine names none
+    // (tabProjectId).
+    if (!tab.backendChatId && tabProjectId(tab)) {
+      msg.projectId = tabProjectId(tab);
     }
     // A task sent from the voice chat's tab is the voice chat's, also
     // when the page opened that tab for a spoken task a moment ago
@@ -53404,11 +54497,13 @@ window.KissPresence = (function () {
     // this machine that is workDirForTab (a chat in a project: its
     // project's default folder; any other chat: its own pick, else
     // the default of Settings), named as `workDir`.  On a registered
-    // machine it is that machine's folder, named as `machineWorkDir`:
-    // a `workDir` is a path of this machine, which the daemon does
-    // not forward.  Until a folder is known the command names none.
+    // machine it is machineTabWorkDir (the folder of the chat's
+    // project there, else that machine's folder), named as
+    // `machineWorkDir`: a `workDir` is a path of this machine, which
+    // the daemon does not forward.  Until a folder is known the
+    // command names none.
     if (msg.machine) {
-      const dir = machineDirs(msg.machine).workDir;
+      const dir = machineTabWorkDir(activeTabId, msg.machine);
       if (dir) msg.machineWorkDir = dir;
     } else {
       const workDir = workDirForTab(activeTabId);
@@ -54366,14 +55461,17 @@ window.KissPresence = (function () {
   /**
    * The machine a "Default model" or "Default working directory"
    * button is about: the one the Settings sheet is for when the button
-   * is the sheet's; this one for a button of a project's panel (a
-   * project is this machine's).
+   * is the sheet's; for a button of a project's panel the machine the
+   * project is on, which the panel names (its `data-machine`,
+   * media/projects.js).
    *
    * @param {HTMLButtonElement} field The button (wirePickField).
    * @returns {string} The registered machine's name; '' for this one.
    */
   function pickFieldMachine(field) {
-    return field.closest('#settings-panel') ? settingsMachine : '';
+    return field.closest('#settings-panel')
+      ? settingsMachine
+      : field.closest('.project-panel').dataset.machine;
   }
 
   /**
@@ -54407,27 +55505,33 @@ window.KissPresence = (function () {
 
   /**
    * A registered machine's configData, forwarded in answer to the
-   * settings sheet's getConfig or saveConfig.  Its default folder, the
+   * settings sheet's getConfig or saveConfig, or to the Projects
+   * page's getConfig (requestMachineSettings).  Its default folder, the
    * folders selected there and its default budget, which the sheet may
    * just have changed, are what the sheet's "Default working
    * directory" and the chats headed to that machine show from now on
    * (handleMachineWorkDirs); the rest fills the form of a sheet that
-   * is still that machine's.  A default the machine did not adopt (a
-   * folder it cannot run tasks in, a model it does not offer: the
-   * reply's `notice`) is reported like a save it refused.
+   * is still that machine's, and is what the panels of that machine's
+   * projects show for every setting their project does not override
+   * (machineSettings; handleMachineWorkDirs repaints the Projects
+   * page, so the settings are noted first).  A default the machine did
+   * not adopt (a folder it cannot run tasks in, a model it does not
+   * offer: the reply's `notice`) is reported like a save it refused.
    *
    * @param {{machine: string, config?: Object, apiKeys?: Object,
    *     notice?: string}} ev The reply.
    */
   function noteMachineConfig(ev) {
     const cfg = ev.config || {};
+    const apiKeys = ev.apiKeys || {};
+    machineSettings.set(ev.machine, {config: cfg, apiKeys: apiKeys});
     handleMachineWorkDirs({
       machine: ev.machine,
       workDir: cfg.work_dir,
       recentWorkDirs: cfg.recent_work_dirs,
       maxBudget: cfg.max_budget,
     });
-    if (replyIsForSettings(ev)) populateConfigForm(cfg, ev.apiKeys || {});
+    if (replyIsForSettings(ev)) populateConfigForm(cfg, apiKeys);
     if (ev.notice)
       notifySettingsMachineError({machine: ev.machine, error: ev.notice});
   }
@@ -54472,9 +55576,9 @@ window.KissPresence = (function () {
     // (metaModelText).
     paintMetaModel();
     if (machine === settingsMachine) renderDefaultModelSetting();
-    // This daemon's default model is also what the panel of every
-    // project that has none of its own shows.
-    if (!machine) paintProjectsPage();
+    // A machine's default model is also what the panel of every
+    // project of that machine that has none of its own shows.
+    paintProjectsPage();
     if (machine === modelsMachine) {
       modelsAnswered = true;
       allModels = models;
@@ -55959,6 +57063,12 @@ window.KissPresence = (function () {
   }
   // usability-coverage:end
 
+  // The second line of the row of a task or of a chat, which says how
+  // the task goes (paintHistoryRowSubLine).  The line of the same
+  // look under the name of a registered machine's project says its
+  // machine and nothing that changes (makeHistoryProjectPanel).
+  const HISTORY_ROW_SUB = '.sidebar-item-sub:not(.history-project-machine)';
+
   /**
    * Refresh the subtitles of the Chats list: the estimate kept of a
    * task (rememberTaskUpdate) changed, which a row counts down to
@@ -55966,7 +57076,7 @@ window.KissPresence = (function () {
    */
   function paintHistoryRowSubLines() {
     historyList
-      .querySelectorAll('.sidebar-item-sub')
+      .querySelectorAll(HISTORY_ROW_SUB)
       .forEach(paintHistoryRowSubLine);
   }
 
@@ -56049,7 +57159,7 @@ window.KissPresence = (function () {
       const text = taskLaunchedAgoText(ms);
       if (el.textContent !== text) el.textContent = text;
     });
-    const lines = document.querySelectorAll('.sidebar-item-sub');
+    const lines = document.querySelectorAll(HISTORY_ROW_SUB);
     lines.forEach(paintHistoryRowSubLine);
     if (labels.length > 0 || lines.length > 0) scheduleLaunchedAgoRefresh();
   }
@@ -56249,21 +57359,24 @@ window.KissPresence = (function () {
   }
 
   /**
-   * The project of the chat on screen: the daemon's word for a chat it
-   * has created (chatProjects), and for a new chat the project picked
-   * for it, which its first task takes it into (tabProjectPicks).
+   * The project of the chat on screen: the word of the chat's daemon
+   * for a chat it has created (chatProjects), and for a new chat the
+   * project picked for it, which its first task takes it into
+   * (tabProjectPicks).  Either names a project of the chat's own
+   * machine (projectOn): a chat is in no project of another machine,
+   * and neither is a new chat whose first task goes to one.
    *
    * @param {string} chatId The chat on screen, '' for a new chat.
    * @param {string} machine The registered machine that chat lives on,
-   *   '' for this one: a chat of another machine is in no project of
-   *   this daemon, and neither is a new chat whose first task goes to
-   *   one.
+   *   '' for this one.
    * @returns {string} The project's id, '' for none.
    */
   function visibleChatProject(chatId, machine) {
-    if (chatId) return (!machine && chatProjects.get(chatId)) || '';
+    if (chatId) return chatProjectOn(machine, chatId);
     const chat = getTab(chatTargetTabId());
-    return (chat && !tabMachine(chat.id) && tabProjectPicks.get(chat.id)) || '';
+    return chat
+      ? projectOn(tabMachine(chat.id), tabProjectPicks.get(chat.id))
+      : '';
   }
 
   /**
@@ -56662,8 +57775,9 @@ window.KissPresence = (function () {
    * `group._kissLastSession` names the task the header opens when the
    * panel is expanded. Rows arrive newest first, so a chat's first row
    * is normally its last task, but a later page or a search can hand
-   * the chat a row out of order: the newest launch time wins, and on a
-   * tie the row seen first.
+   * the chat a row out of order: the newest launch time wins, and of
+   * rows launched at once (the copies of a task on two machines) the
+   * one of the copy the panel stands for, else the row seen first.
    *
    * @param {HTMLElement} group The chat's .history-chat-group.
    * @param {Object} session The row just added to the group.
@@ -56675,16 +57789,25 @@ window.KissPresence = (function () {
       group.dataset.statusTs === undefined
         ? NaN
         : Number(group.dataset.statusTs);
-    // The newest task of the chat that ran on THIS daemon, which the
-    // header opens even when a remote copy of the chat is newer.
-    if (!sessionMachine(session)) {
-      const knownLocal = Number(group.dataset.localStatusTs);
-      if (!isFinite(knownLocal) || ms > knownLocal) {
-        group.dataset.localStatusTs = String(isFinite(ms) ? ms : 0);
-        group._kissLastLocalSession = session;
+    // The newest task of the copy of the chat that the panel stands
+    // for (group._kissOwner, historyGroupFor: this daemon's when the
+    // list holds it), which the header opens even when another
+    // machine's copy of the chat is newer, or is listed first.
+    const own = sessionMachine(session) === group._kissOwner;
+    if (own) {
+      const knownOwn = Number(group.dataset.ownStatusTs);
+      if (!isFinite(knownOwn) || ms > knownOwn) {
+        group.dataset.ownStatusTs = String(isFinite(ms) ? ms : 0);
+        group._kissLastOwnSession = session;
       }
     }
-    if (!isFinite(known) || ms > known) {
+    if (
+      !isFinite(known) ||
+      ms > known ||
+      (own &&
+        (isFinite(ms) ? ms : 0) === known &&
+        sessionMachine(group._kissLastSession) !== group._kissOwner)
+    ) {
       group.dataset.statusTs = String(isFinite(ms) ? ms : 0);
       group._kissLastSession = session;
       const old = btn.querySelector(':scope > .history-chat-status');
@@ -56698,38 +57821,45 @@ window.KissPresence = (function () {
       if (subtitle) subtitle.remove();
       btn.appendChild(makeHistoryRowSubLine(session));
     }
+    // First: the buttons the flags are painted on go with what the
+    // user may do with the chat.
+    syncHistoryGroupSharing(group);
     syncHistoryGroupMachine(group);
     syncHistoryGroupFlags(group);
-    syncHistoryGroupSharing(group);
   }
 
   /**
-   * Say, on *group*'s header, whom the chat is shared with or who
-   * shared it with the user: the mark beside the title says it to a
-   * pointer, the last line of the menu to everyone.  As the flags, it
-   * is read from the row the header opens, and so is the number of
-   * the messages that wait in the chat for the user's answer.
+   * Say, on *group*'s header, what the user may do with the chat, whom
+   * the chat is shared with or who shared it with the user: the menu
+   * holds the buttons the user has for the chat
+   * (putHistoryOwnerButtons), the mark beside the title says the
+   * sharing to a pointer, the last line of the menu to everyone.  As
+   * the flags, it is read from the row the header opens (of a chat
+   * that several machines hold, each machine says what the user may
+   * do with its copy), and so is the number of the messages that wait
+   * in the chat for the user's answer.
    */
   function syncHistoryGroupSharing(group) {
-    const session = group._kissLastLocalSession || group._kissLastSession;
+    const session = group._kissLastOwnSession || group._kissLastSession;
     const access = itemAccess(session);
-    group.dataset.access = access;
+    if (group.dataset.access !== access) {
+      group.dataset.access = access;
+      putHistoryOwnerButtons(group, access);
+    }
     // @@singularity:history-group-sharing@@
   }
 
   /**
    * Name, in the menu of *group*'s header, the machine the header
-   * opens the chat on: this daemon's for a chat with a task here, else
-   * the machine of its latest row (the chat lives only there, and its
-   * rename pencil and delete button act on that machine's history.db,
-   * historyGroupMachine).
+   * opens the chat on (historyGroupMachine): its rename pencil and
+   * delete button act on that machine's history.db.
    */
   function syncHistoryGroupMachine(group) {
     const actions = group.querySelector(
       ':scope > .history-chat-header > .history-chat-actions',
     );
     const label = makeTaskMachineLabel(
-      group._kissLastLocalSession || group._kissLastSession,
+      group._kissLastOwnSession || group._kissLastSession,
     );
     label.classList.add('history-chat-machine');
     const chip = actions.querySelector(':scope > .history-chat-machine');
@@ -56740,12 +57870,15 @@ window.KissPresence = (function () {
   }
 
   /**
-   * The machine whose history.db holds *group*'s chat: '' for a chat
-   * with a task on this daemon, else the machine of its latest row.
+   * The machine the header of *group* opens the chat on, whose
+   * history.db its buttons act on: that of the copy of the chat the
+   * panel stands for (group._kissOwner, historyGroupFor), whose
+   * newest row the header opens.  While the panel holds no row of
+   * that copy (its rows are on their way, with the page of the
+   * chat's project), it is the machine of the newest row it holds.
    */
   function historyGroupMachine(group) {
-    if (group._kissLastLocalSession || !group._kissLastSession) return '';
-    return sessionMachine(group._kissLastSession);
+    return sessionMachine(group._kissLastOwnSession || group._kissLastSession);
   }
 
   /**
@@ -56760,7 +57893,7 @@ window.KissPresence = (function () {
    * header's menu reads "Unpin chat".
    */
   function syncHistoryGroupFlags(group) {
-    const session = group._kissLastLocalSession || group._kissLastSession;
+    const session = group._kissLastOwnSession || group._kissLastSession;
     group.dataset.pinned = session.chat_is_pinned ? '1' : '0';
     // Two short queries: the one selector for both,
     // `:scope > .history-chat-header [data-flag]`, takes jsdom about
@@ -56955,18 +58088,15 @@ window.KissPresence = (function () {
    * Build the chat panel's header, laid out like a task panel: one
    * line with the chat's title (behind its last task's status icon),
    * the fold button and the "…" button, whose menu (makeSidebarRowMenu)
-   * holds the chat's favourite star and its pin, the pencil that lets
-   * the user retype the summary, the delete button and the "last
-   * launched ... ago" label.  Clicking the header brings the chat on
-   * screen (its last task, as a task row click does); it never folds
-   * the panel.  Double-clicking the title edits it, as the pencil does.
-   * The star, the pin, the pencil and the delete are the chat owner's:
-   * the header of a chat another user shared (*access* 'full' or
-   * 'read') has none of them.  Share is offered where the daemon says
-   * the chat is the user's (*access* 'owner').
+   * holds the "last launched ... ago" label and, before it, the
+   * buttons the user has for the chat, put there once the chat's rows
+   * say what the user may do with it (putHistoryOwnerButtons).
+   * Clicking the header brings the chat on screen (its last task, as
+   * a task row click does); it never folds the panel.  Double-clicking
+   * the title edits it, as the pencil does, where the menu has the
+   * pencil.
    */
-  function historyGroupHeader(group, chatId, access) {
-    const own = !sharedByOther(access);
+  function historyGroupHeader(group, chatId) {
     const header = document.createElement('div');
     header.className = 'history-chat-header';
     header.tabIndex = 0;
@@ -56988,49 +58118,24 @@ window.KissPresence = (function () {
     titleEl.addEventListener('dblclick', e => {
       e.stopPropagation();
       e.preventDefault();
-      if (own) startHistoryGroupRename(group, chatId);
+      if (!sharedByOther(group.dataset.access)) {
+        startHistoryGroupRename(group, chatId);
+      }
     });
     header.appendChild(titleEl);
     // @@singularity:history-group-marks@@
     const actions = document.createElement('div');
     actions.className = 'sidebar-item-actions history-chat-actions';
-    if (chatId && own) {
-      // Painted once the chat's rows say what is set
-      // (syncHistoryGroupFlags).
-      actions.appendChild(makeHistoryFlagButton('chat_is_favorite'));
-      actions.appendChild(makeHistoryFlagButton('chat_is_pinned'));
-      actions.appendChild(
-        sidebarRowButton(
-          'sidebar-item-edit history-chat-rename',
-          SIDEBAR_EDIT_SVG,
-          'Edit the chat summary',
-          () => startHistoryGroupRename(group, chatId),
-        ),
-      );
-      actions.appendChild(historyChatMoveEntry(group, chatId, actions));
-      // @@singularity:history-group-share-entry@@
-      // Delete the chat (every task of it) from history.db.  The group
-      // goes with the daemon's `tasks_updated` refetch; a delete refused
-      // with a notice (one of its tasks runs) leaves it on screen.
-      const del = makeSidebarDeleteConfirm({
-        ariaLabel: 'Delete chat',
-        onConfirm: () =>
-          api.deleteChat(
-            historyWrite(
-              {chatId: chatId, tabId: activeTabId},
-              historyGroupMachine(group),
-            ),
-          ),
-      });
-      actions.appendChild(del.delBtn);
-      actions.appendChild(del.confirmWrap);
-    }
-    // After the buttons: when the chat's latest task was launched
-    // (filled by updateHistoryGroupLaunched).
+    // When the chat's latest task was launched (filled by
+    // updateHistoryGroupLaunched); the buttons the user has for the
+    // chat go before it (putHistoryOwnerButtons).
     const launched = document.createElement('span');
     launched.className = 'history-chat-launched';
     actions.appendChild(launched);
     // @@singularity:history-group-sharing-line@@
+    // Before the menu is placed (makeSidebarRowMenu): the lines it
+    // opens with.
+    actions.addEventListener('beforetoggle', onHistoryChatMenuToggle);
     header.appendChild(historyGroupDetailsToggle(group, chatId));
     header.appendChild(makeSidebarRowMenu(actions, 'Chat actions'));
     header.appendChild(actions);
@@ -57040,13 +58145,70 @@ window.KissPresence = (function () {
       e.preventDefault();
       if (group.classList.contains('renaming')) return;
       // A chat present on this daemon opens here even when its latest
-      // task ran on another machine (a database copied between them).
-      const session = group._kissLastLocalSession || group._kissLastSession;
+      // task ran on another machine (a database copied between them),
+      // and one that two other machines hold on the machine whose
+      // copy the panel stands for (historyGroupMachine).
+      const session = group._kissLastOwnSession || group._kissLastSession;
       if (!session) return;
       openHistoryTask(session, true);
       closeSidebar();
     });
     return header;
+  }
+
+  /**
+   * Put in the menu of *group*'s header the buttons the user has for
+   * the chat, in place of those it held: the chat's favourite star
+   * and its pin, the pencil that lets the user retype the summary,
+   * "Move to project" and the delete button.  They are the chat
+   * owner's: a chat another user shared (*access* 'full', 'ask' or
+   * 'read') has none of them, and neither has a header without a chat
+   * id.  Share is offered where the daemon says the chat is the
+   * user's (*access* 'owner').
+   *
+   * @param {HTMLElement} group The chat's panel.
+   * @param {string} access What the user may do with the chat
+   *     (itemAccess of the row its header opens).
+   */
+  function putHistoryOwnerButtons(group, access) {
+    const chatId = group.dataset.chatId;
+    const actions = group.querySelector(
+      ':scope > .history-chat-header > .history-chat-actions',
+    );
+    // The menu holds them before the line that says when the chat's
+    // latest task was launched.
+    const launched = actions.querySelector(':scope > .history-chat-launched');
+    while (actions.firstChild !== launched) actions.firstChild.remove();
+    if (!chatId || sharedByOther(access)) return;
+    const buttons = [
+      // Painted once the chat's rows say what is set
+      // (syncHistoryGroupFlags).
+      makeHistoryFlagButton('chat_is_favorite'),
+      makeHistoryFlagButton('chat_is_pinned'),
+      sidebarRowButton(
+        'sidebar-item-edit history-chat-rename',
+        SIDEBAR_EDIT_SVG,
+        'Edit the chat summary',
+        () => startHistoryGroupRename(group, chatId),
+      ),
+      historyChatMoveEntry(group, chatId),
+    ];
+    // @@singularity:history-group-share-entry@@
+    // Delete the chat (every task of it) from history.db.  The group
+    // goes with the daemon's `tasks_updated` refetch; a delete refused
+    // with a notice (one of its tasks runs) leaves it on screen.
+    const del = makeSidebarDeleteConfirm({
+      ariaLabel: 'Delete chat',
+      onConfirm: () =>
+        api.deleteChat(
+          historyWrite(
+            {chatId: chatId, tabId: activeTabId},
+            historyGroupMachine(group),
+          ),
+        ),
+    });
+    buttons.push(del.delBtn, del.confirmWrap);
+    launched.before(...buttons);
   }
 
   /**
@@ -57078,7 +58240,7 @@ window.KissPresence = (function () {
     // (historySectionOrder).
     group.dataset.ts = String(ts);
     group._kissIndex = historyRenderedRows.length;
-    group.appendChild(historyGroupHeader(group, chatId, itemAccess(session)));
+    group.appendChild(historyGroupHeader(group, chatId));
     const body = document.createElement('div');
     body.className = 'history-chat-body';
     group.appendChild(body);
@@ -57092,6 +58254,13 @@ window.KissPresence = (function () {
     }
     updateHistoryGroupHeader(group, session);
     applyHistoryGroupCollapsed(group);
+    // The copy of the chat that the panel stands for, from its first
+    // row on: the chat is one panel whichever machines hold it, and
+    // its header opens that machine's copy, a move between projects is
+    // about that copy, and the panel is listed where that machine has
+    // the chat (historyChatOwner).  A page that says the chat is
+    // another machine's has the list built again (historyChatMoved).
+    group._kissOwner = historyChatOwner(session);
     // Under its project's panel while the list groups by project,
     // until a pin of the chat takes it out (placeHistoryPinnedItems).
     group._kissPanel = historySessionPanel(session) || null;
@@ -57102,9 +58271,11 @@ window.KissPresence = (function () {
 
   // ---- The project panels of the list ----------------------------------
   // projects-coverage:start
-  // With Group by: Project, every project is a foldable panel (under
-  // Pinned when it is pinned, else under Running while a task of one
-  // of its chats runs, else under Projects), and a chat that is in a
+  // With Group by: Project, every project of the machines the list is
+  // of (its Machine filter) is a foldable panel (under Pinned when it
+  // is pinned, else under Running while a task of one of its chats
+  // runs, else under Projects) that names its machine when that is a
+  // registered one, and a chat that is in a
   // project is listed in that panel instead of under its day, unless
   // the chat is pinned: a pinned chat, like a pinned task of a chat
   // that is not, is listed under Pinned (placeHistoryPinnedItems).  A
@@ -57114,11 +58285,25 @@ window.KissPresence = (function () {
   // them.
 
   /**
+   * Whether the list's Machine filter admits *project*: All lists the
+   * projects of every machine, "this machine" those of this daemon
+   * and a registered machine its own.
+   *
+   * @param {Object} project A project of the page's list.
+   * @returns {boolean}
+   */
+  function historyMachineListsProject(project) {
+    const filter = historyFilter('hf-machine');
+    return (
+      !filter || project.machine === (filter === HF_MACHINE_LOCAL ? '' : filter)
+    );
+  }
+
+  /**
    * Whether the list groups its chats by project right now: Group by
-   * is Project and there is a project.  A search (the tag filter is
-   * one) lists its matches by chat, as the Chat grouping does, and so
-   * does the list of one registered machine's tasks: the projects are
-   * this daemon's.
+   * is Project and a machine the list is of has a project
+   * (historyMachineListsProject).  A search (the tag filter is one)
+   * lists its matches by chat, as the Chat grouping does.
    *
    * @returns {boolean}
    */
@@ -57126,37 +58311,138 @@ window.KissPresence = (function () {
     return (
       historyByProject &&
       !historyLegacyView &&
-      projects.length > 0 &&
-      !historySearchActive() &&
-      ['', HF_MACHINE_LOCAL].includes(historyFilter('hf-machine'))
+      projects.some(historyMachineListsProject) &&
+      !historySearchActive()
     );
   }
 
   /**
    * What the list's project panels are built from: the Sharing filter,
-   * which says whose projects are listed (historyListedProjects), and
-   * the revision of the projects, their chats and their rows while the
-   * list groups by project; -1 while it does not (it then depends on
-   * none of them).
+   * which says whose projects are listed (historyListedProjects), the
+   * Machine filter, which says of which machines, and the revision of
+   * the projects, their chats and their rows while the list groups by
+   * project; -1 while it does not (it then depends on none of them).
    *
    * @returns {string|number}
    */
   function historyProjectsStamp() {
     return historyProjectsShown()
-      ? historyFilter('hf-sharing') + projectsRevision
+      ? historyFilter('hf-sharing') +
+          historyFilter('hf-machine') +
+          projectsRevision
       : -1;
+  }
+
+  // The machine whose copy of each chat of the list's stream the
+  // chat's panel stands for, by the chat's id, as of the page of the
+  // stream built last (noteHistoryChatOwners).
+  let historyChatOwners = new Map();
+
+  /**
+   * Note, for each chat of the list's stream, the machine whose copy
+   * of the chat its panel stands for (historyChatOwner): this
+   * machine for a chat with a row that ran here, else the machine of
+   * the chat's newest row, as the chat's header has it
+   * (updateHistoryGroupLastTask): the row launched last, and of two
+   * launched at once the one the stream lists first.  The stream
+   * lists the rows that run and the pinned ones before the others, so
+   * a chat's first row is not always its newest.
+   */
+  function noteHistoryChatOwners() {
+    historyChatOwners = new Map();
+    // When the row that says whose each chat is was launched: a row
+    // that ran here counts as the newest, one with no launch time as
+    // the oldest.
+    const launched = new Map();
+    for (const s of historyStreamSessions) {
+      const machine = sessionMachine(s);
+      const ms = machine ? taskLaunchMs(s) || 0 : Infinity;
+      if (launched.has(s.id) && ms <= launched.get(s.id)) continue;
+      launched.set(s.id, ms);
+      historyChatOwners.set(s.id, machine);
+    }
+  }
+
+  /**
+   * The machine whose copy of the chat of history row *session* the
+   * chat's panel stands for.  A chat is one panel of the list
+   * whichever machines hold it (a history.db copied from one to
+   * another): this machine's chat when the list holds this machine's
+   * copy -- a project of this machine that has a panel lists the
+   * chat, or the stream holds a row of it that ran here -- else the
+   * chat of the machine its newest row of the stream ran on
+   * (noteHistoryChatOwners).  A chat the stream holds no row of,
+   * which a project's page lists, is the chat of the row's own
+   * machine.
+   *
+   * @param {Object} session A history row from a daemon.
+   * @returns {string} The registered machine's name, '' for this
+   *     daemon's machine.
+   */
+  function historyChatOwner(session) {
+    if (historyProjectPanels.has(chatProjectOn('', session.id))) return '';
+    const owner = historyChatOwners.get(session.id);
+    return owner === undefined ? sessionMachine(session) : owner;
+  }
+
+  /**
+   * Whether history row *session* says that its chat, which has a
+   * panel, is another machine's than the panel stands for
+   * (group._kissOwner, historyGroupFor): a later page of the stream
+   * brought a newer row of another machine's copy of the chat, or
+   * the first row the stream holds of it.  The list is then built
+   * again from the rows it holds (renderHistory): the panel goes
+   * where that machine has the chat, and its header and its moves
+   * are about that copy.
+   *
+   * @param {Object} session A row of the page the list is extended
+   *     with.
+   * @returns {boolean}
+   */
+  function historyChatMoved(session) {
+    const group = historyChatGroups.get(session.id);
+    return !!group && group._kissOwner !== historyChatOwner(session);
+  }
+
+  /**
+   * The id of the project the chat of history row *session* is
+   * listed in: the one that the machine whose copy the chat's panel
+   * stands for has the chat in (historyChatOwner).  What another
+   * machine says of its own copy of the chat moves no panel.
+   *
+   * @param {Object} session A history row from a daemon.
+   * @returns {string} The project's id, '' for none.
+   */
+  function historySessionProject(session) {
+    return chatProjectOn(historyChatOwner(session), session.id);
   }
 
   /**
    * The project panel the chat of history row *session* is listed
-   * under.
+   * under (historySessionProject).
    *
-   * @param {Object} session A history row from the daemon.
+   * @param {Object} session A history row from a daemon.
    * @returns {HTMLElement|undefined} The panel; none for a chat that is
-   *     in no project and while the list does not group by project.
+   *     in no project, for one whose project the list does not show
+   *     (its Machine filter) and while the list does not group by
+   *     project.
    */
   function historySessionPanel(session) {
-    return historyProjectPanels.get(chatProjects.get(session.id));
+    return historyProjectPanels.get(historySessionProject(session));
+  }
+
+  /**
+   * Whether history row *session* is a row of its chat's project: a
+   * task of the copy of the chat that the chat's panel stands for
+   * (historyChatOwner), which the project's own page lists.  The rows
+   * that another machine's history holds of the chat are the
+   * stream's: they are listed in the chat's panel from there.
+   *
+   * @param {Object} session A row of a chat that is in a project.
+   * @returns {boolean}
+   */
+  function historyRowOfProject(session) {
+    return sessionMachine(session) === historyChatOwner(session);
   }
 
   /**
@@ -57183,9 +58469,10 @@ window.KissPresence = (function () {
    * is then listed under the project's panel, from the page of the
    * project's own rows: its rows of the stream are only counted in the
    * panel, and the rows of the unfolded projects follow the stream's
-   * first page.  A project's page holds the tasks that ran on this
-   * machine, so a row of such a chat that another machine's history
-   * brought is shown from the stream, with its chat.  So is a row
+   * first page.  A project's page holds the tasks that ran on the
+   * project's machine, so a row of such a chat that another machine's
+   * history brought is shown from the stream, with its chat
+   * (historyRowOfProject).  So is a row
    * that is pinned, or whose chat is: it is listed under Pinned
    * whether its project's panel is unfolded or not
    * (placeHistoryPinnedItems), unless the project's page holds the
@@ -57196,12 +58483,21 @@ window.KissPresence = (function () {
    * @returns {Array<Object>} The rows to build, in order.
    */
   function historyShownRows(sessions, offset) {
+    // Whose each chat is says where its panel is listed, below, and
+    // which machine's projects it moves among, in every grouping
+    // (historyGroupFor).
+    noteHistoryChatOwners();
     if (historyProjectPanels.size === 0) return sessions;
-    // The rows the pages of the unfolded projects list (below).
+    // The pages held of the unfolded projects that have a panel: the
+    // Machine filter may leave a project out, whose rows wait.
+    const pages = Array.from(historyProjectPages).filter(([id]) =>
+      historyProjectPanels.has(id),
+    );
+    // The rows those pages list (below).
     const paged = new Set();
-    for (const [id, page] of historyProjectPages) {
+    for (const [id, page] of pages) {
       for (const s of page.rows) {
-        if (chatProjects.get(s.id) === id) paged.add(historySessionKey(s));
+        if (historySessionProject(s) === id) paged.add(historySessionKey(s));
       }
     }
     const shown = [];
@@ -57210,18 +58506,19 @@ window.KissPresence = (function () {
       if (panel) noteHistoryProjectRow(panel, s);
       const pinned =
         (s.is_pinned || s.chat_is_pinned) && !paged.has(historySessionKey(s));
-      if (!panel || sessionMachine(s) || pinned) shown.push(s);
+      if (!panel || !historyRowOfProject(s) || pinned) shown.push(s);
     }
     if (offset !== 0) return shown;
-    for (const [id, page] of historyProjectPages) {
+    for (const [id, page] of pages) {
       // The rows held of a project are shown again: like the stream's
       // (rerenderHistory), they read the daemon's value once a toggle
       // of their flag is over.
       mergePendingFlags(page.rows, true);
       for (const s of page.rows) {
         // A chat that left the project since the page was sent is not
-        // listed there any more.
-        if (chatProjects.get(s.id) !== id) continue;
+        // listed there any more, and neither is one whose panel stands
+        // for another machine's copy of it (historyChatOwner).
+        if (historySessionProject(s) !== id) continue;
         noteHistoryProjectRow(historyProjectPanels.get(id), s);
         shown.push(s);
       }
@@ -57261,16 +58558,21 @@ window.KissPresence = (function () {
 
   /**
    * "Pin project" / "Unpin project" of a project's menu.  The daemon
-   * stores the pin and lists the projects anew for every page
-   * (handleProjectsEvent), which moves the panel under Pinned or back
-   * under Projects.
+   * of the project's machine stores the pin and lists the projects
+   * anew for every page (handleProjectsEvent), which moves the panel
+   * under Pinned or back under Projects.
    */
   function onHistoryProjectPinClick(e) {
     const panel = e.currentTarget.closest('.history-project');
-    api.setProjectPinned({
-      projectId: panel.dataset.projectId,
-      pinned: !historyItemPinned(panel),
-    });
+    api.setProjectPinned(
+      onMachine(
+        {
+          projectId: panel.dataset.projectId,
+          pinned: !historyItemPinned(panel),
+        },
+        panel.dataset.machine,
+      ),
+    );
   }
 
   /** "Project settings" of a project's menu. */
@@ -57332,11 +58634,15 @@ window.KissPresence = (function () {
    * the fold button and "…", whose menu pins or unpins the project
    * and opens its settings) over the body its chats are listed in,
    * which ends with "Show more chats" while the daemon may hold more
-   * of them.  A click on the header starts a new chat in the project.
+   * of them.  A click on the header starts a new chat in the project,
+   * on the project's machine.  A project of a registered machine names
+   * that machine under its name, as the row of a chat or a task that
+   * ran on one does, and every project's menu ends with the machine
+   * it is on, as theirs do (makeTaskMachineLabel).
    * The pin is the project owner's; Share is offered where the daemon
    * says the project is the user's; a shared project carries the mark
-   * of a shared row, and the last line of its menu says with how many
-   * users it is shared, or by whom.
+   * of a shared row, and a line of its menu says with how many users
+   * it is shared, or by whom.
    *
    * @param {Object} project A project of the daemon's list.
    * @returns {HTMLElement} The panel.
@@ -57349,6 +58655,7 @@ window.KissPresence = (function () {
     panel.className = 'history-project';
     panel.setAttribute('role', 'group');
     panel.dataset.projectId = project.id;
+    panel.dataset.machine = project.machine;
     panel.dataset.access = access;
     panel.dataset.pinned = pinned ? '1' : '0';
     // Listed by its newest row (noteHistoryProjectRow); a project
@@ -57358,8 +58665,12 @@ window.KissPresence = (function () {
     header.className = 'history-project-header';
     header.tabIndex = 0;
     header.setAttribute('role', 'button');
-    header.setAttribute('aria-label', 'New chat in project ' + project.name);
-    header.dataset.tooltip = 'New chat in ' + project.name;
+    const where = project.machine ? ' on ' + machineLabel(project.machine) : '';
+    header.setAttribute(
+      'aria-label',
+      'New chat in project ' + project.name + where,
+    );
+    header.dataset.tooltip = 'New chat in ' + project.name + where;
     // @@singularity:history-project-no-chat@@
     activateOnEnterSpace(header);
     header.addEventListener('click', onHistoryProjectClick);
@@ -57371,6 +58682,12 @@ window.KissPresence = (function () {
     title.className = 'history-project-title';
     title.textContent = project.name;
     header.appendChild(title);
+    if (project.machine) {
+      const sub = document.createElement('span');
+      sub.className = 'sidebar-item-sub history-project-machine';
+      sub.textContent = machineLabel(project.machine);
+      header.appendChild(sub);
+    }
     // @@singularity:history-project-share-mark@@
     header.appendChild(
       historyProjectButton(
@@ -57402,6 +58719,7 @@ window.KissPresence = (function () {
     settings.setAttribute('aria-label', 'Project settings');
     actions.appendChild(settings);
     // @@singularity:history-project-share-entry@@
+    actions.appendChild(makeTaskMachineLabel(project));
     const more = makeSidebarRowMenu(actions, 'Project actions');
     more.classList.add('history-project-more');
     header.appendChild(more);
@@ -57548,10 +58866,12 @@ window.KissPresence = (function () {
 
   /**
    * Start the project panels of a list that is being rebuilt: one per
-   * project the Sharing filter lists (historyListedProjects) while the
+   * project the Sharing filter lists (historyListedProjects) of the
+   * machines the list is of (historyMachineListsProject) while the
    * list groups by project, none otherwise.  The folds of projects
    * that are gone or no longer listed and the rows held for a panel
-   * that is not unfolded are dropped.
+   * that is not unfolded are dropped; those of a project of a machine
+   * the list is not of right now stay, for when it is again.
    */
   function buildHistoryProjectPanels() {
     historyProjectPanels.clear();
@@ -57563,7 +58883,7 @@ window.KissPresence = (function () {
       if (!historyOpenProjects.has(id)) historyProjectPages.delete(id);
     }
     if (!historyProjectsShown()) return;
-    for (const project of listed) {
+    for (const project of listed.filter(historyMachineListsProject)) {
       const panel = makeHistoryProjectPanel(project);
       historyProjectPanels.set(project.id, panel);
       historyList.appendChild(panel);
@@ -57574,7 +58894,9 @@ window.KissPresence = (function () {
    * Ask the daemon for a page of the rows of project *id*'s chats,
    * from row *offset* on, under the list's WORKDIR and sharing
    * filters (a `history` reply that names its project:
-   * noteHistoryProjectPage).  The request's number (historyProjectSeq)
+   * noteHistoryProjectPage).  The rows of a registered machine's
+   * project are that machine's: the request names it, and this daemon
+   * asks it.  The request's number (historyProjectSeq)
    * goes as its `generation`, which the reply echoes: its answer is
    * dropped once the view has changed.
    *
@@ -57590,14 +58912,19 @@ window.KissPresence = (function () {
     ask.sentAt = Date.now();
     ask.depth = Math.max(ask.depth, offset + limit);
     historyProjectAsks.set(id, ask);
-    api.getHistory({
-      project: id,
-      workDir: historyFilter('hf-workdir'),
-      scope: historyFilter('hf-sharing'),
-      offset,
-      limit,
-      generation: ask.upTo,
-    });
+    api.getHistory(
+      onMachine(
+        {
+          project: id,
+          workDir: historyFilter('hf-workdir'),
+          scope: historyFilter('hf-sharing'),
+          offset,
+          limit,
+          generation: ask.upTo,
+        },
+        projectMachine(id),
+      ),
+    );
   }
 
   /**
@@ -57631,12 +58958,18 @@ window.KissPresence = (function () {
   }
 
   /**
-   * Ask the daemon anew for every unfolded project's rows, while the
-   * list groups by project.
+   * Ask the daemon anew for the rows of every unfolded project the
+   * list shows, while it groups by project: not for a project that is
+   * gone, nor for one of a machine the list is not of.
    */
   function requestHistoryProjectPages() {
     if (!historyProjectsShown()) return;
-    for (const id of historyOpenProjects) requestHistoryProjectRows(id);
+    for (const id of historyOpenProjects) {
+      const project = projectById(id);
+      if (project && historyMachineListsProject(project)) {
+        requestHistoryProjectRows(id);
+      }
+    }
   }
 
   /**
@@ -57687,10 +59020,11 @@ window.KissPresence = (function () {
    * before the rows were replaced, or twice).  A full page may have
    * another after it: the panel then ends with "Show more chats".  The
    * rows of a panel folded since they were asked for are not wanted,
-   * and neither is a first page that comes while the daemon has not
-   * answered a move (historyChatMoves): it was asked for before the
-   * move and lists the chat where it was; the page asked for after
-   * the move (projectsChanged) follows the daemon's answer.
+   * and neither is a first page that comes while the daemon of the
+   * project's machine has not answered a move (chatMovesOn): it was
+   * asked for before the move and lists the chat where it was; the
+   * page asked for after the move (projectsChanged) follows the
+   * daemon's answer.
    *
    * @param {string} id The project the reply names.
    * @param {Array<Object>} sessions The page's rows, newest first.
@@ -57700,7 +59034,7 @@ window.KissPresence = (function () {
    */
   function noteHistoryProjectPage(id, sessions, offset, limit) {
     if (!historyOpenProjects.has(id)) return;
-    if (offset === 0 && historyChatMoves.size > 0) return;
+    if (offset === 0 && chatMovesOn(projectMachine(id)).size > 0) return;
     mergePendingFlags(sessions);
     const held = historyProjectPages.get(id);
     const rows = held ? held.rows : [];
@@ -57772,10 +59106,13 @@ window.KissPresence = (function () {
   }
 
   // ---- Moving a chat between projects ----------------------------------
-  // A chat of the user's own is dragged by its header onto a project's
-  // panel, which takes it into that project, or -- a chat that is in a
-  // project -- onto the rest of the list or the "Remove from project"
-  // bar under it, which takes it out.  The list is not rebuilt while a
+  // A chat of the user's own is dragged by its header onto the panel
+  // of a project of the chat's machine (a project takes the chats of
+  // its own machine alone), which takes it into that project, or -- a
+  // chat that is in a project -- onto the rest of the list or the
+  // "Remove from project" bar under it, which takes it out: the chat
+  // is then in no project of its machine, as a chat that was never
+  // put in one.  The list is not rebuilt while a
   // chat is dragged (historyPressHeld): a rebuild would replace the
   // dragged header and the panels under the pointer.  A mouse drags as
   // the browser has it; a finger, which a browser lets drag nothing or
@@ -57799,32 +59136,33 @@ window.KissPresence = (function () {
 
   /**
    * Whether the chat of panel *group* can be moved between projects: a
-   * chat of the user's own that this daemon holds (the projects are
-   * this daemon's, and a chat is its owner's to move).
+   * chat of the user's own, on whichever machine holds it (a chat is
+   * its owner's to move, among the projects of the machine whose copy
+   * of it the panel stands for: historyGroupFor).
    *
    * @param {HTMLElement} group The chat's panel.
    * @returns {boolean}
    */
   function historyChatMovable(group) {
-    const session = group._kissLastLocalSession;
-    return (
-      !!group.dataset.chatId && !!session && !sharedByOther(itemAccess(session))
-    );
+    const session = group._kissLastOwnSession || group._kissLastSession;
+    return !!group.dataset.chatId && !sharedByOther(itemAccess(session));
   }
 
   /**
-   * Where chat *chatId* can be moved: every project but the one the
-   * chat is in, and out of that one.
+   * Where chat *chatId* of *machine* can be moved: every project of
+   * that machine but the one the chat is in, and out of that one.
    *
    * @param {string} chatId The chat.
+   * @param {string} machine The machine that holds the chat: a
+   *     registered machine's name, '' for this daemon's.
    * @returns {Array<Array<string>>} For each place, the project's id
    *     ('' for none) and the line of the chat's menu that moves the
    *     chat there.
    */
-  function historyMoveTargets(chatId) {
-    const from = chatProjects.get(chatId) || '';
+  function historyMoveTargets(chatId, machine) {
+    const from = chatProjectOn(machine, chatId);
     const targets = projects
-      .filter(p => p.id !== from)
+      .filter(p => p.machine === machine && p.id !== from)
       // @@singularity:history-move-takes-chat@@
       .map(p => [p.id, 'Move to ' + p.name]);
     if (from) targets.push(['', 'Remove from project']);
@@ -57853,17 +59191,18 @@ window.KissPresence = (function () {
    *
    * @param {HTMLButtonElement} entry The "Move to project" line.
    * @param {string} chatId The chat.
+   * @param {string} machine The machine that holds the chat.
    */
-  function listHistoryMoveTargets(entry, chatId) {
+  function listHistoryMoveTargets(entry, chatId, machine) {
     const strip = entry.parentElement;
     clearHistoryMoveTargets(strip);
     let last = entry;
-    for (const [id, label] of historyMoveTargets(chatId)) {
+    for (const [id, label] of historyMoveTargets(chatId, machine)) {
       const line = sidebarRowButton(
         'sidebar-item-edit history-chat-move-target',
         PROJECTS_ICON_SVG,
         label,
-        () => moveChatToProject(chatId, id),
+        () => moveChatToProject(chatId, id, machine),
       );
       last.after(line);
       last = line;
@@ -57873,30 +59212,40 @@ window.KissPresence = (function () {
   }
 
   /**
-   * "Move to project" of the menu *strip* of the chat of panel *group*:
-   * the way to move a chat with the keyboard, and to a project that
-   * is out of sight.  Each time the menu opens, the line is there when
-   * the chat can be moved somewhere, and no place is listed yet.
+   * "Move to project" of the menu of the chat of panel *group*: the
+   * way to move a chat with the keyboard, and to a project that is
+   * out of sight.  The menu says each time it opens whether the line
+   * is there (onHistoryChatMenuToggle).
    *
    * @param {HTMLElement} group The chat's panel.
    * @param {string} chatId The chat.
-   * @param {HTMLElement} strip The menu.
    * @returns {HTMLButtonElement} The line.
    */
-  function historyChatMoveEntry(group, chatId, strip) {
+  function historyChatMoveEntry(group, chatId) {
     const entry = sidebarRowButton(
       'sidebar-item-edit history-chat-move',
       PROJECTS_ICON_SVG,
       'Move to project',
-      () => listHistoryMoveTargets(entry, chatId),
+      () => listHistoryMoveTargets(entry, chatId, group._kissOwner),
     );
-    strip.addEventListener('beforetoggle', e => {
-      if (e.newState !== 'open') return;
-      clearHistoryMoveTargets(strip);
-      entry.hidden =
-        !historyChatMovable(group) || historyMoveTargets(chatId).length === 0;
-    });
     return entry;
+  }
+
+  /**
+   * The menu of a chat's header opens or closes.  Each time it opens,
+   * its "Move to project" line is there when the chat can be moved
+   * somewhere, and no place is listed yet.  The menu of a chat that
+   * is not the user's to move holds no such line
+   * (putHistoryOwnerButtons).
+   */
+  function onHistoryChatMenuToggle(e) {
+    const strip = e.currentTarget;
+    const entry = strip.querySelector(':scope > .history-chat-move');
+    if (e.newState !== 'open' || !entry) return;
+    const group = strip.closest('.history-chat-group');
+    clearHistoryMoveTargets(strip);
+    entry.hidden =
+      historyMoveTargets(group.dataset.chatId, group._kissOwner).length === 0;
   }
 
   /**
@@ -57914,16 +59263,18 @@ window.KissPresence = (function () {
    *
    * @param {string} chatId The chat that moves.
    * @param {string} id The project it moves to, '' for none.
+   * @param {string} machine The machine that holds the chat, and the
+   *     project.
    */
-  function holdHistoryChatRows(chatId, id) {
+  function holdHistoryChatRows(chatId, id, machine) {
     if (!id) return;
     const page = historyProjectPages.get(id) || {rows: [], more: false};
-    const left = historyProjectPages.get(chatProjects.get(chatId));
+    const left = historyProjectPages.get(chatProjectOn(machine, chatId));
     const rows = new Map(page.rows.map(s => [historySessionKey(s), s]));
     for (const s of historyStreamSessions.concat(left ? left.rows : [])) {
-      // A row another machine's history brought stays the stream's
-      // (historyShownRows).
-      if (s.id === chatId && !sessionMachine(s)) {
+      // A row the history of another machine than the project's
+      // brought stays the stream's (historyRowOfProject).
+      if (s.id === chatId && sessionMachine(s) === machine) {
         rows.set(historySessionKey(s), Object.assign({}, s));
       }
     }
@@ -57986,15 +59337,24 @@ window.KissPresence = (function () {
 
   /**
    * The chat of *header* is dragged from now on: the bar that takes a
-   * chat out of its project shows for a chat that is in one.
+   * chat out of its project shows for a chat that is in one.  The drag
+   * keeps the machine whose copy of the chat it moves, the one the
+   * chat's panel stands for (historyGroupFor): the panels of that
+   * machine's projects take the drop (historyDropProject).
    *
    * @param {HTMLElement} header The chat's header.
    * @returns {string} The chat's title, which the drag carries or
    *     shows.
    */
   function beginHistoryChatDrag(header) {
-    const chatId = header.parentElement.dataset.chatId;
-    historyChatDrag = {chatId, from: chatProjects.get(chatId) || ''};
+    const group = header.parentElement;
+    const chatId = group.dataset.chatId;
+    const machine = group._kissOwner;
+    historyChatDrag = {
+      chatId,
+      from: chatProjectOn(machine, chatId),
+      machine,
+    };
     historyDropBar.hidden = !historyChatDrag.from;
     return header.querySelector('.history-chat-title').textContent;
   }
@@ -58015,7 +59375,8 @@ window.KissPresence = (function () {
    * The project a drop on *node* would move the dragged chat to: that
    * of the panel there, or '' (none) on the rest of the list and on
    * the bar under it.  Null where a drop moves nothing: outside the
-   * list and in the project the chat is in.
+   * list, in the project the chat is in and on the panel of a project
+   * of another machine than the chat's, which takes none of its chats.
    *
    * @param {Node} node What is under the pointer or the finger, while
    *     a chat is dragged.
@@ -58026,6 +59387,7 @@ window.KissPresence = (function () {
       return null;
     }
     const panel = historyDragClosest(node, '.history-project');
+    if (panel && panel.dataset.machine !== historyChatDrag.machine) return null;
     const id = panel ? panel.dataset.projectId : '';
     if (id === historyChatDrag.from) return null;
     // @@singularity:history-drop-takes-no-chat@@
@@ -58080,12 +59442,12 @@ window.KissPresence = (function () {
   /** The chat a mouse drags is dropped: it moves where the drop says. */
   function onHistoryDrop(e) {
     if (!historyChatDrag) return;
-    const {chatId} = historyChatDrag;
+    const {chatId, machine} = historyChatDrag;
     const id = historyDropProject(e.target);
     onHistoryDragEnd();
     if (id === null) return;
     e.preventDefault();
-    moveChatToProject(chatId, id);
+    moveChatToProject(chatId, id, machine);
   }
 
   /**
@@ -58220,9 +59582,9 @@ window.KissPresence = (function () {
     endHistoryTouchPress();
     if (!lifted) return;
     e.preventDefault();
-    const {chatId} = historyChatDrag;
+    const {chatId, machine} = historyChatDrag;
     onHistoryDragEnd();
-    if (to !== null) moveChatToProject(chatId, to);
+    if (to !== null) moveChatToProject(chatId, to, machine);
   }
 
   /**
@@ -59604,6 +60966,9 @@ window.KissPresence = (function () {
     // The rows built below: the page's, or what of it the list shows
     // while it groups its chats by project.
     const shown = historyShownRows(sessions, offset);
+    // A later page can say that a chat on screen is another machine's
+    // than its panel stands for: the list is built again, below.
+    const moved = sessions.some(historyChatMoved);
     allHistSessions = allHistSessions.concat(shown);
 
     historyLastRunningTaskIds.clear();
@@ -59786,6 +61151,12 @@ window.KissPresence = (function () {
     }
     // Last: the rows are measured where the list has come to rest.
     settleHistoryRows(seen, offset === 0);
+    if (moved) {
+      // No panel of the list is known to be as the rows held build it
+      // now, in any grouping: the list is built again from them.
+      historyRenderedProjects = null;
+      rerenderHistory();
+    }
   }
 
   // ---- The Filter and group menu ----

@@ -782,6 +782,14 @@ def is_ssh_address(address: str) -> bool:
     return text.startswith("ssh://") or ("@" in text and "://" not in text)
 
 
+def _ssh_login_invalid(username: str | None, host: str | None) -> bool:
+    """Whether parsed ``username``/``host`` are unsafe as an ``ssh`` destination."""
+    if not host or host.startswith("-") or (username and username.startswith("-")):
+        return True
+    fields = host + (username or "")
+    return any(ord(ch) <= 32 for ch in fields)
+
+
 def normalize_ssh(address: str) -> str:
     """Return *address* as ``user@host`` or ``user@host:port``.
 
@@ -796,7 +804,12 @@ def normalize_ssh(address: str) -> str:
         host, port = parts.hostname, parts.port
     except ValueError as exc:
         raise MachineError(f"'{address}' is not an SSH address: {exc}") from exc
-    if parts.scheme != "ssh" or not host or parts.path not in ("", "/"):
+    if (
+        parts.scheme != "ssh"
+        or not host
+        or _ssh_login_invalid(parts.username, host)
+        or parts.path not in ("", "/")
+    ):
         raise MachineError(f"'{address}' is not an SSH address; expected user@host[:port]")
     login = f"{parts.username}@{_bracketed(host)}" if parts.username else _bracketed(host)
     ssh = f"{login}:{port}" if port else login
@@ -825,7 +838,18 @@ def ssh_command(ssh: str, *options: str, command: str = "") -> list[str]:
     connection multiplexing (``ControlMaster``), which is off so that
     no master process outlives the login.
     """
-    parts = urlsplit("ssh://" + ssh)
+    try:
+        parts = urlsplit("ssh://" + ssh)
+        port = parts.port
+    except ValueError as exc:
+        raise MachineError(f"'{ssh}' is not an SSH address: {exc}") from exc
+    host = parts.hostname or ""
+    if (
+        "://" in ssh
+        or _ssh_login_invalid(parts.username, host)
+        or parts.path not in ("", "/")
+    ):
+        raise MachineError(f"'{ssh}' is not an SSH address: invalid host")
     cmd = [
         "ssh", *options, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
@@ -834,9 +858,8 @@ def ssh_command(ssh: str, *options: str, command: str = "") -> list[str]:
     config = os.environ.get(SSH_CONFIG_ENV)
     if config:
         cmd += ["-F", config]
-    if parts.port:
-        cmd += ["-p", str(parts.port)]
-    host = parts.hostname or ""
+    if port:
+        cmd += ["-p", str(port)]
     cmd.append(f"{parts.username}@{host}" if parts.username else host)
     return cmd + [command] if command else cmd
 
@@ -3452,11 +3475,16 @@ class MachineLink:
     def request(
         self, cmd: dict[str, Any], reply_type: str, timeout: float = REQUEST_TIMEOUT,
         *, errors: bool = False, close_after: bool = False, taken: bool = False,
+        also: str = "",
     ) -> dict[str, Any]:
         """Send *cmd* and return the first *reply_type* event answering it.
 
         An empty *reply_type* is for a command the daemon does not
         answer (``recordFileUsage``): ``{}`` is returned once it is sent.
+        A command the daemon answers with one of two events (a
+        ``saveProject``: ``projectSaved``, or ``projectError`` for a
+        save it does not make) names the second as *also*: the first
+        of the two to come is returned as it is.
 
         With *taken*, the command goes out between two ``ping``s of
         this link's own (they name no user: the daemon answers them
@@ -3542,6 +3570,7 @@ class MachineLink:
                 errors,
                 close_after,
                 taken,
+                also,
                 acquire_timeout=timeout,
             )
         except LockTimeoutError:
@@ -3557,7 +3586,7 @@ class MachineLink:
 
     def _request_locked(
         self, cmd: dict[str, Any], reply_type: str, timeout: float, errors: bool,
-        close_after: bool, taken: bool,
+        close_after: bool, taken: bool, also: str,
     ) -> tuple[dict[str, Any], bool]:
         """:meth:`request`'s body, under the lock.
 
@@ -3608,7 +3637,7 @@ class MachineLink:
         deadline = time.monotonic() + timeout
         try:
             try:
-                reply = self._exchange(cmd, reply_type, deadline, timeout, errors, taken)
+                reply = self._exchange(cmd, reply_type, deadline, timeout, errors, taken, also)
             except ConnectionClosed as exc:
                 if not kept:
                     self._drop()
@@ -3619,7 +3648,9 @@ class MachineLink:
                 self._drop()
                 self._connect(min(_remaining(deadline), REQUEST_TIMEOUT))
                 try:
-                    reply = self._exchange(cmd, reply_type, deadline, timeout, errors, taken)
+                    reply = self._exchange(
+                        cmd, reply_type, deadline, timeout, errors, taken, also,
+                    )
                 except ConnectionClosed as again:
                     self._drop()
                     raise self._fail(
@@ -3638,12 +3669,12 @@ class MachineLink:
 
     def _exchange(
         self, cmd: dict[str, Any], reply_type: str, deadline: float, timeout: float,
-        errors: bool, taken: bool,
+        errors: bool, taken: bool, also: str = "",
     ) -> dict[str, Any]:
         """Send *cmd* on the open socket and return its *reply_type* answer (under the lock).
 
         *deadline* bounds the exchange (*timeout* only names the budget
-        in the error); *errors* and *taken* are :meth:`request`'s.
+        in the error); *errors*, *taken* and *also* are :meth:`request`'s.
 
         Raises:
             ConnectionClosed: When the socket was found closed before the
@@ -3661,7 +3692,6 @@ class MachineLink:
         assert self._ws is not None
         self._generation += 1
         generation = self._generation
-        correlated = self._echoes and reply_type in CORRELATED_REPLIES
         sent = False
         try:
             # Bounded like the reads: a plain ``ws.send`` has no
@@ -3717,12 +3747,15 @@ class MachineLink:
                     continue
                 if msg.get("generation", generation) != generation:
                     continue  # another request's answer
-                if not opened and msg.get("type") == "pong":
+                kind = msg.get("type")
+                if not opened and kind == "pong":
                     opened = True
                     continue
-                if msg.get("type") == awaited:
-                    if correlated and "generation" not in msg:
+                if kind == awaited or (also and opened and kind == also):
+                    if self._echoes and kind in CORRELATED_REPLIES and "generation" not in msg:
                         continue  # pushed for another client's edit, not an answer
+                    if kind == also:
+                        return msg
                     if not reply_type:
                         return refusal
                     if head is None and msg.get("more") is not True:
@@ -4455,8 +4488,13 @@ def machine_label(machine: Machine) -> str:
 
 def fetch_history(
     machine: Machine, query: str, tag: str, limit: int, user: str = "", scope: str = "",
+    project: str = "", offset: int = 0,
 ) -> HistoryPage:
     """Return up to *limit* history rows of *machine* matching *query* and *tag*.
+
+    With *project*, the rows of the chats in that project of the
+    machine, from the *offset*-th on: what a project row of the CHATS
+    panel lists when the project is the machine's.
 
     The request names *user*, the address of whom the rows are for, as
     every command forwarded to the machine names its sender: the
@@ -4495,11 +4533,15 @@ def fetch_history(
     """
     link = link_for(machine)
     page = HistoryPage()
+    # Named only when there is one: the request for every row is the
+    # one a daemon from before there were projects knows.
+    of_project = {"project": project} if project else {}
     while len(page.rows) < limit:
         reply = link.request({
-            "type": "getHistory", "query": query, "tag": tag, "offset": len(page.rows),
+            "type": "getHistory", "query": query, "tag": tag,
+            "offset": offset + len(page.rows),
             "limit": limit - len(page.rows), "machine": LOCAL_MACHINE,
-            "user": user, "scope": scope,
+            "user": user, "scope": scope, **of_project,
         }, "history", errors=True)
         if "error" in reply:
             logger.info(

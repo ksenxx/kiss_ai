@@ -15,9 +15,9 @@ message, ``/ask`` answer, final result) and renders them two ways:
 * :func:`transcript_page` — a clipped, optionally filtered page of
   entries (the task-update agent's ``task_transcript`` tool);
 * :func:`context` — the one-shot context of the ``/ask`` agent: the
-  header, the sub-agent tasks, the tail of the progress log the task
-  wrote and as many of the newest transcript entries as fit a fixed
-  character budget.
+  header, the sub-agent tasks and what the running ones are doing, the
+  tail of the progress log the task wrote and as many of the newest
+  transcript entries as fit a fixed character budget.
 
 Both read the live database in-process (queued events are
 flushed first), so a running task's newest steps are visible.  A task
@@ -82,6 +82,17 @@ _CHILD_RESULT_CHARS = 300
 # context (:data:`MAX_CONTEXT_CHARS`) with child lines alone.
 _CHILDREN_HEAD = 2
 _CHILDREN_TAIL = 20
+# What the sub-agents that still run are doing (:func:`_activity_lines`): the
+# sub-agents shown, the characters they share and the most one takes.
+_ACTIVE_SHOWN = 16
+_ACTIVE_CHARS = 14_000
+_ACTIVE_CHILD_CHARS = 1_600
+_ACTIVE_ENTRIES = 5
+_ACTIVE_ENTRY_CHARS = 220
+# The events of a running sub-agent that are read: its newest ones that are no
+# streamed chunk, and its newest summary and step counter, looked for among this many rows.
+_NEWEST_EVENTS = 24
+_SUMMARY_WINDOW = 5_000
 MAX_PAGE = 400
 # Character budget of :func:`context` (~15-20k tokens): the whole
 # context fits a single cheap model call next to the question.
@@ -656,14 +667,8 @@ def _timed_header(
     if last_ms:
         ago = _fmt_duration(int(now - last_ms / 1000))
         lines.append(f"Last event: {_fmt_ts(last_ms)} ({ago} ago)")
-    planned = next((e.round_plan for e in reversed(entries) if e.round_plan is not None), None)
-    if planned is not None:
-        count, stated_ms = planned
-        said = str(count) if count >= 0 else "unknown"
-        when = _fmt_ts(stated_ms)
-        if stated_ms:
-            when += f", {_fmt_duration(int(now - stated_ms / 1000))} ago"
-        lines.append(f"Rounds still planned: {said} (reported {when})")
+    if rounds := _planned_rounds(entries, now):
+        lines.append(rounds)
     lines.append(
         f"Now: {_fmt_ts(int(now * 1000))} "
         f"(local: {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(now))})"
@@ -687,6 +692,23 @@ def _as_of(task: dict[str, Any], as_of_ms: int) -> dict[str, Any]:
     return past
 
 
+def _own_usage(event: dict[str, Any]) -> dict[str, int | float]:
+    """Return the ``steps`` and ``cost`` *event* states of its own task, or an empty dict.
+
+    The totals of an event whose text is no step counter (the live
+    spend that includes parallel sub-agents) are not the task's own.
+    """
+    from kiss.agents.sorcar import persistence
+
+    totals = persistence._structured_usage_totals(event)
+    text = str(event.get("text") or "")
+    if event.get("type") != "usage_info" or "cost" not in totals or "steps" not in totals:
+        return {}
+    if text.strip() and not persistence._USAGE_STEPS_RE.search(text):
+        return {}
+    return totals
+
+
 def _usage_as_of(task_id: str, as_of_ms: int) -> dict[str, int | float]:
     """Return the ``steps`` and ``cost`` the finished task *task_id* held at *as_of_ms*.
 
@@ -696,8 +718,7 @@ def _usage_as_of(task_id: str, as_of_ms: int) -> dict[str, int | float]:
     that asked about it, of a sub-task that ended later) adds to its
     row and leaves such an event with the row's new totals.  Read as
     :func:`~kiss.agents.sorcar.persistence._recovered_progress_from_events`
-    reads them: the totals of an event whose text is no step counter
-    are not the task's own.  Empty when no event states totals: a row
+    reads them (:func:`_own_usage`).  Empty when no event states totals: a row
     written before 2026-10-10 has step counters in its events' text
     only, which count one session and not the task, so what it held
     at a past instant cannot be told and it is shown as it is.
@@ -714,13 +735,8 @@ def _usage_as_of(task_id: str, as_of_ms: int) -> dict[str, int | float]:
         ).fetchall()
     held: dict[str, int | float] = {}
     for event in persistence._decode_event_rows(rows):
-        totals = persistence._structured_usage_totals(event)
-        text = str(event.get("text") or "")
-        if event.get("type") != "usage_info" or "cost" not in totals or "steps" not in totals:
-            continue
-        if text.strip() and not persistence._USAGE_STEPS_RE.search(text):
-            continue
-        if _event_ms(event) <= as_of_ms:
+        totals = _own_usage(event)
+        if totals and _event_ms(event) <= as_of_ms:
             held = {
                 "steps": max(held.get("steps", 0), totals["steps"]),
                 "cost": max(held.get("cost", 0.0), totals["cost"]),
@@ -847,15 +863,179 @@ def _child_line(child: dict[str, Any], as_of_ms: int = 0) -> str:
 
     if as_of_ms:
         child = _child_as_of(child, as_of_ms)
-    cost = _safe_float(child.get("cost"))
-    status = "running" if not end_ms(child.get("end_ts")) else (
-        f"finished: {_one_line(child.get('result'), _CHILD_RESULT_CHARS)}"
-    )
+    # A row learns its steps and cost at the task's end: 0 in a running one is no figure.
+    spent, status = "", "running"
+    if end_ms(child.get("end_ts")):
+        cost = _safe_float(child.get("cost"))
+        spent = f"steps={child.get('steps') or 0}, cost=${cost:.2f}, "
+        status = f"finished: {_one_line(child.get('result'), _CHILD_RESULT_CHARS)}"
     return (
-        f"[{child.get('id')}] steps={child.get('steps') or 0}, cost=${cost:.2f}, "
-        f"started {_fmt_ts(_start_ms(child))}, {status}\n"
+        f"[{child.get('id')}] {spent}started {_fmt_ts(_start_ms(child))}, {status}\n"
         f"    task: {_one_line(child.get('task'), _CHILD_TASK_CHARS)}"
     )
+
+
+# Every event of a task dated by an instant, newest first.  A row too long to be sent
+# whole, or that is no JSON, is passed over: the CASE keeps SQLite from parsing it.
+_PAST_EVENTS_SQL = """
+    SELECT seq, timestamp, event_json, json_extract(event_json, '$.type') AS type,
+        json_extract(event_json, '$.name') AS name
+    FROM events WHERE task_id = :task AND seq > :after AND seq <= :last
+        AND CASE WHEN typeof(event_json) = 'text'
+                AND length(CAST(event_json AS BLOB)) <= :longest
+            THEN json_valid(event_json) ELSE 0 END
+        AND coalesce(nullif(json_extract(event_json, '$.ts'), 0), timestamp * 1000) <= :as_of
+    ORDER BY seq DESC
+"""
+
+_NEWEST_EVENTS_SQL = f"""
+    WITH picked AS (
+        SELECT * FROM ({_PAST_EVENTS_SQL} LIMIT 1)
+        UNION SELECT * FROM (SELECT * FROM ({_PAST_EVENTS_SQL})
+            WHERE type NOT IN ({', '.join(f"'{kind}'" for kind in _STREAMED_EVENT_TYPES)})
+            LIMIT {_NEWEST_EVENTS})
+        UNION SELECT * FROM (SELECT * FROM ({_PAST_EVENTS_SQL})
+            WHERE type = 'tool_call' AND name = 'summary' LIMIT 1)
+        UNION SELECT * FROM (SELECT * FROM ({_PAST_EVENTS_SQL})
+            WHERE type = 'usage_info' AND event_json LIKE '%Steps: %' LIMIT 1)
+        ORDER BY seq
+    )
+    SELECT json_group_array(json_array(seq, timestamp, event_json)) FROM picked
+"""
+
+
+def _newest_events(task_id: str, as_of_ms: int) -> list[dict[str, Any]]:
+    """Return the newest events of *task_id* dated by *as_of_ms*, oldest first.
+
+    The last one of any kind, the last :data:`_NEWEST_EVENTS` that are
+    no streamed chunk, the last ``summary`` call and the last step
+    counter.  A sub-agent's transcript can hold 100,000 events and a
+    fan-out has dozens of them, so SQLite picks the rows and sends
+    them as one.
+    """
+    from kiss.agents.sorcar import persistence
+
+    persistence._flush_chat_events(task_id)
+    span = {
+        "task": task_id, "after": -1, "last": 1 << 62, "as_of": as_of_ms,
+        "longest": persistence.MAX_EVENT_ROW_CHARS,
+    }
+    db = persistence._get_db()
+    with persistence._rw_lock.read_lock():
+        newest = db.execute(f"SELECT seq FROM ({_PAST_EVENTS_SQL}) LIMIT 1", span).fetchone()
+        if newest is None:
+            return []
+        span |= {"last": newest[0], "after": newest[0] - _SUMMARY_WINDOW}
+        (packed,) = db.execute(_NEWEST_EVENTS_SQL, span).fetchone()
+    events = persistence._decode_event_rows(json.loads(packed))
+    return [event for event in events if _event_ms(event) <= as_of_ms]
+
+
+def _planned_rounds(entries: list[Entry], now: float) -> str:
+    """Return the line of the newest round count *entries* report by *now* (seconds), or ``""``."""
+    planned = next((e.round_plan for e in reversed(entries) if e.round_plan is not None), None)
+    if planned is None:
+        return ""
+    count, stated_ms = planned
+    when = _fmt_ts(stated_ms)
+    if stated_ms:
+        when += f", {_fmt_duration(int(now - stated_ms / 1000))} ago"
+    return f"Rounds still planned: {count if count >= 0 else 'unknown'} (reported {when})"
+
+
+def _running_tree(task_id: str, now_ms: int) -> tuple[int, dict[str, list[dict[str, Any]]]]:
+    """Return the sub-agents under *task_id* that ran at *now_ms*, by the task that waits for them.
+
+    The first value counts those of the task itself.  The dict holds
+    at most :data:`_ACTIVE_SHOWN` of them, the task's own before
+    theirs and of one task the newest; a parent it does not name has
+    none to show.
+    """
+    tree: dict[str, list[dict[str, Any]]] = {}
+    seen = {task_id}
+    parents = [task_id]
+    count = 0
+    for parent in parents:  # grows: the sub-agents found are asked for theirs in turn
+        room = _ACTIVE_SHOWN + 1 - len(seen)
+        if not room:
+            break
+        running = [
+            c for c in child_tasks(parent)
+            if not c.get("is_side_channel") and _start_ms(c) <= now_ms
+            and not 0 < end_ms(c.get("end_ts")) <= now_ms and c["id"] not in seen
+        ]
+        if parent == task_id:
+            count = len(running)
+        if running:
+            tree[parent] = running[-room:]
+            ids = [str(c["id"]) for c in tree[parent]]
+            seen.update(ids)
+            parents += ids
+    return count, tree
+
+
+def _activity_lines(child: dict[str, Any], now_ms: int, limit: int) -> list[str]:
+    """Return what the running sub-agent *child* was doing at *now_ms*, its newest action last.
+
+    How long it runs and since when it is silent, its steps and cost
+    so far, the rounds it plans, its newest progress summary and its
+    newest actions: as many of these as *limit* characters hold, one
+    at least.
+    """
+    events = _newest_events(str(child["id"]), now_ms)
+    entries, _spend = digest_events(events)
+    totals: dict[str, int | float] = {}
+    for event in events:
+        totals = _own_usage(event) or totals
+    facts = [f"running for {_fmt_duration((now_ms - _start_ms(child)) // 1000)}"]
+    if totals:
+        facts.append(f"steps={totals['steps']}, cost=${totals['cost']:.2f}")
+    if events:
+        kind = _one_line(events[-1].get("type"), 40)
+        silent = _fmt_duration((now_ms - _event_ms(events[-1])) // 1000)
+        facts.append(f"last event {silent} ago ({_STREAMED_EVENT_TYPES.get(kind, kind)})")
+    lines = [
+        f"[{child['id']}] {', '.join(facts)}",
+        f"    task: {_one_line(child.get('task'), max(limit // 5, _CHILD_TASK_CHARS))}",
+    ]
+    if rounds := _planned_rounds(entries, now_ms / 1000):
+        lines.append(f"    {rounds}")
+    summaries = [e.text for e in entries if e.kind == "SUMMARY"]
+    if summaries:
+        lines.append(f"    SUMMARY: {_one_line(summaries[-1], limit // 2)}")
+    actions = [
+        f"    {_one_line(e.render(), _ACTIVE_ENTRY_CHARS)}"
+        for e in entries if e.kind != "SUMMARY" and (e.text or e.name)
+    ][-_ACTIVE_ENTRIES:]
+    while len(actions) > 1 and sum(map(len, lines + actions)) > limit:
+        del actions[0]
+    return lines + actions
+
+
+def _activity_section(task_id: str, as_of_ms: int) -> list[str]:
+    """Return the section on what the sub-agents that still run are doing, or no line.
+
+    A task that waits for its sub-agents says nothing itself about how
+    far they are.  Each is followed by the ones it waits for, set in.
+    """
+    now_ms = as_of_ms or int(time.time() * 1000)
+    count, tree = _running_tree(task_id, now_ms)
+    if not count:
+        return []
+    limit = min(_ACTIVE_CHARS // sum(map(len, tree.values())), _ACTIVE_CHILD_CHARS)
+    lines = ["", f"== What the running sub-agents are doing ({count} of this task) =="]
+    waiting = [(child, "") for child in reversed(tree[task_id])]
+    while waiting:
+        child, indent = waiting.pop()
+        lines += [indent + line for line in _activity_lines(child, now_ms, limit)]
+        own = tree.get(str(child["id"]), [])
+        if own:
+            lines.append(f"{indent}    waits for its own sub-agents:")
+        waiting += [(c, indent + "    ") for c in reversed(own)]
+    omitted = count - len(tree[task_id])
+    if omitted:
+        lines.append(f"... {omitted} running sub-agents that started earlier omitted ...")
+    return lines
 
 
 def _head_and_tail[T](
@@ -1346,7 +1526,8 @@ def context(task_id: str, max_chars: int = MAX_CONTEXT_CHARS, as_of_ms: int = 0)
     """Return the one-shot context of a task for answering a question about it.
 
     Sections: header (status, timing, spend, planned rounds if reported,
-    current time), sub-agent tasks, the tail of the progress log (see
+    current time), sub-agent tasks, what those still running are doing
+    (:func:`_activity_section`), the tail of the progress log (see
     :func:`progress_log_tail`), and the transcript entries, oldest first.
     When the whole text would exceed *max_chars*, whole transcript
     entries are dropped OLDEST first and
@@ -1382,6 +1563,7 @@ def context(task_id: str, max_chars: int = MAX_CONTEXT_CHARS, as_of_ms: int = 0)
     task, entries, spend = loaded
     lines = _timed_header(task, entries, spend, as_of_ms / 1000.0)
     lines += _children_section(task, with_side_channel_count=False, as_of_ms=as_of_ms)
+    lines += _activity_section(str(task["id"]), as_of_ms)
     log = progress_log_tail(task)
     if log:
         lines += ["", "== Progress log written by the task (newest entries) ==", log.rstrip()]

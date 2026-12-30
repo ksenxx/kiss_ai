@@ -17,7 +17,9 @@
 //   chat is brought home, and follow a pick of another directory on
 //   the machine (the `set` reply) and the daemon's tabMachine binding;
 // * a file opened from the machine's Explorer is saved and reloaded on
-//   the machine, and the Explorer still browses it when reopened.
+//   the machine, and the Explorer still browses it when reopened;
+// * a chat in a project of the machine that has a folder of its own
+//   browses that folder, and a file opened for it is saved under it.
 
 /* global require */
 
@@ -49,7 +51,12 @@ const {
   overwriteId,
   makeRunner,
 } = require('./ui_antipattern_harness');
-const {answerListing, rootRows} = require('./workdir_helpers');
+const {
+  answerListing,
+  rootRows,
+  project,
+  pickProject,
+} = require('./workdir_helpers');
 
 // Every page a test builds; the runner closes them once it has ended.
 const windows = [];
@@ -110,7 +117,8 @@ const DIR = {name: 'pkg', path: '/srv/proj/pkg', isDir: true};
 
 /**
  * A page on this daemon's /work/ws (with /extra added to the Explorer
- * earlier), both apps loaded and Explorer left on screen.
+ * earlier), both apps loaded and Explorer left on screen.  `listed`
+ * is the Chats list's first request, left unanswered.
  */
 function boot() {
   const made = makePage();
@@ -132,6 +140,7 @@ function boot() {
   showApp(win, 'source-control');
   assert.strictEqual(msgs(posted, 'gitStatus')[0].machine, undefined);
   showApp(win, 'explorer');
+  made.listed = msgs(posted, 'getHistory')[0];
   posted.length = 0;
   return made;
 }
@@ -614,6 +623,70 @@ async function testAFileOfTheMachineIsSavedAndReloadedThere() {
   assert.strictEqual(msgs(posted, 'saveFile')[0].machine, 'gpu-box');
 }
 
+/**
+ * A chat of gpu-box that is in a project there runs in the project's
+ * folder when it has one: the Explorer browses that folder from the
+ * moment the chat joins the project, and a file opened for the chat
+ * then is saved under it.  A file whose chat is gone when gpu-box
+ * answers, and one that another machine answers for the chat, are
+ * saved under that machine's own folder.
+ */
+async function testTheViewsBrowseTheFolderOfTheChatsProject() {
+  const {win, posted, created, listed} = boot();
+  // The first page of the Chats list names the registered machines:
+  // the page keeps the projects of those from then on.
+  send(win, {
+    type: 'history',
+    offset: 0,
+    generation: listed.generation,
+    sessions: [],
+    machines: ['gpu-box'],
+  });
+  goToBox(win);
+  answerListing(win, posted, '/srv/proj', 'gpu-box', []);
+  send(win, {
+    type: 'projects',
+    machine: 'gpu-box',
+    forwarded: true,
+    projects: [
+      project('g1', 'Training', {default_work_dir: '/srv/train'}, NOW),
+    ],
+    chatProjects: {},
+  });
+  pickProject(win, 'g1');
+  assert.deepStrictEqual(rootPaths(win), ['/srv/proj'], 'kept meanwhile');
+  const req = answerListing(win, posted, '/srv/train', 'gpu-box', []);
+  assert.strictEqual(req.workDir, '/srv/train');
+  assert.deepStrictEqual(rootPaths(win), ['/srv/train']);
+  const mine = {
+    type: 'fileContent',
+    tabId: win._testApi.getActiveTabId(),
+    machine: 'gpu-box',
+    path: '/srv/train/run.py',
+    name: 'run.py',
+    content: 'print(1)\n',
+    version: 'v1',
+  };
+  send(win, {type: 'machineWorkDirs', machine: 'old-box', workDir: '/old'});
+  const others = [
+    {},
+    {tabId: 'closed', path: '/srv/proj/b.py', name: 'b.py'},
+    {machine: 'old-box', path: '/old/c.py', name: 'c.py'},
+  ];
+  for (const [n, other] of others.entries()) {
+    send(win, Object.assign({}, mine, other));
+    await waitFor(() => fileTabs(win).length === n + 1, 'the file has a tab');
+    win._testApi.switchToTab(fileTabs(win)[n].id);
+    await waitFor(() => created.length === n + 1, 'and its editor');
+    created[n].editor._type('print(2)\n');
+    click(win, saveButton(win));
+  }
+  assert.deepStrictEqual(
+    msgs(posted, 'saveFile').map(m => m.workDir),
+    ['/srv/train', '/srv/proj', '/old'],
+  );
+}
+
 async function testTheSamePathOnTwoMachinesIsTwoFiles() {
   const {win, posted, created} = boot();
   const chat = win._testApi.getActiveTabId();
@@ -849,6 +922,10 @@ const tests = [
   [
     'a file of the machine is saved and reloaded there',
     testAFileOfTheMachineIsSavedAndReloadedThere,
+  ],
+  [
+    "the views browse the folder of the chat's project on the machine",
+    testTheViewsBrowseTheFolderOfTheChatsProject,
   ],
   [
     'the same path on two machines is two files',

@@ -40,12 +40,17 @@ class TestCommandFieldSanitizing(IsolatedAsyncioTestCase):
     async def _roundtrip(
         self, payloads: list[dict[str, Any]], reply_type: str, forbidden: str = "",
     ) -> dict[str, Any]:
-        """Authenticate, send *payloads* in order, return the first
-        reply of *reply_type*; fail on a *forbidden* reply before it."""
+        """Authenticate as a local client, send *payloads* in order, return the first
+        reply of *reply_type*; fail on a *forbidden* reply before it.
+
+        Explicit ``workDir`` outside the daemon folder is a local-owner capability
+        (token-less loopback clients are confined to their admitted workspace).
+        """
+        token = json.loads(Path(self.server._local_endpoint_file).read_text())["token"]
         async with connect(
             f"wss://127.0.0.1:{self.server.port}/ws", ssl=no_verify_ssl(),
         ) as ws:
-            await ws.send(json.dumps({"type": "auth", "password": ""}))
+            await ws.send(json.dumps({"type": "auth", "token": token}))
             await recv_until(ws.recv, "auth_ok")
             for payload in payloads:
                 await ws.send(json.dumps(payload))

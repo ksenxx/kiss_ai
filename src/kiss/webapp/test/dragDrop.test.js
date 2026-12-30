@@ -23,12 +23,21 @@
 //   that a file let go beside a drop zone never replaces the page;
 //   a tab that is not on show opens under a drag that rests on it;
 // * the "Add to Chat" item of the Explorer's menus, which does what
-//   the drop does for whoever does not drag.
+//   the drop does for whoever does not drag;
+// * what a paste into the composer is: its files, or its text when
+//   the files are a picture of that text;
+// * what the page hands to KISS Office, whose page is in a frame of
+//   another origin: a document that is clicked (one in a format of
+//   old is converted by the daemon first), the files that are dropped
+//   on its Drive, and a file the frame asks to have converted.
 //
 // jsdom has neither a DataTransfer nor a drag: the tests dispatch the
 // events a browser dispatches, each carrying a plain object with the
 // members of a DataTransfer the page uses.  The daemon is the test:
-// it reads what the page posted and answers.
+// it reads what the page posted and answers.  Nor does jsdom deliver
+// a message to a window of another origin: the window of an office
+// frame keeps what the page posts into it (officeOpens), and what the
+// frame says is dispatched as a browser delivers it (frameSays).
 
 'use strict';
 
@@ -55,7 +64,7 @@ const PNG_URL = 'data:image/png;base64,' + PNG_B64;
  */
 function makePage(before) {
   const errors = [];
-  const {win, posted} = harness.makePage({
+  const {win, posted, setLive} = harness.makePage({
     bodyClass: 'remote-chat',
     extraScripts: [
       'marked.min.js',
@@ -90,6 +99,7 @@ function makePage(before) {
   return {
     win,
     posted,
+    setLive,
     errors,
     box: byId(win, 'input-container'),
     inp: byId(win, 'task-input'),
@@ -171,7 +181,7 @@ function fileEntry(file) {
 
 /** A file larger than a drop uploads; only its size is ever asked. */
 function hugeFile(name) {
-  return {name, size: 25 * 1024 * 1024};
+  return {name, size: 32 * 1024 * 1024 + 1};
 }
 
 /** The page's upload number *count* (from 1), once it is sent. */
@@ -382,6 +392,244 @@ function errorChips(win) {
   return chips(win)
     .filter(chip => chip.error)
     .map(chip => chip.name);
+}
+
+/**
+ * What a paste finds on the clipboard: *held* is {text, html, files},
+ * the text under its types and each file as an item of kind 'file'
+ * too, as a browser lists them.
+ */
+function clipboard(held) {
+  const files = held.files || [];
+  const dt = transfer({
+    files,
+    items: files.map(file => ({kind: 'file', getAsFile: () => file})),
+  });
+  if (held.text) dt.setData('text/plain', held.text);
+  if (held.html) dt.setData('text/html', held.html);
+  if (files.length) dt.types.push('Files');
+  return dt;
+}
+
+/** Paste what *data* holds into *target*, as a browser does; the event. */
+function pasteInto(win, target, data) {
+  const ev = new win.Event('paste', {bubbles: true, cancelable: true});
+  Object.defineProperty(ev, 'clipboardData', {value: data});
+  target.dispatchEvent(ev);
+  return ev;
+}
+
+// The origin of the office of the tests and its address, which the
+// daemon writes as `<relay>/office`; the types of its files.
+const OFFICE = 'https://office.test';
+const OFFICE_AT = OFFICE + '/office';
+const DOCX =
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const XLSX =
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+const OFFICE_ENTRIES = [
+  {name: 'docs', path: WD + '/docs', isDir: true},
+  {name: 'report.docx', path: WD + '/report.docx', isDir: false},
+  {name: 'old.doc', path: WD + '/old.doc', isDir: false},
+  {name: 'sums.xls', path: WD + '/sums.xls', isDir: false},
+  {name: 'notes.md', path: WD + '/notes.md', isDir: false},
+  {name: 'a.png', path: WD + '/a.png', isDir: false},
+  {name: 'LICENSE', path: WD + '/LICENSE', isDir: false},
+];
+
+/**
+ * A page that has KISS Office, whose Explorer lists OFFICE_ENTRIES
+ * under WD.  The page of the enterprise version has the tiles of the
+ * office where a release has placeholders: a tile says it is there.
+ */
+function officePage(before) {
+  const page = makePage(before);
+  ui.openExplorer(page.win, page.posted, OFFICE_ENTRIES);
+  byId(page.win, 'drive-btn').dataset.officeApp = 'drive';
+  return page;
+}
+
+/**
+ * A page that has no KISS Office, as that of a release, whose Explorer
+ * lists OFFICE_ENTRIES under WD: no tile says the office is there.
+ * These suites run on the page of the enterprise version too, whose
+ * tiles say so: there the tiles are unmarked.  The page of a release
+ * (its tiles name the features of the enterprise version) is left as
+ * it is, so that a tile of it which says the office is there fails
+ * the test.
+ */
+function releasePage() {
+  const page = makePage();
+  ui.openExplorer(page.win, page.posted, OFFICE_ENTRIES);
+  if (page.win.document.querySelector('.launcher-tile[data-enterprise]')) {
+    return page;
+  }
+  for (const tile of all(page.win, '.launcher-tile[data-office-app]')) {
+    delete tile.dataset.officeApp;
+  }
+  return page;
+}
+
+/** The apps of the office the page asked the daemon for, in order. */
+function appsAsked(posted) {
+  return ofType(posted, 'officeOpen').map(m => m.app);
+}
+
+/**
+ * The newest office frame of the page.
+ * @returns {{frame: Element, heard: Array<{data: Object,
+ *     origin: string}>}} The frame, and what the page posts into it
+ *     from now on, each message with the origin it is for.
+ */
+function newestOffice(win) {
+  const frame = all(win, 'iframe.office-frame').pop();
+  const heard = [];
+  frame.contentWindow.postMessage = (data, origin) =>
+    heard.push({data, origin});
+  return {frame, heard};
+}
+
+/**
+ * Answer the page's newest officeOpen as the daemon does, with the
+ * signed link *link* of the office; the frame of the tab that opens
+ * (newestOffice).
+ */
+function officeOpens(win, posted, link) {
+  const asked = ofType(posted, 'officeOpen').pop();
+  send(win, {
+    type: 'officeLink',
+    app: asked.app,
+    url: OFFICE_AT + '/#t=' + link,
+    request: asked.request,
+  });
+  return newestOffice(win);
+}
+
+/**
+ * Show the Drive of the office in a tab, as the link of a daemon that
+ * names no click opens it; its frame (newestOffice).
+ */
+function showDrive(win) {
+  send(win, {
+    type: 'officeLink',
+    app: 'drive',
+    url: OFFICE_AT + '/#t=drive',
+  });
+  return newestOffice(win);
+}
+
+/** The nonce the page wrote into the link of the office frame *frame*. */
+function nonceOf(frame) {
+  return new URLSearchParams(new URL(frame.src).hash.slice(1)).get('ai');
+}
+
+/**
+ * The page of *frame* says *data* to the chat page, as a browser
+ * delivers it: from the frame's window, of the office's origin, with
+ * the nonce of its link; *more* says otherwise.
+ */
+function frameSays(win, frame, data, more) {
+  win.dispatchEvent(
+    new win.MessageEvent(
+      'message',
+      Object.assign(
+        {
+          data: Object.assign({nonce: nonceOf(frame)}, data),
+          origin: OFFICE,
+          source: frame.contentWindow,
+        },
+        more,
+      ),
+    ),
+  );
+}
+
+/**
+ * The page of *frame* says hello and the daemon answers `ready`, as it
+ * answers every hello: from then on the frame hears the chat page.
+ */
+function officeReady(win, posted, frame) {
+  frameSays(win, frame, {kissOfficeAi: 1, type: 'hello', id: 'hello'});
+  const hello = ofType(posted, 'officeAi').pop();
+  send(win, {
+    type: 'officeAiReply',
+    bridge: hello.bridge,
+    id: hello.id,
+    event: 'ready',
+    limits: {},
+  });
+}
+
+/** What a frame heard on the files bridge: the messages themselves. */
+function filesHeard(heard) {
+  return heard
+    .map(m => m.data)
+    .filter(data => data.protocol === 'kiss-office-files');
+}
+
+/** The text of the bytes of *blob*. */
+function textIn(win, blob) {
+  return new Promise(resolve => {
+    const reader = new win.FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.readAsText(blob);
+  });
+}
+
+/**
+ * What the page last said of the file *name* that did not open in the
+ * office; '' for nothing.  Each file has a notice of its own.
+ */
+function refused(win, name) {
+  return notice(win, 'office-file-error:' + name);
+}
+
+/**
+ * Answer the newest request for a file of the machine with the file
+ * at *path*, whose bytes are *text*.
+ */
+function answerWithFile(win, posted, path, text, mime) {
+  return answerFile(win, posted, {
+    path,
+    name: path.slice(path.lastIndexOf('/') + 1),
+    base64: btoa(text),
+    mime: mime || 'application/octet-stream',
+  });
+}
+
+/**
+ * A file that a view of the page holds, as the item of a drag (the
+ * file of a message of the user chat), with the bytes *text*; null
+ * for one that cannot be had.  `asked` counts how often the file
+ * itself was asked for.
+ */
+function heldFile(win, name, text) {
+  const item = {
+    kind: 'file',
+    name,
+    type: 'text/plain',
+    size: (text || '').length,
+    asked: 0,
+    get() {
+      item.asked++;
+      return text === null
+        ? Promise.reject(new Error('it was deleted'))
+        : Promise.resolve(new win.File([text], name, {type: 'text/plain'}));
+    },
+  };
+  return item;
+}
+
+/**
+ * Start to drag *items* from a view of the page that names its own
+ * things, as the user chat does: its `dragstart` hands them to the
+ * drag module.  What the drag carries, and the element it began at.
+ */
+function dragHeld(win, items) {
+  const el = win.document.body.appendChild(win.document.createElement('div'));
+  el.addEventListener('dragstart', ev => win.KissDrag.start(ev, items, ''));
+  return {dt: dragFrom(win, el), el};
 }
 
 async function main() {
@@ -1469,7 +1717,7 @@ async function main() {
     );
     assert.strictEqual(
       said(win),
-      'Uploaded 0 of 4 files to repo. Too large (over 24 MB): big.bin.',
+      'Uploaded 0 of 4 files to repo. Too large (over 32 MiB): big.bin.',
     );
     // "Replace": the file is read again and sent to take the place,
     // and the tree, which has listed the others, lists once more.
@@ -1540,7 +1788,7 @@ async function main() {
     await waitFor(() => /^Uploaded 0 of 200/.test(said(win)), 'the summary');
     assert.strictEqual(
       said(win),
-      'Uploaded 0 of 200 files to docs. Too large (over 24 MB): many/f0, ' +
+      'Uploaded 0 of 200 files to docs. Too large (over 32 MiB): many/f0, ' +
         'many/f1, many/f2 and 197 more. Only the first 200 files were taken.',
     );
     // So it is of 201 files dropped as they are.
@@ -1783,6 +2031,1119 @@ async function main() {
         path: WD + '/out/chart.png',
       },
     ]);
+    assert.deepStrictEqual(errors, []);
+  });
+
+  await test('copied text that comes with a picture of itself is pasted as text', async () => {
+    const {win, inp, errors} = makePage();
+    const png = name =>
+      new win.File([new Uint8Array([137, 80, 78, 71])], name, {
+        type: 'image/png',
+      });
+    // The cells of a spreadsheet, a paragraph of a word processor:
+    // the text, its markup and a picture of it.
+    const cells = pasteInto(
+      win,
+      inp,
+      clipboard({
+        text: 'Name\tTotal\nAda\t12',
+        html: '<table><tr><td>Name</td><td>Total</td></tr></table>',
+        files: [png('image.png')],
+      }),
+    );
+    assert.strictEqual(cells.defaultPrevented, false, 'the browser pastes it');
+    await sleep(5);
+    assert.deepStrictEqual(chipNames(win), [], 'no picture of the text');
+    // A screenshot is a picture and nothing else: attached, as ever.
+    const shot = pasteInto(win, inp, clipboard({files: [png('shot.png')]}));
+    assert.strictEqual(shot.defaultPrevented, true);
+    await chipsSettle(win, 1);
+    assert.deepStrictEqual(chipNames(win), ['shot.png']);
+    assert.deepStrictEqual(errors, []);
+  });
+
+  await test('a paste is its files where its text says no more than they do', async () => {
+    const {win, inp, errors} = makePage();
+    const file = (name, type) => new win.File(['x'], name, {type});
+    const png = name => file(name, 'image/png');
+    const pdf = file('report.pdf', 'application/pdf');
+    const lone = '<meta charset="utf-8"><img src="https://x.test/cat.png">';
+    // [what was copied, what the clipboard holds, what the paste is]
+    const shapes = [
+      ['text alone', {text: 'hello', html: '<p>hello</p>'}, 'text'],
+      [
+        'text and a picture of it',
+        {text: 'hello', files: [png('image.png')]},
+        'text',
+      ],
+      [
+        'text whose markup shows it with a picture',
+        {
+          text: 'hello',
+          html: '<p>hello <img src="a.png"></p>',
+          files: [png('image.png')],
+        },
+        'text',
+      ],
+      [
+        'text whose markup shows two pictures',
+        {
+          text: 'two charts',
+          html: '<img src="a.png"><img src="b.png">',
+          files: [png('image.png')],
+        },
+        'text',
+      ],
+      [
+        'a picture and a line that is not its name',
+        {text: 'Figure 1', files: [png('fig.png')]},
+        'text',
+      ],
+      [
+        'two lines, one of them the name of the picture',
+        {text: 'fig.png\nFigure 1', files: [png('fig.png')]},
+        'text',
+      ],
+      [
+        'a cell of a spreadsheet that holds the name of its picture',
+        {
+          text: 'image.png',
+          html: '<table><tr><td>image.png</td></tr></table>',
+          files: [png('image.png')],
+        },
+        'text',
+      ],
+      [
+        'a picture beside blank text',
+        {text: ' \r\n\t', files: [png('a.png')]},
+        'files',
+      ],
+      ['"Copy image"', {html: lone, files: [png('image.png')]}, 'files'],
+      [
+        '"Copy image" with the address as text',
+        {text: 'https://x.test/cat.png', html: lone, files: [png('image.png')]},
+        'files',
+      ],
+      [
+        'a document of a file manager',
+        {text: 'anything', files: [pdf]},
+        'files',
+      ],
+      [
+        'a picture of the Finder, with its name',
+        {text: 'photo.png', files: [png('photo.png')]},
+        'files',
+      ],
+      [
+        'a picture of GNOME Files, with its path',
+        {text: '/home/ada/photo.png\n', files: [png('photo.png')]},
+        'files',
+      ],
+      [
+        'two pictures of a Windows folder, with their paths',
+        {
+          text: 'C:\\Users\\ada\\a.png\r\nC:\\Users\\ada\\b.png',
+          files: [png('a.png'), png('b.png')],
+        },
+        'files',
+      ],
+      [
+        'two pictures of an older Mac, their names on lines that end in a return',
+        {text: 'one.png\rtwo.png\r', files: [png('one.png'), png('two.png')]},
+        'files',
+      ],
+    ];
+    let attached = 0;
+    for (const [what, held, choice] of shapes) {
+      const data = clipboard(held);
+      assert.strictEqual(win.KissDrag.pasteChoice(data), choice, what);
+      const taken = choice === 'files';
+      assert.strictEqual(
+        pasteInto(win, inp, data).defaultPrevented,
+        taken,
+        what,
+      );
+      attached += taken ? (held.files || []).length : 0;
+    }
+    await chipsSettle(win, attached);
+    assert.strictEqual(attached, 10);
+    // A clipboard that tells less than a browser's: its items alone
+    // (the files are asked of them), items whose picture the list of
+    // files leaves out (the chat attaches what the items give), an
+    // item that gives no file (a picture another device has not sent
+    // yet), nothing at all.
+    const bare = {items: [{kind: 'file', getAsFile: () => png('bare.png')}]};
+    assert.strictEqual(win.KissDrag.pasteChoice(bare), 'files');
+    assert.strictEqual(pasteInto(win, inp, bare).defaultPrevented, true);
+    const unlisted = clipboard({});
+    unlisted.items = [{kind: 'file', getAsFile: () => png('unlisted.png')}];
+    assert.deepStrictEqual(plain(unlisted.files), []);
+    assert.strictEqual(win.KissDrag.pasteChoice(unlisted), 'files');
+    assert.strictEqual(pasteInto(win, inp, unlisted).defaultPrevented, true);
+    const unsent = {items: [{kind: 'file', getAsFile: () => null}]};
+    assert.strictEqual(win.KissDrag.pasteChoice(unsent), 'text');
+    assert.strictEqual(pasteInto(win, inp, unsent).defaultPrevented, false);
+    assert.strictEqual(win.KissDrag.pasteChoice({}), 'text');
+    assert.strictEqual(win.KissDrag.pasteChoice(null), 'text');
+    assert.strictEqual(pasteInto(win, inp, null).defaultPrevented, false);
+    await chipsSettle(win, attached + 2);
+    assert.deepStrictEqual(errors, []);
+  });
+
+  await test('a file that a view of the page holds is attached or uploaded where it is dropped', async () => {
+    const {win, posted, inp, errors} = explorerPage();
+    const docs = explorerRow(win, WD + '/docs');
+    /** Drag *items* from their view onto *target* and let go. */
+    function drop(items, target) {
+      const {dt, el} = dragHeld(win, items);
+      const dropped = dropOn(win, target, dt);
+      fire(win, el, 'dragend', dt);
+      return {dt, effect: dropped.effect};
+    }
+    // On the chat: the file is asked for at the drop, and attached.
+    const memo = heldFile(win, 'memo.txt', 'hello');
+    const onChat = drop([memo], inp);
+    assert.strictEqual(onChat.dt.getData('text/plain'), '', 'it has no path');
+    assert.strictEqual(onChat.effect, 'copy');
+    await chipsSettle(win, 1);
+    assert.deepStrictEqual([chipNames(win), memo.asked], [['memo.txt'], 1]);
+    assert.deepStrictEqual(fileRequests(posted), [], 'no file of a machine');
+    // On a folder of the Explorer: uploaded there.
+    assert.strictEqual(drop([memo], docs).effect, 'copy');
+    const sent = await upload(posted, 1);
+    assert.deepStrictEqual(
+      [sent.path, sent.name, sent.data],
+      [WD + '/docs', 'memo.txt', btoa('hello')],
+    );
+    answerAction(win, sent, {ok: true, path: WD + '/docs/memo.txt'});
+    assert.strictEqual(said(win), 'Uploaded 1 file to docs.');
+    // One that cannot be had is named; one over 32 MiB is not sent.
+    const big = {
+      kind: 'file',
+      name: 'big.bin',
+      type: '',
+      size: 32 * 1024 * 1024 + 1,
+      get: () => Promise.resolve(hugeFile('big.bin')),
+    };
+    drop([heldFile(win, 'gone.txt', null), big], docs);
+    await waitFor(() => /gone/.test(said(win)), 'the summary');
+    assert.strictEqual(
+      said(win),
+      'Uploaded 0 of 1 file to docs. Too large (over 32 MiB): big.bin. ' +
+        'Could not be read: gone.txt.',
+    );
+    // In the chat, one that cannot be had is a chip that says why.
+    drop([heldFile(win, 'gone.txt', null)], inp);
+    await waitFor(() => errorChips(win).length === 1, 'the chip says so');
+    assert.deepStrictEqual(errorChips(win), ['gone.txt: it was deleted']);
+    assert.deepStrictEqual(errors, []);
+  });
+
+  await test('what of the page is dropped on KISS Office goes into its Drive', async () => {
+    const {win, posted, errors} = officePage();
+    const body = win.document.body;
+    const {frame, heard} = showDrive(win);
+    const view = frame.parentElement;
+    // What jsdom lacks of a browser: where the frame is in the window.
+    frame.getBoundingClientRect = () => ({left: 300, top: 40});
+    const at = {clientX: 420, clientY: 100};
+    // While a thing of the page is dragged the frame gives the pointer
+    // to the page (main.css), so the drag over the office is the page's.
+    const row = explorerRow(win, WD + '/report.docx');
+    let dt = dragFrom(win, row);
+    const over = fire(win, view, 'dragover', dt, at);
+    assert.ok(body.classList.contains('dragging-items'));
+    assert.deepStrictEqual(
+      [over.defaultPrevented, dt.dropEffect, view.className],
+      [true, 'copy', 'content-tab-view office-tab-view drop-target'],
+    );
+    fire(win, view, 'drop', dt, at);
+    fire(win, row, 'dragend', dt);
+    assert.ok(!body.classList.contains('dragging-items'));
+    assert.ok(!view.classList.contains('drop-target'));
+    // The page of the frame has not said hello yet, and hears nothing
+    // until it has: the file is not fetched for it.
+    assert.strictEqual(
+      said(win),
+      'KISS Office is still opening. Drop the files again in a moment.',
+    );
+    assert.deepStrictEqual(fileRequests(posted), []);
+    officeReady(win, posted, frame);
+    dt = dragFrom(win, row);
+    assert.strictEqual(dropOn(win, view, dt, at).effect, 'copy');
+    fire(win, row, 'dragend', dt);
+    // The file is fetched from the daemon and handed to the frame, for
+    // the office's origin, with the point of the frame it was let go at.
+    answerWithFile(win, posted, WD + '/report.docx', 'docx bytes', DOCX);
+    await waitFor(() => filesHeard(heard).length === 1, 'the file is put');
+    const [put] = filesHeard(heard);
+    assert.strictEqual(heard.find(m => m.data === put).origin, OFFICE);
+    assert.deepStrictEqual(
+      [put.version, put.nonce, put.op, put.id, put.x, put.y],
+      [1, nonceOf(frame), 'put', 'put-1', 120, 60],
+    );
+    assert.deepStrictEqual(
+      [put.files.length, put.files[0].name, await textIn(win, put.files[0])],
+      [1, 'report.docx', 'docx bytes'],
+    );
+    // A file of the machine comes whole, an empty one too: the Drive
+    // keeps what the composer would only name by its path.
+    dt = dragFrom(win, row);
+    dropOn(win, view, dt, at);
+    fire(win, row, 'dragend', dt);
+    answerWithFile(win, posted, WD + '/report.docx', '', DOCX);
+    await waitFor(() => filesHeard(heard).length === 2, 'the file is put');
+    const [empty] = filesHeard(heard)[1].files;
+    assert.deepStrictEqual([empty.name, empty.size], ['report.docx', 0]);
+    // What a view holds goes the same way, without the daemon; a file
+    // that cannot be had is named.
+    const held = dragHeld(win, [
+      heldFile(win, 'memo.txt', 'hello'),
+      heldFile(win, 'gone.txt', null),
+    ]);
+    assert.strictEqual(dropOn(win, view, held.dt, at).effect, 'copy');
+    fire(win, held.el, 'dragend', held.dt);
+    await waitFor(() => filesHeard(heard).length === 3, 'the file is put');
+    assert.deepStrictEqual(
+      plain(filesHeard(heard)[2].files.map(file => file.name)),
+      ['memo.txt'],
+    );
+    assert.strictEqual(said(win), 'Could not be put into the Drive: gone.txt.');
+    // A folder is not taken: the page has no folder of a machine whole.
+    dt = dragFrom(win, explorerRow(win, WD + '/docs'));
+    assert.strictEqual(dropOn(win, view, dt, at).effect, 'copy');
+    fire(win, row, 'dragend', dt);
+    assert.strictEqual(
+      said(win),
+      'A folder cannot be dropped on KISS Office. Drop its files.',
+    );
+    await sleep(0);
+    assert.strictEqual(filesHeard(heard).length, 3, 'nothing more is put');
+    // Files of the computer are the frame's own drag: it keeps the
+    // pointer, and the page takes none of them over the office.
+    const mine = fromComputer(win, [{name: 'x.txt', text: 'x'}]);
+    assert.strictEqual(dropOn(win, view, mine, at).effect, 'none');
+    assert.ok(!body.classList.contains('dragging-items'));
+    fire(win, body, 'dragend', mine);
+    assert.deepStrictEqual(errors, []);
+  });
+
+  await test('a document clicked in the Explorer opens in KISS Office', async () => {
+    const {win, posted, setLive, errors} = officePage();
+    const path = WD + '/report.docx';
+    click(win, explorerRow(win, path));
+    // The file comes as a dropped one does, bytes and all; no tab of
+    // this page shows it.
+    const req = answerWithFile(win, posted, path, 'docx bytes', DOCX);
+    assert.deepStrictEqual([req.path, req.download], [path, true]);
+    await waitFor(() => appsAsked(posted).length === 1, 'the app is asked');
+    assert.deepStrictEqual(appsAsked(posted), ['doc']);
+    assert.strictEqual(ofType(posted, 'openFile').length, 1);
+    // A tab of Documents on the signed link, and no blank document.
+    const {frame, heard} = officeOpens(win, posted, 1);
+    assert.match(
+      frame.src,
+      /^https:\/\/office\.test\/office\/#t=1&ai=[0-9a-f]{32}$/,
+    );
+    assert.strictEqual(frame.title, 'KISS Documents');
+    // The frame hears the page once its hello is answered: then the
+    // file is handed over, for the office's origin, once.
+    assert.deepStrictEqual(heard, []);
+    officeReady(win, posted, frame);
+    officeReady(win, posted, frame);
+    assert.deepStrictEqual(
+      heard.map(m => [m.data.type || m.data.op, m.origin]),
+      [
+        ['ready', OFFICE],
+        ['import', OFFICE],
+        ['ready', OFFICE],
+      ],
+    );
+    const [given] = filesHeard(heard);
+    assert.deepStrictEqual(
+      [given.version, given.nonce, given.id, given.file.name, given.file.type],
+      [1, nonceOf(frame), 'import-1', 'report.docx', DOCX],
+    );
+    assert.strictEqual(await textIn(win, given.file), 'docx bytes');
+    // The office shows the file: no tab of this page does.
+    assert.strictEqual(ofType(posted, 'openFile').length, 1);
+    // What keeps a file from opening is said: the daemon's reason, a
+    // folder under the name of a document, a name the daemon corrects
+    // to one the office does not open.
+    const row = explorerRow(win, path);
+    ui.key(win, row, 'Enter');
+    answerFile(win, posted, {error: 'File not found: ' + path});
+    await waitFor(() => refused(win, 'report.docx'), 'the reason is said');
+    assert.strictEqual(
+      refused(win, 'report.docx'),
+      'report.docx: File not found: ' + path,
+    );
+    click(win, row);
+    answerFile(win, posted, {path, name: 'report.docx', isDirectory: true});
+    await waitFor(
+      () => /folder/.test(refused(win, 'report.docx')),
+      'the reason is said',
+    );
+    assert.strictEqual(
+      refused(win, 'report.docx'),
+      'report.docx: It is a folder.',
+    );
+    click(win, row);
+    answerFile(win, posted, {path: WD + '/x.bin', name: 'x.bin', base64: ''});
+    await waitFor(() => refused(win, 'x.bin'), 'the reason is said');
+    assert.strictEqual(
+      refused(win, 'x.bin'),
+      'x.bin: KISS Office does not open this kind of file.',
+    );
+    assert.deepStrictEqual(appsAsked(posted), ['doc']);
+    // A file whose frame can never hear of it is named: the hello of
+    // its page finds no connection to the daemon.
+    click(win, row);
+    answerWithFile(win, posted, path, 'docx bytes', DOCX);
+    await waitFor(() => appsAsked(posted).length === 2, 'the app is asked');
+    const late = officeOpens(win, posted, 2);
+    setLive(false);
+    frameSays(win, late.frame, {kissOfficeAi: 1, type: 'hello', id: 'h'});
+    assert.strictEqual(
+      refused(win, 'report.docx'),
+      'report.docx: KISS Sorcar has lost the connection to its daemon.',
+    );
+    assert.deepStrictEqual(late.heard, []);
+    assert.deepStrictEqual(errors, []);
+  });
+
+  await test('a clicked document that KISS Office does not open opens in a tab of this page', async () => {
+    const {win, posted, errors} = officePage();
+    /** The files the page asked the daemon to show in a tab of its own. */
+    const shown = () =>
+      ofType(posted, 'openFile')
+        .filter(m => /^open:\d+$/.test(m.token))
+        .map(m => [m.path, m.workDir, m.tabId]);
+    /** The daemon refuses the app asked for last, as one signed out does. */
+    function officeRefuses() {
+      const {app, request} = ofType(posted, 'officeOpen').pop();
+      send(win, {type: 'officeLink', app, request, error: 'Sign in first.'});
+    }
+    // What a click on a file that is no document asks the daemon for.
+    click(win, explorerRow(win, WD + '/LICENSE'));
+    const [[, workDir, tabId]] = shown();
+    const path = WD + '/report.docx';
+    const row = explorerRow(win, path);
+    const here = [path, workDir, tabId];
+    // The office is refused: the reason is said, then the file opens
+    // as a release opens it.
+    click(win, row);
+    answerWithFile(win, posted, path, 'docx bytes', DOCX);
+    await waitFor(() => appsAsked(posted).length === 1, 'the app is asked');
+    assert.strictEqual(shown().length, 1, 'the office comes first');
+    officeRefuses();
+    assert.strictEqual(
+      notice(win, 'office-open-error-doc'),
+      'Documents: Sign in first.',
+    );
+    assert.deepStrictEqual(shown().slice(1), [here]);
+    // So does a file that is not converted, one that does not come and
+    // one that comes under a name the office does not open.
+    click(win, explorerRow(win, WD + '/old.doc'));
+    answerWithFile(win, posted, WD + '/old.doc', 'doc bytes');
+    await waitFor(() => ofType(posted, 'officeConvert').length, 'converted');
+    send(win, {
+      type: 'officeConverted',
+      request: ofType(posted, 'officeConvert')[0].request,
+      error: 'LibreOffice is not installed on this machine.',
+    });
+    await waitFor(() => shown().length === 3, 'it opens here');
+    click(win, row);
+    answerFile(win, posted, {error: 'File not found: ' + path});
+    await waitFor(() => shown().length === 4, 'it opens here');
+    click(win, row);
+    answerFile(win, posted, {path: WD + '/x.bin', name: 'x.bin', base64: ''});
+    await waitFor(() => shown().length === 5, 'it opens here');
+    assert.deepStrictEqual(shown().slice(2), [
+      [WD + '/old.doc', workDir, tabId],
+      here,
+      here,
+    ]);
+    // The menu asks for the office alone: the files it does not open
+    // are named, and none opens here.
+    const notes = explorerRow(win, WD + '/notes.md');
+    notes.dispatchEvent(
+      new win.MouseEvent('click', {bubbles: true, ctrlKey: true}),
+    );
+    const before = fileRequests(posted).length;
+    runMenuItem(win, notes, 'Open in KISS Office');
+    for (const req of fileRequests(posted).slice(before)) {
+      send(win, {
+        type: 'fileContent',
+        token: req.token,
+        tabId: req.tabId,
+        path: req.path,
+        name: req.path.slice(WD.length + 1),
+        base64: '',
+      });
+    }
+    await waitFor(() => appsAsked(posted).length === 2, 'the app is asked');
+    officeRefuses();
+    assert.strictEqual(appsAsked(posted).length, 3, 'then the second file');
+    officeRefuses();
+    assert.strictEqual(shown().length, 5);
+    // A clicked file opens for the chat of its click, whatever chat is
+    // on screen when the office is refused: "+" leaves a busy chat
+    // open.
+    send(win, {type: 'setTaskText', text: 'a task', tabId});
+    send(win, {type: 'status', running: true, tabId});
+    click(win, row);
+    answerWithFile(win, posted, path, 'docx bytes', DOCX);
+    await waitFor(() => appsAsked(posted).length === 4, 'the app is asked');
+    click(win, byId(win, 'new-chat-btn'));
+    assert.notStrictEqual(win._testApi.getActiveTabId(), tabId);
+    officeRefuses();
+    assert.deepStrictEqual(shown().slice(5), [here]);
+    assert.deepStrictEqual(errors, []);
+  });
+
+  await test('a release, which has no KISS Office, opens a document as it did', () => {
+    const {win, posted, errors} = releasePage();
+    const row = explorerRow(win, WD + '/report.docx');
+    click(win, row);
+    const [asked] = ofType(posted, 'openFile');
+    assert.deepStrictEqual(
+      [asked.path, asked.download, fileRequests(posted).length],
+      [WD + '/report.docx', undefined, 0],
+    );
+    ui.rightClick(win, row);
+    assert.ok(ui.menuItem(win, 'Open to the Side'));
+    assert.ok(!ui.menuItem(win, 'Open in KISS Office'));
+    assert.deepStrictEqual(errors, []);
+  });
+
+  await test('a file in a format of old is converted before KISS Office opens it', async () => {
+    const {win, posted, setLive, errors} = officePage();
+    const path = WD + '/old.doc';
+    const row = explorerRow(win, path);
+    /** The conversions the page asked the daemon for. */
+    const conversions = () => ofType(posted, 'officeConvert');
+    /** Open the file; the conversion the daemon is asked for. */
+    async function open(count) {
+      click(win, row);
+      answerWithFile(win, posted, path, 'doc bytes');
+      await waitFor(() => conversions().length === count, 'it is converted');
+      return conversions()[count - 1];
+    }
+    let asked = await open(1);
+    assert.deepStrictEqual(
+      [asked.name, asked.data, typeof asked.request],
+      ['old.doc', btoa('doc bytes'), 'string'],
+    );
+    assert.deepStrictEqual(appsAsked(posted), [], 'not before it is converted');
+    send(win, {
+      type: 'officeConverted',
+      request: asked.request,
+      name: 'old.docx',
+      data: btoa('docx bytes'),
+    });
+    await waitFor(() => appsAsked(posted).length === 1, 'the app is asked');
+    assert.deepStrictEqual(appsAsked(posted), ['doc']);
+    const {frame, heard} = officeOpens(win, posted, 1);
+    officeReady(win, posted, frame);
+    const [given] = filesHeard(heard);
+    assert.deepStrictEqual(
+      [given.op, given.file.name, given.file.type],
+      ['import', 'old.docx', DOCX],
+    );
+    assert.strictEqual(await textIn(win, given.file), 'docx bytes');
+    // The daemon's reason for no conversion is said; nothing opens.
+    asked = await open(2);
+    send(win, {
+      type: 'officeConverted',
+      request: asked.request,
+      error: 'LibreOffice is not installed on this machine.',
+      code: 'no_converter',
+    });
+    await waitFor(() => refused(win, 'old.doc'), 'the reason is said');
+    assert.strictEqual(
+      refused(win, 'old.doc'),
+      'old.doc: LibreOffice is not installed on this machine.',
+    );
+    // An answer that names no reason has one; a second answer to the
+    // same conversion is dropped.
+    asked = await open(3);
+    send(win, {type: 'officeConverted', request: asked.request});
+    await waitFor(
+      () => /could not/.test(refused(win, 'old.doc')),
+      'the reason is said',
+    );
+    assert.strictEqual(
+      refused(win, 'old.doc'),
+      'old.doc: The file could not be converted.',
+    );
+    send(win, {type: 'officeConverted', request: asked.request, data: 'eA=='});
+    // The connection drops: a conversion under way has no answer.
+    const LOST = ': KISS Sorcar has lost the connection to its daemon.';
+    asked = await open(4);
+    send(win, {type: 'daemonStatus', connected: false});
+    await waitFor(
+      () => /lost/.test(refused(win, 'old.doc')),
+      'the reason is said',
+    );
+    assert.strictEqual(refused(win, 'old.doc'), 'old.doc' + LOST);
+    toast(win, 'office-file-error:old.doc').remove();
+    // It drops again with three files under way, one in a tab whose
+    // page has not said hello, one whose app is asked for and one the
+    // daemon converts: none arrives, and each is named.
+    send(win, {type: 'daemonStatus', connected: true});
+    asked = await open(5);
+    send(win, {
+      type: 'officeConverted',
+      request: asked.request,
+      name: 'old.docx',
+      data: btoa('docx bytes'),
+    });
+    await waitFor(() => appsAsked(posted).length === 2, 'the app is asked');
+    const unheard = officeOpens(win, posted, 2);
+    click(win, explorerRow(win, WD + '/report.docx'));
+    answerWithFile(win, posted, WD + '/report.docx', 'docx bytes', DOCX);
+    await waitFor(() => appsAsked(posted).length === 3, 'the app is asked');
+    click(win, explorerRow(win, WD + '/sums.xls'));
+    answerWithFile(win, posted, WD + '/sums.xls', 'xls bytes');
+    await waitFor(() => conversions().length === 6, 'it is converted');
+    send(win, {type: 'daemonStatus', connected: false});
+    await waitFor(() => refused(win, 'sums.xls'), 'the reason is said');
+    const three = ['old.docx', 'report.docx', 'sums.xls'];
+    assert.deepStrictEqual(
+      three.map(name => refused(win, name)),
+      three.map(name => name + LOST),
+    );
+    assert.deepStrictEqual(filesHeard(unheard.heard), []);
+    // While the connection is down no file leaves for a conversion.
+    send(win, {type: 'daemonStatus', connected: true});
+    setLive(false);
+    click(win, row);
+    answerWithFile(win, posted, path, 'doc bytes');
+    await waitFor(() => refused(win, 'old.doc'), 'the reason is said');
+    assert.strictEqual(refused(win, 'old.doc'), 'old.doc' + LOST);
+    assert.strictEqual(conversions().length, 6);
+    assert.deepStrictEqual(appsAsked(posted), ['doc', 'doc', 'doc']);
+    assert.deepStrictEqual(errors, []);
+  });
+
+  await test('a document too large to come whole is fetched from its link, or said to be too large', async () => {
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, {'content-type': DOCX});
+      res.end('large bytes');
+    });
+    // Closed in the `finally` whatever fails first, the listen included.
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolve);
+      });
+      const link = 'http://127.0.0.1:' + server.address().port + '/file/t';
+      const {win, posted, tabId, errors} = officePage();
+      const path = WD + '/report.docx';
+      const tooLarge = {error: 'File too large to display: ' + path};
+      // What the daemon says of such a file when no download is asked.
+      const card = Object.assign(
+        {path, name: 'report.docx', unsupported: true, tooLarge: true},
+        tooLarge,
+      );
+      click(win, explorerRow(win, path));
+      answerFile(win, posted, tooLarge);
+      // Asked again, without the bytes: the daemon names the link.
+      await waitFor(() => fileRequests(posted).length === 2, 'asked again');
+      assert.strictEqual(fileRequests(posted)[1].download, false);
+      answerFile(win, posted, Object.assign({url: link}, card));
+      await waitFor(() => appsAsked(posted).length === 1, 'the app is asked');
+      const {frame, heard} = officeOpens(win, posted, 1);
+      officeReady(win, posted, frame);
+      const [given] = filesHeard(heard);
+      assert.deepStrictEqual(
+        [given.file.name, given.file.type, await textIn(win, given.file)],
+        ['report.docx', DOCX, 'large bytes'],
+      );
+      // A file beyond what the link gives whole has its limit said.
+      click(win, explorerRow(win, path));
+      answerFile(win, posted, tooLarge);
+      await waitFor(() => fileRequests(posted).length === 4, 'asked again');
+      answerFile(
+        win,
+        posted,
+        Object.assign({url: link, noDownload: true}, card),
+      );
+      await waitFor(() => refused(win, 'report.docx'), 'the limit is said');
+      assert.strictEqual(
+        refused(win, 'report.docx'),
+        'report.docx: The file is too large to open from here: at most 64 MiB.',
+      );
+      // The link of a file of another machine is not in the page's
+      // reach: nothing more is asked of that machine.
+      send(win, {
+        type: 'machines',
+        machines: [
+          {name: 'here', local: true, status: 'reachable'},
+          {
+            name: 'box',
+            label: 'Box',
+            status: 'reachable',
+            address: 'ssh me@box',
+          },
+        ],
+        checkedAt: 1,
+      });
+      send(win, {type: 'tabMachine', tabId, machine: 'box'});
+      // The chat runs on that machine: a path it names is a file there.
+      send(win, {type: 'prompt', text: 'see ' + path + ' today'});
+      await waitFor(() => ofType(posted, 'checkPaths').length, 'it is checked');
+      const check = ofType(posted, 'checkPaths').pop();
+      send(win, {
+        type: 'pathsExist',
+        results: Object.fromEntries(check.paths.map(p => [p, true])),
+        workDir: check.workDir,
+        tabId: check.tabId,
+        machine: check.machine,
+      });
+      await waitFor(
+        () => win.document.querySelector('.kiss-filelink[data-path]'),
+        'the path becomes a link',
+      );
+      click(win, win.document.querySelector('.kiss-filelink[data-path]'));
+      assert.strictEqual(answerFile(win, posted, tooLarge).machine, 'box');
+      await waitFor(
+        () => /machine/.test(refused(win, 'report.docx')),
+        'the limit is said',
+      );
+      assert.strictEqual(
+        refused(win, 'report.docx'),
+        'report.docx: The file is too large to open from here: ' +
+          'at most 24 MiB from another machine.',
+      );
+      assert.strictEqual(fileRequests(posted).length, 5);
+      assert.deepStrictEqual(appsAsked(posted), ['doc']);
+      assert.deepStrictEqual(errors, []);
+    } finally {
+      server.close();
+    }
+  });
+
+  await test("the Explorer's menu opens files in KISS Office, each in a tab of its own", async () => {
+    const {win, posted, errors} = officePage();
+    const row = name => explorerRow(win, WD + '/' + name);
+    /** Whether the menu of *el* offers the office. */
+    function offered(el) {
+      ui.rightClick(win, el);
+      return !!ui.menuItem(win, 'Open in KISS Office');
+    }
+    // For what an app of the office opens: also the text and the tables
+    // that a click shows in this page.  Not for a picture, a file whose
+    // name has no ending, or a folder.
+    assert.deepStrictEqual(
+      ['report.docx', 'notes.md', 'a.png', 'LICENSE', 'docs'].map(n =>
+        offered(row(n)),
+      ),
+      [true, true, false, false, false],
+    );
+    click(win, row('notes.md'));
+    assert.deepStrictEqual(fileRequests(posted), [], 'a click shows it here');
+    runMenuItem(win, row('notes.md'), 'Open in KISS Office');
+    answerWithFile(win, posted, WD + '/notes.md', '# notes');
+    await waitFor(() => appsAsked(posted).length === 1, 'the app is asked');
+    assert.deepStrictEqual(appsAsked(posted), ['doc']);
+    const notes = officeOpens(win, posted, 1);
+    officeReady(win, posted, notes.frame);
+    assert.strictEqual(filesHeard(notes.heard)[0].file.name, 'notes.md');
+    // Several files: each is fetched, and the apps are asked for one
+    // at a time, the daemon having one link under way.
+    click(win, row('report.docx'));
+    const ctrl = {bubbles: true, ctrlKey: true};
+    row('sums.xls').dispatchEvent(new win.MouseEvent('click', ctrl));
+    row('a.png').dispatchEvent(new win.MouseEvent('click', ctrl));
+    const before = fileRequests(posted).length;
+    runMenuItem(win, row('sums.xls'), 'Open in KISS Office');
+    const asked = fileRequests(posted).slice(before);
+    assert.deepStrictEqual(
+      asked.map(m => m.path),
+      [WD + '/report.docx', WD + '/sums.xls'],
+    );
+    /** Answer the request *req* with the bytes *text*. */
+    function answer(req, text) {
+      const name = req.path.slice(req.path.lastIndexOf('/') + 1);
+      send(win, {
+        type: 'fileContent',
+        token: req.token,
+        tabId: req.tabId,
+        path: req.path,
+        name,
+        base64: btoa(text),
+        mime: 'application/octet-stream',
+      });
+    }
+    answer(asked[0], 'docx bytes');
+    answer(asked[1], 'xls bytes');
+    await waitFor(
+      () => ofType(posted, 'officeConvert').length === 1,
+      'converted',
+    );
+    const convert = ofType(posted, 'officeConvert')[0];
+    send(win, {
+      type: 'officeConverted',
+      request: convert.request,
+      name: 'sums.xlsx',
+      data: btoa('xlsx bytes'),
+    });
+    await sleep(0);
+    assert.deepStrictEqual(appsAsked(posted), ['doc', 'doc'], 'one at a time');
+    const report = officeOpens(win, posted, 2);
+    assert.deepStrictEqual(appsAsked(posted), ['doc', 'doc', 'sheet']);
+    const sums = officeOpens(win, posted, 3);
+    officeReady(win, posted, sums.frame);
+    officeReady(win, posted, report.frame);
+    const given = [report, sums].map(tab => filesHeard(tab.heard)[0].file);
+    assert.deepStrictEqual(
+      given.map(file => [file.name, file.type]),
+      [
+        ['report.docx', ''],
+        ['sums.xlsx', XLSX],
+      ],
+    );
+    assert.deepStrictEqual(
+      [report.frame.title, sums.frame.title],
+      ['KISS Documents', 'KISS Spreadsheets'],
+    );
+    assert.deepStrictEqual(errors, []);
+  });
+
+  await test('a file goes into the tab of the link that answers its own request', async () => {
+    const {win, posted, errors} = officePage();
+    const path = WD + '/report.docx';
+    /** Click the document; the request for its app, once it is sent. */
+    async function open(count) {
+      click(win, explorerRow(win, path));
+      answerWithFile(win, posted, path, 'docx bytes', DOCX);
+      await waitFor(() => appsAsked(posted).length === count, 'it is asked');
+      return ofType(posted, 'officeOpen')[count - 1];
+    }
+    /** The names of the files the page of *office* is handed, once ready. */
+    function handed(office) {
+      officeReady(win, posted, office.frame);
+      return filesHeard(office.heard).map(m => m.file.name);
+    }
+    /** The office frames of the page. */
+    const frames = () => all(win, 'iframe.office-frame').length;
+    // The page of the Drive wants KISS Connect shown: a link of
+    // another kind is under way when the document is clicked.
+    const drive = showDrive(win);
+    frameSays(win, drive.frame, {
+      protocol: 'kiss-office-google',
+      version: 1,
+      op: 'connect',
+    });
+    const [connect] = ofType(posted, 'connectOpen');
+    const first = await open(1);
+    // A link of the app under the token of that other request is not
+    // the document's: its tab gets no file, and the document waits.
+    send(win, {
+      type: 'officeLink',
+      app: 'doc',
+      url: OFFICE_AT + '/#t=other',
+      request: connect.request,
+    });
+    assert.deepStrictEqual(handed(newestOffice(win)), []);
+    assert.deepStrictEqual(appsAsked(posted), ['doc']);
+    // A daemon of old names no request and answers them in order: its
+    // link of another app takes the place of the document's answer,
+    // so the document's app is asked for again.
+    showDrive(win);
+    assert.deepStrictEqual(appsAsked(posted), ['doc', 'doc']);
+    // The answer to the first request is awaited no more; the answer
+    // to the second brings the tab the document goes into.
+    const before = frames();
+    send(win, {
+      type: 'officeLink',
+      app: 'doc',
+      url: OFFICE_AT + '/#t=first',
+      request: first.request,
+    });
+    assert.strictEqual(frames(), before);
+    assert.deepStrictEqual(handed(officeOpens(win, posted, 2)), [
+      'report.docx',
+    ]);
+    // A link of the document's app that names no request is its answer.
+    await open(3);
+    send(win, {type: 'officeLink', app: 'doc', url: OFFICE_AT + '/#t=3'});
+    assert.deepStrictEqual(handed(newestOffice(win)), ['report.docx']);
+    assert.deepStrictEqual(appsAsked(posted), ['doc', 'doc', 'doc']);
+    assert.deepStrictEqual(errors, []);
+  });
+
+  await test('a document named in a transcript opens in KISS Office', async () => {
+    // The daemon finds the files of a transcript until they are gone.
+    let gone = false;
+    const found = msg => Object.fromEntries(msg.paths.map(p => [p, !gone]));
+    const {win, posted, errors} = makePage(w =>
+      harness.answerCheckPaths(w, found),
+    );
+    byId(win, 'drive-btn').dataset.officeApp = 'drive';
+    /** The files the page asked the daemon to show in a tab of its own. */
+    const shown = () =>
+      ofType(posted, 'openFile')
+        .filter(m => /^open:\d+$/.test(m.token))
+        .map(m => [m.path, m.line, m.workDir, m.tabId]);
+    /** The daemon refuses the app asked for last, as one signed out does. */
+    function officeRefuses() {
+      const {app, request} = ofType(posted, 'officeOpen').pop();
+      send(win, {type: 'officeLink', app, request, error: 'Sign in first.'});
+    }
+    // A path is verified in the folder its chat has then, and its file
+    // is opened there whatever folder the chat has at the click.
+    harness.sendWorkDir(win, WD);
+    const tabId = win._testApi.getActiveTabId();
+    send(win, {
+      type: 'prompt',
+      text: 'see ' + WD + '/plan.pptx:3 and ' + WD + '/a.txt today',
+    });
+    await waitFor(
+      () => all(win, '.kiss-filelink[data-path]').length === 2,
+      'the paths become links',
+    );
+    harness.sendWorkDir(win, '/elsewhere');
+    const [slides, text] = all(win, '.kiss-filelink[data-path]');
+    click(win, slides);
+    const req = answerWithFile(win, posted, WD + '/plan.pptx', 'pptx bytes');
+    assert.deepStrictEqual(
+      [req.path, req.download, ofType(posted, 'openFile').length],
+      [WD + '/plan.pptx', true, 1],
+    );
+    await waitFor(() => appsAsked(posted).length === 1, 'the app is asked');
+    assert.deepStrictEqual(appsAsked(posted), ['slides']);
+    const {frame, heard} = officeOpens(win, posted, 1);
+    officeReady(win, posted, frame);
+    assert.strictEqual(filesHeard(heard)[0].file.name, 'plan.pptx');
+    // The office shows the file: no tab of this page does.
+    assert.deepStrictEqual(shown(), []);
+    // Any other file opens in a tab of this page, as it did.
+    click(win, text);
+    const plain = [WD + '/a.txt', undefined, WD, tabId];
+    assert.deepStrictEqual(shown(), [plain]);
+    assert.strictEqual(fileRequests(posted).length, 1);
+    // So does the document when the office is refused: at its line, in
+    // the folder its link was verified in and for the chat of the
+    // click, whatever chat is on screen by then ("+" leaves a busy
+    // chat open).
+    const fallback = [WD + '/plan.pptx', 3, WD, tabId];
+    send(win, {type: 'setTaskText', text: 'a task', tabId});
+    send(win, {type: 'status', running: true, tabId});
+    click(win, slides);
+    answerWithFile(win, posted, WD + '/plan.pptx', 'pptx bytes');
+    await waitFor(() => appsAsked(posted).length === 2, 'the app is asked');
+    click(win, byId(win, 'new-chat-btn'));
+    assert.notStrictEqual(win._testApi.getActiveTabId(), tabId);
+    officeRefuses();
+    assert.deepStrictEqual(shown(), [plain, fallback]);
+    // A link may lose its file while the office is asked (the worktree
+    // of its task is discarded): what the click named is asked for,
+    // and the daemon says what became of it.
+    harness.clickTab(win, tabId);
+    click(win, slides);
+    answerWithFile(win, posted, WD + '/plan.pptx', 'pptx bytes');
+    await waitFor(() => appsAsked(posted).length === 3, 'the app is asked');
+    gone = true;
+    send(win, {type: 'worktree_created', tabId});
+    await waitFor(() => !slides.dataset.path, 'the link is one no more');
+    officeRefuses();
+    assert.deepStrictEqual(shown(), [plain, fallback, fallback]);
+    gone = false;
+    send(win, {type: 'worktree_created', tabId});
+    await waitFor(() => slides.dataset.path, 'the link is one again');
+    // A chat that has closed since the click opens nothing: "+"
+    // retires the idle chat it leaves.
+    send(win, {type: 'status', running: false, tabId});
+    click(win, slides);
+    click(win, byId(win, 'new-chat-btn'));
+    assert.deepStrictEqual(
+      ofType(posted, 'closeTab').map(m => m.tabId),
+      [tabId],
+    );
+    answerFile(win, posted, {error: 'File not found: ' + WD + '/plan.pptx'});
+    await waitFor(() => refused(win, 'plan.pptx'), 'the reason is said');
+    assert.strictEqual(shown().length, 3);
+    assert.deepStrictEqual(errors, []);
+  });
+
+  await test('a frame of the office has a file converted, and only its own frame is heard', async () => {
+    const {win, posted, errors} = officePage();
+    const {frame, heard} = showDrive(win);
+    const other = showDrive(win);
+    const old = new win.File(['xls bytes'], 'sums.xls');
+    const ask = {
+      protocol: 'kiss-office-files',
+      version: 1,
+      op: 'convert',
+      id: 'c1',
+      file: old,
+    };
+    // Not heard: the window of this page, a window with no frame, the
+    // frame at another origin, with another nonce (that of another
+    // office tab too), in another version of the protocol.
+    frameSays(win, frame, ask, {source: win});
+    frameSays(win, frame, ask, {source: null});
+    frameSays(win, frame, ask, {origin: 'https://evil.test'});
+    frameSays(win, frame, Object.assign({}, ask, {nonce: 'wrong'}));
+    frameSays(
+      win,
+      frame,
+      Object.assign({}, ask, {nonce: nonceOf(other.frame)}),
+    );
+    frameSays(win, frame, Object.assign({}, ask, {version: 2}));
+    // Heard, and nothing to do: what became of a file the page gave.
+    frameSays(win, frame, Object.assign({}, ask, {op: 'imported', ok: true}));
+    await sleep(0);
+    assert.deepStrictEqual(ofType(posted, 'officeConvert'), []);
+    assert.deepStrictEqual([heard, other.heard], [[], []]);
+    // Heard: the daemon converts, and the frame that asked, and no
+    // other, is answered with the file, for the office's origin.
+    frameSays(win, frame, ask);
+    await waitFor(() => ofType(posted, 'officeConvert').length === 1, 'asked');
+    const [sent] = ofType(posted, 'officeConvert');
+    assert.deepStrictEqual(
+      [sent.name, sent.data],
+      ['sums.xls', btoa('xls bytes')],
+    );
+    send(win, {
+      type: 'officeConverted',
+      request: sent.request,
+      name: 'sums.xlsx',
+      data: btoa('xlsx bytes'),
+    });
+    await waitFor(() => heard.length === 1, 'the frame is answered');
+    const done = heard[0].data;
+    assert.deepStrictEqual(
+      [heard[0].origin, done.protocol, done.version, done.nonce, done.op],
+      [OFFICE, 'kiss-office-files', 1, nonceOf(frame), 'converted'],
+    );
+    assert.deepStrictEqual(
+      [done.id, done.ok, done.file.name, done.file.type],
+      ['c1', true, 'sums.xlsx', XLSX],
+    );
+    assert.strictEqual(await textIn(win, done.file), 'xlsx bytes');
+    assert.deepStrictEqual(other.heard, []);
+    // The sync with Google speaks into the frames by the same road:
+    // each hears it under its own nonce, for the office's origin.
+    send(win, {type: 'connectSynced', ok: true});
+    assert.deepStrictEqual(
+      [heard[1], other.heard[0]].map(m => [m.origin, plain(m.data)]),
+      [frame, other.frame].map(f => [
+        OFFICE,
+        {
+          protocol: 'kiss-office-google',
+          version: 1,
+          nonce: nonceOf(f),
+          op: 'connected',
+        },
+      ]),
+    );
+    // Why there is no file: the daemon's reason, nothing to convert, a
+    // file over the limit (which is not sent).
+    /** What the frame is answered when it asks *more* of the page. */
+    async function answered(more) {
+      const count = heard.length;
+      frameSays(win, frame, Object.assign({}, ask, more));
+      await waitFor(
+        () =>
+          heard.length > count || ofType(posted, 'officeConvert').length > 1,
+        'the frame is answered, or the daemon asked',
+      );
+      if (heard.length === count) {
+        send(win, {
+          type: 'officeConverted',
+          request: ofType(posted, 'officeConvert').pop().request,
+          error: 'The file is not a spreadsheet.',
+          code: 'invalid',
+        });
+        await waitFor(() => heard.length > count, 'the frame is answered');
+      }
+      const {op, id, ok, error} = heard[count].data;
+      return [op, id, ok, error, 'file' in heard[count].data];
+    }
+    assert.deepStrictEqual(await answered({id: 'c2'}), [
+      'converted',
+      'c2',
+      false,
+      'The file is not a spreadsheet.',
+      false,
+    ]);
+    // The answer comes under the id the frame gave, whatever it is.
+    assert.deepStrictEqual(await answered({id: 7, file: 'sums.xls'}), [
+      'converted',
+      7,
+      false,
+      'There is no file to convert.',
+      false,
+    ]);
+    const large = new win.File(
+      [new Uint8Array(24 * 1024 * 1024 + 1)],
+      'large.xls',
+    );
+    assert.deepStrictEqual(await answered({id: 'c4', file: large}), [
+      'converted',
+      'c4',
+      false,
+      'The file is over 24 MiB, the most that is converted.',
+      false,
+    ]);
+    assert.strictEqual(ofType(posted, 'officeConvert').length, 2);
+    assert.deepStrictEqual(errors, []);
+  });
+
+  await test('a link to an item of the Drive opens the Drive at that item', async () => {
+    const opened = [];
+    const {win, posted, out, errors} = officePage(w => {
+      // What jsdom lacks of a browser: another window to open.
+      w.open = url => opened.push(url);
+    });
+    const link = out.appendChild(win.document.createElement('a'));
+    link.href = OFFICE_AT + '/#open=n1.k1';
+    // Before the page has shown the office it does not know its
+    // address: the link opens as any link of the web.
+    click(win, link);
+    assert.deepStrictEqual([opened, appsAsked(posted)], [[link.href], []]);
+    // An editor of the office is shown: the page knows the office's
+    // address from now on, and a link to it is the office's.
+    send(win, {type: 'officeLink', app: 'doc', url: OFFICE_AT + '/#t=doc'});
+    // Another page of the office's site is no office: its link stays
+    // a link of the web.
+    const beside = out.appendChild(win.document.createElement('a'));
+    beside.href = OFFICE + '/#open=n1.k1';
+    click(win, beside);
+    assert.deepStrictEqual(
+      [opened, appsAsked(posted)],
+      [[link.href, beside.href], []],
+    );
+    // A link that names no item shows the Drive: it is asked for once,
+    // however often the link is clicked before it comes.
+    const bare = out.appendChild(win.document.createElement('a'));
+    bare.href = OFFICE_AT + '/#open=';
+    click(win, bare);
+    click(win, bare);
+    assert.deepStrictEqual([opened.length, appsAsked(posted)], [2, ['drive']]);
+    const drive = officeOpens(win, posted, 1);
+    assert.match(
+      drive.frame.src,
+      /^https:\/\/office\.test\/office\/#t=1&ai=[0-9a-f]{32}$/,
+    );
+    // A link to an item: the Drive opens in a tab of its own, at the
+    // item, whose name goes behind the signed link.
+    click(win, link);
+    assert.deepStrictEqual(appsAsked(posted), ['drive', 'drive']);
+    const {frame} = officeOpens(win, posted, 2);
+    assert.match(
+      frame.src,
+      /^https:\/\/office\.test\/office\/#t=2&open=n1\.k1&ai=[0-9a-f]{32}$/,
+    );
+    assert.notStrictEqual(frame, drive.frame);
+    // With a Drive open, a link that names no item shows that one.
+    click(win, bare);
+    assert.deepStrictEqual([opened.length, appsAsked(posted).length], [2, 2]);
+    assert.strictEqual(all(win, 'iframe.office-frame').length, 3);
     assert.deepStrictEqual(errors, []);
   });
 }

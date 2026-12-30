@@ -67,11 +67,14 @@ when it corrects its estimate).
 
 from __future__ import annotations
 
+import contextvars
 import functools
+import json
 import re
-import sqlite3
+import threading
 import time
 from collections.abc import Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 from operator import itemgetter
 from pathlib import Path
 from typing import Any
@@ -80,6 +83,8 @@ from kiss.agents.sorcar import persistence, time_left
 from kiss.agents.sorcar.chat_summary import end_ms, launch_ms
 from kiss.agents.sorcar.sea_files import installed_sea
 from kiss.agents.sorcar.time_left import TimeLeft
+from kiss.core.locked import locked_call
+from kiss.core.tool_interrupt import call_without_injection
 
 PREDICTOR_SEA = "eta_sea"
 """The ``sea`` column of an estimate's history row: the stem of the SEA's script."""
@@ -117,18 +122,23 @@ QUERY_KEYS = (
 _ID_CHUNK = 500
 """Task ids per SQL statement (under SQLite's limit of bound values)."""
 
-_PREDICTOR_SELECT = (
-    "SELECT id, timestamp, end_ts, parent_task_id, task, result, model, sea, cost "
-    "FROM task_history WHERE is_side_channel = 1 AND timestamp >= ? AND "
+_PREDICTOR_COLUMNS = (
+    "id", "timestamp", "end_ts", "parent_task_id", "task", "result", "model", "sea", "cost",
 )
-_TASK_SELECT = (
-    "SELECT id, timestamp, start_ts, end_ts, success, sea, is_cron, parent_task_id, "
-    "machine, length(task) AS prompt_chars FROM task_history WHERE id IN "
+_PREDICTOR_WHERE = "is_side_channel = 1 AND timestamp >= ? AND "
+_TASK_COLUMNS = (
+    "id", "timestamp", "start_ts", "end_ts", "success", "sea", "is_cron", "parent_task_id",
+    "machine", "length(task)",
 )
-_CHILD_SELECT = (
-    "SELECT parent_task_id, timestamp, start_ts, end_ts FROM task_history "
-    "WHERE is_side_channel = 0 AND parent_task_id IN "
-)
+_CHILD_COLUMNS = ("parent_task_id", "timestamp", "start_ts", "end_ts")
+
+_reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eta-history")
+"""The thread of :func:`reading`: one, which keeps its connection to the history."""
+
+_waiting: dict[tuple[object, ...], Future[list[dict[str, Any]]]] = {}
+"""The reads :data:`_reader` has not begun yet, by the history and the rows they read."""
+
+_waiting_lock = threading.RLock()
 
 
 def instant(at: float) -> float:
@@ -168,28 +178,43 @@ def target_text(task_id: str, as_of: float) -> str:
     return f"{task_id} as of {as_of:.3f}"
 
 
-def _select(sql: str, params: Iterable[object]) -> list[sqlite3.Row]:
-    """Return the rows of *sql* run on the task history under its read lock."""
+def _select(columns: tuple[str, ...], where: str, params: Iterable[object]) -> list[dict[str, Any]]:
+    """Return the *columns* of the task history's rows that *where* keeps, read under its read lock.
+
+    SQLite packs all of them into one row, a JSON text.  ``sqlite3``
+    lets go of the interpreter lock for every row it fetches, and
+    waits up to a switch interval (5 ms) to get it back from a thread
+    that computes: the 10,000 estimates of a busy history took half a
+    second to read row by row alone, and two minutes next to one such
+    thread of the daemon.
+    """
     db = persistence._get_db()
     with persistence._rw_lock.read_lock():
-        return db.execute(sql, tuple(params)).fetchall()
+        (packed,) = db.execute(
+            f"SELECT json_group_array(json_array({', '.join(columns)})) "
+            f"FROM task_history WHERE {where}",
+            tuple(params),
+        ).fetchone()
+    return [dict(zip(columns, row, strict=True)) for row in json.loads(packed)]
 
 
 def _select_by_ids(
-    select: str, ids: list[str], own: persistence._RowFilter = persistence._EVERY_ROW,
-) -> list[sqlite3.Row]:
-    """Return the rows of *select* (which ends with ``IN``) for *ids* that *own* keeps.
+    columns: tuple[str, ...], where: str, ids: list[str],
+    own: persistence._RowFilter = persistence._EVERY_ROW,
+) -> list[dict[str, Any]]:
+    """Return the *columns* of the rows of *where* (which ends with ``IN``) for *ids* *own* keeps.
 
     A chunk of the ids per statement.
     """
-    rows: list[sqlite3.Row] = []
+    rows: list[dict[str, Any]] = []
     for start in range(0, len(ids), _ID_CHUNK):
         chunk = ids[start:start + _ID_CHUNK]
-        rows += _select(f"{select}({','.join('?' * len(chunk))}) {own[0]}", [*chunk, *own[1]])
+        marks = ",".join("?" * len(chunk))
+        rows += _select(columns, f"{where} ({marks}) {own[0]}", [*chunk, *own[1]])
     return rows
 
 
-def _predictor_rows(since: float, own: persistence._RowFilter) -> list[sqlite3.Row]:
+def _predictor_rows(since: float, own: persistence._RowFilter) -> list[dict[str, Any]]:
     """Return the history rows *own* keeps of the estimates asked since *since* (epoch seconds).
 
     Only the runs the task-info panel started (side-channel rows): the
@@ -199,9 +224,11 @@ def _predictor_rows(since: float, own: persistence._RowFilter) -> list[sqlite3.R
     """
     after = LEGACY_QUESTION[:-1] + chr(ord(LEGACY_QUESTION[-1]) + 1)
     return _select(
-        _PREDICTOR_SELECT + f"sea = ? {own[0]}", (since, PREDICTOR_SEA, *own[1]),
+        _PREDICTOR_COLUMNS, _PREDICTOR_WHERE + f"sea = ? {own[0]}",
+        (since, PREDICTOR_SEA, *own[1]),
     ) + _select(
-        _PREDICTOR_SELECT + f"task >= ? AND task < ? AND sea IS NOT ? {own[0]}",
+        _PREDICTOR_COLUMNS,
+        _PREDICTOR_WHERE + f"task >= ? AND task < ? AND sea IS NOT ? {own[0]}",
         (since, LEGACY_QUESTION, after, PREDICTOR_SEA, *own[1]),
     )
 
@@ -214,7 +241,8 @@ def _child_spans(
     Of the sub-agents' rows that *own* keeps.
     """
     spans: dict[str, list[tuple[int, int]]] = {}
-    for row in _select_by_ids(_CHILD_SELECT, task_ids, own):
+    where = "is_side_channel = 0 AND parent_task_id IN"
+    for row in _select_by_ids(_CHILD_COLUMNS, where, task_ids, own):
         start = launch_ms(row["start_ts"], row["timestamp"])
         spans.setdefault(row["parent_task_id"], []).append((start, end_ms(row["end_ts"])))
     return spans
@@ -245,7 +273,7 @@ def _earlier(estimates: list[dict[str, Any]], asked_at: float) -> list[dict[str,
 
 
 def _features(
-    task: sqlite3.Row,
+    task: dict[str, Any],
     children: list[tuple[int, int]],
     asked_at: float,
     agent: TimeLeft,
@@ -254,7 +282,7 @@ def _features(
     """Return what was known when *agent*, an estimate of *task*, was made at *asked_at*.
 
     Args:
-        task: The task's history row (:data:`_TASK_SELECT`).
+        task: The task's history row (:data:`_TASK_COLUMNS`).
         children: The spans of its sub-agents (:func:`_child_spans`).
         asked_at: When the estimate was asked for (epoch seconds).
         agent: The answering agent's own estimate.
@@ -276,7 +304,7 @@ def _features(
         "is_subagent": bool(task["parent_task_id"]),
         "is_cron": bool(task["is_cron"]),
         "sea": task["sea"] or "",
-        "prompt_chars": int(task["prompt_chars"] or 0),
+        "prompt_chars": int(task["length(task)"] or 0),
         "children": sum(1 for start, _end in children if start <= asked_ms),
         "children_running": sum(
             1 for start, end in children if start <= asked_ms and not 0 < end <= asked_ms
@@ -321,14 +349,14 @@ def predictions(
             theirs, so the estimates shown to a user are corrected
             with that user's past and nobody else's.
     """
-    asked: dict[str, list[tuple[float, sqlite3.Row]]] = {}
+    asked: dict[str, list[tuple[float, dict[str, Any]]]] = {}
     for row in _predictor_rows(time.time() - days * 86400.0, own):
         named = TARGET.search(row["task"] or "")
         task_id = named[1] if named else row["parent_task_id"]
         asked_at = millisecond(named[2] if named else repr(float(row["timestamp"])))
         asked.setdefault(task_id, []).append((asked_at, row))
     ids = list(asked)
-    tasks = {row["id"]: row for row in _select_by_ids(_TASK_SELECT, ids, own)}
+    tasks = {row["id"]: row for row in _select_by_ids(_TASK_COLUMNS, "id IN", ids, own)}
     children = _child_spans(ids, own)
     found: list[dict[str, Any]] = []
     for task_id, made in asked.items():
@@ -366,6 +394,37 @@ def predictions(
         found += mine
     found.sort(key=itemgetter("asked_at"))
     return found
+
+
+def reading(own: persistence._RowFilter) -> Future[list[dict[str, Any]]]:
+    """Begin to read :func:`predictions` of the rows *own* keeps; return the read.
+
+    The reads take turns on one thread, and a caller joins the read of
+    the same rows that still waits for its turn: that one begins after
+    this call, so it finds all that a read of the caller's own would.
+    However many estimates are made at once, each waits for two reads at most.
+    The callers of one read share its observations: they must not change them.
+
+    Args:
+        own: Only the rows this filter keeps (:func:`predictions`).
+    """
+    # A Stop inside the submission would leave a lock held or the thread unregistered.
+    return call_without_injection(locked_call, _waiting_lock, _join_read, own)
+
+
+def _join_read(own: persistence._RowFilter) -> Future[list[dict[str, Any]]]:
+    """Return the waiting read of the rows *own* keeps, a new one when none waits."""
+    key = (persistence._current_db_path(), own[0], *own[1])
+    if key not in _waiting:
+        _waiting[key] = _reader.submit(contextvars.copy_context().run, _begin_read, key, own)
+    return _waiting[key]
+
+
+def _begin_read(key: tuple[object, ...], own: persistence._RowFilter) -> list[dict[str, Any]]:
+    """Read :func:`predictions` of the rows *own* keeps; later callers join the next read."""
+    with _waiting_lock:
+        del _waiting[key]
+    return predictions(own=own)
 
 
 def history(made: list[dict[str, Any]], before: float) -> list[dict[str, Any]]:
@@ -408,7 +467,7 @@ def query(
     Returns:
         The dict, or ``None`` when the history has no such task.
     """
-    rows = _select_by_ids(_TASK_SELECT, [task_id])
+    rows = _select_by_ids(_TASK_COLUMNS, "id IN", [task_id])
     if not rows:
         return None
     mine = [one for one in made if one["task_id"] == task_id]

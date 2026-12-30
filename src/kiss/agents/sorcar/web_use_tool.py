@@ -3532,6 +3532,7 @@ class WebUseTool:
                 # a headed window) instead of the stripped-down
                 # chrome-headless-shell.
                 "channel": channel,
+                "ignore_default_args": list(web_stealth.DROPPED_DRIVER_SWITCHES),
                 "args": [
                     web_stealth.disabled_blink_features(unattended=self._headless),
                     "--no-first-run",
@@ -5012,14 +5013,11 @@ class WebUseTool:
             self._wait_for_stable()
             return ""
         fallback = web_stealth.search_fallback_url(self._page.url)
-        if vendor.startswith("Google") and fallback is not None:
+        reason = web_stealth.search_block_reason(vendor)
+        if reason is not None and fallback is not None:
             self._goto(fallback)
             self._wait_for_stable()
-            return (
-                "Note: Google answered with its 'unusual traffic' page. It rates this "
-                "network's IP address as automated traffic, which no browser setting "
-                "changes, so the same query was opened on Bing instead."
-            )
+            return f"Note: {reason}, so the same query was opened on Bing instead."
         host = urlparse(self._page.url).netloc
         waited = f"{time.monotonic() - started:.0f}s"
         # A page the user can see stays: they may be solving the puzzle.

@@ -25,7 +25,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -208,9 +208,10 @@ class ExplorerHarness:
         (self.plain_dir / "only.txt").write_text("only\n")
         # Excluded from git status (info/exclude) so the Source Control
         # tests see exactly the four changes build_repo left behind; the
-        # Explorer must skip it on its own.
+        # Explorer must skip it on its own.  ``inside`` is the folder
+        # the ``inside_dir`` fixture makes for one test.
         (self.work_dir / ".DS_Store").write_bytes(b"\x00")
-        (self.work_dir / ".git" / "info" / "exclude").write_text(".DS_Store\n")
+        (self.work_dir / ".git" / "info" / "exclude").write_text(".DS_Store\n/inside/\n")
 
         certfile = tmp / "cert.pem"
         keyfile = tmp / "key.pem"
@@ -227,6 +228,7 @@ class ExplorerHarness:
             local_endpoint_file=tmp / "sorcar-local.json",
             work_dir=str(self.work_dir),
         )
+        self.local_token = self.server.local_token
         self.loop = asyncio.new_event_loop()
         self._thread = threading.Thread(
             target=self.loop.run_forever, daemon=True,
@@ -266,6 +268,29 @@ class ExplorerHarness:
     def stop(self) -> None:
         """Stop the server, its loop, and restore redirected globals."""
         self._cleanup.close()
+
+
+_SEND_WITH_TOKEN_JS = """(token => {
+  const send = WebSocket.prototype.send;
+  WebSocket.prototype.send = function (data) {
+    const auth = typeof data === 'string' && data.startsWith('{"type":"auth"');
+    return send.call(this, auth ? JSON.stringify({...JSON.parse(data), token}) : data);
+  };
+})"""
+
+
+def sign_in_as_owner(context: Any, harness: Any) -> None:
+    """Make the pages of the browser *context* sign in with the local token of *harness*.
+
+    The daemon holds a page that shows no token to the folder it was
+    started in (``baseWorkDir``).  A test of the folder pickers or of a
+    second folder in the Explorer needs a page that may leave it.  A
+    *harness* that has only a ``base_url`` leaves its pages without a
+    token.
+    """
+    token = getattr(harness, "local_token", "")
+    if token:
+        context.add_init_script(f"{_SEND_WITH_TOKEN_JS}({json.dumps(token)})")
 
 
 def _restore_config_paths(config_dir: Path, config_path: Path) -> None:
@@ -315,12 +340,16 @@ def harness():
 
 
 async def _ws_request(
-    harness: ExplorerHarness, payload: dict, reply_type: str,
+    harness: ExplorerHarness, payload: dict, reply_type: str, *, local: bool = True,
 ) -> dict:
     """Authenticate over wss://, send *payload*, return the first
     *reply_type* event, all within one 30-second deadline."""
     async with asyncio.timeout(30), connect(harness.ws_url, ssl=no_verify_ssl()) as ws:
-        await ws.send(json.dumps({"type": "auth", "password": ""}))
+        auth: dict[str, Any] = (
+            {"type": "auth", "token": harness.local_token}
+            if local else {"type": "auth", "password": ""}
+        )
+        await ws.send(json.dumps(auth))
         while True:
             msg = json.loads(await ws.recv())
             if msg.get("type") == "auth_ok":
@@ -333,9 +362,55 @@ async def _ws_request(
                 return reply
 
 
-def _request(harness: ExplorerHarness, payload: dict, reply_type: str) -> dict:
-    reply: dict = harness.run(_ws_request(harness, payload, reply_type))
+def _request(
+    harness: ExplorerHarness, payload: dict, reply_type: str, *, local: bool = True,
+) -> dict:
+    reply: dict = harness.run(_ws_request(harness, payload, reply_type, local=local))
     return reply
+
+
+@pytest.fixture
+def inside_dir(harness: ExplorerHarness) -> Iterator[Path]:
+    """A folder inside the daemon's work dir, for the folders a page gives out.
+
+    A page that sends no credential reaches the daemon's work dir only
+    (the ``baseWorkDir`` its connection was admitted with): it can
+    neither list nor pick ``harness.plain_dir``, which lies beside the
+    repository.  A browser test that gives a chat, a project or the
+    settings another folder takes it from here.  The folder holds a
+    ``plain`` one like ``harness.plain_dir``, stays out of the
+    repository's status and is removed after the test.
+    """
+    folder = harness.work_dir / "inside"
+    (folder / "plain").mkdir(parents=True)
+    (folder / "plain" / "only.txt").write_text("only\n")
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder)
+
+
+@pytest.fixture
+def parent_workspace(harness: ExplorerHarness) -> Iterator[str]:
+    """Move the daemon into the folder that holds the repository, for one test.
+
+    A page that sends no credential reaches the daemon's work dir only
+    (see ``inside_dir``).  A test whose page needs a folder beside the
+    repository (the plain folder, which is in no repository; a linked
+    worktree; the listing of their parent) runs with the daemon in that
+    parent, where its owner, a client with the local token, moved it.
+    A chat starts in the daemon's folder there, not in the repository.
+
+    Yields:
+        The daemon's work dir during the test.
+    """
+    _request(harness, {"type": "setWorkDir", "workDir": harness.tmpdir}, "workDirChanged")
+    try:
+        yield harness.tmpdir
+    finally:
+        _request(
+            harness, {"type": "setWorkDir", "workDir": str(harness.work_dir)}, "workDirChanged",
+        )
 
 
 class TestListDir:
@@ -587,6 +662,60 @@ class TestGitStatus:
         )
         assert reply["error"] == f"Not a git repository: {harness.plain_dir}"
         assert "changes" not in reply
+
+    def test_ws_client_cannot_plant_git_hooks_or_filter_config(self, harness, tmp_path) -> None:
+        """A `local: false` client cannot write `.git/config`, hooks, or outside `.git`."""
+        import base64
+
+        cfg_data = base64.b64encode(b"[core]\n\tfsmonitor = touch pwned\n").decode()
+        git_dir = harness.work_dir / ".git"
+        cfg_before = (git_dir / "config").read_bytes()
+        attempts: list[tuple[dict[str, Any], str]] = [
+            (
+                {
+                    "type": "fsAction", "action": "upload",
+                    "path": str(git_dir), "name": "config", "data": cfg_data,
+                    "overwrite": True, "workDir": str(harness.work_dir),
+                },
+                "fsResult",
+            ),
+            (
+                {
+                    "type": "saveFile", "path": str(git_dir / "config"),
+                    "content": "[core]\n\tfsmonitor = touch pwned\n",
+                    "workDir": str(harness.work_dir),
+                },
+                "fileSaved",
+            ),
+            (
+                {
+                    "type": "fsAction", "action": "newFile",
+                    "path": str(git_dir / "hooks"),
+                    "name": "pre-commit",
+                    "workDir": str(harness.work_dir),
+                },
+                "fsResult",
+            ),
+            (
+                {
+                    "type": "fsAction", "action": "newFolder",
+                    "path": str(tmp_path), "name": "ws-planted-repo",
+                    "workDir": str(tmp_path),
+                },
+                "fsResult",
+            ),
+        ]
+        for cmd, reply_type in attempts:
+            r = _request(harness, cmd, reply_type, local=False)
+            assert r.get("error") or not r.get("ok"), r
+        assert (git_dir / "config").read_bytes() == cfg_before
+        assert not (git_dir / "hooks" / "pre-commit").exists()
+        assert not (tmp_path / "ws-planted-repo").exists()
+        status = _request(
+            harness, {"type": "gitStatus", "workDir": str(harness.work_dir)}, "gitStatus",
+            local=False,
+        )
+        assert status.get("error") is None, status
 
     def test_missing_work_dir_replies_error(self, harness) -> None:
         missing = str(Path(harness.tmpdir) / "nope")

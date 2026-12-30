@@ -49,7 +49,9 @@ import pytest
 from playwright.sync_api import expect, sync_playwright
 
 from kiss.agents.sorcar.local_endpoint import bundle_frames
+from kiss.core import singularity
 from kiss.server import file_links, web_server
+from kiss.server.office import _SIGNED_OUT
 from kiss.tests.conftest import compact_mode_off, goto_retrying_network_change, posix_only
 from kiss.tests.server.test_content_tab_file_links import (
     _ws_request,
@@ -531,7 +533,13 @@ class TestContentTabFileLinks:
     ) -> None:
         """A file no tab shows opens a tab that says what it is; on a
         daemon that starts no program, Download is its one action and
-        saves the file's bytes from its /file/ link."""
+        saves the file's bytes from its /file/ link.  A page that has
+        KISS Office (the whole product's; a release has none) asks it
+        for a clicked document first: the file is fetched for it, and
+        this daemon, signed in to no tunnel server, says why the office
+        does not open.  The document then opens as a release opens it
+        at once, under that one notice."""
+        office = singularity.installed()
         monkeypatch.setenv("KISS_HEADLESS", "1")
         data = b"PK\x03\x04\x00 a document no tab shows"
         (harness.work_dir / "minutes.docx").write_bytes(data)
@@ -554,9 +562,10 @@ class TestContentTabFileLinks:
                 actions.first.click()
             assert download.value.suggested_filename == "minutes.docx"
             assert Path(download.value.path()).read_bytes() == data
-            assert page.locator(".kiss-notification-error").count() == 0
+            said = page.locator(".kiss-notification-error .kiss-notification-message")
+            assert said.all_inner_texts() == (["Documents: " + _SIGNED_OUT] if office else [])
             opens = [f for f in sent if f.get("type") == "openFile"]
-            assert [f.get("download") for f in opens] == [None]
+            assert [f.get("download") for f in opens] == ([True, None] if office else [None])
             assert not [f for f in sent if f.get("type") == "openWithDefaultApp"]
         finally:
             context.close()
@@ -567,8 +576,10 @@ class TestContentTabFileLinks:
     ) -> None:
         """On the daemon's own machine the file's tab has an "Open with
         Default App" button that has the daemon open the file: nothing
-        is said, unless no application opens its type."""
-        document = harness.work_dir / "minutes.docx"
+        is said, unless no application opens its type.  The document is
+        one that KISS Office does not open either, so that a page with
+        the office shows the same tab at once."""
+        document = harness.work_dir / "minutes.pages"
         document.write_bytes(b"PK\x03\x04\x00")
         (harness.work_dir / "viewer.noapp").write_bytes(b"\0")
         received: list[dict] = []
@@ -578,9 +589,9 @@ class TestContentTabFileLinks:
             ".content-file-info-btn:has-text('Open with Default App')",
         )
         try:
-            _inject_file_link(page, "minutes.docx", "lnk-docx")
+            _inject_file_link(page, "minutes.pages", "lnk-pages")
             _inject_file_link(page, "viewer.noapp", "lnk-noapp")
-            page.click("#lnk-docx")
+            page.click("#lnk-pages")
             open_button.click(timeout=30000)
             assert recorded(opener, 1) == [str(document)]
             # The daemon's answer follows the opener's exit: it says the

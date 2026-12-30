@@ -20,11 +20,12 @@
 // known, their page still awaited.
 //
 // The functional jsdom suites are run in turn and their coverage is
-// added up: test/projectsPage.test.js and
-// test/projectsPageNewProject.test.js (the page and the strip),
-// test/historyProjects.test.js and test/historyProjectsMoreRows.test.js
-// (the Chats list) and test/settingsWorkDirField.test.js (the Settings
-// sheet's button).
+// added up: test/projectsPage.test.js,
+// test/projectsPageNewProject.test.js and
+// test/projectsPageMachine.test.js (the page and the strip),
+// test/historyProjects.test.js, test/historyProjectsMoreRows.test.js
+// and test/historyMachineProjects.test.js (the Chats list) and
+// test/settingsWorkDirField.test.js (the Settings sheet's button).
 
 'use strict';
 
@@ -34,8 +35,10 @@ gateRegions({
   testFile: [
     'projectsPage.test.js',
     'projectsPageNewProject.test.js',
+    'projectsPageMachine.test.js',
     'historyProjects.test.js',
     'historyProjectsMoreRows.test.js',
+    'historyMachineProjects.test.js',
     'settingsWorkDirField.test.js',
   ],
   mark: 'projects',

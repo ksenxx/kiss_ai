@@ -5,6 +5,10 @@ Documents, Presentations and Spreadsheets each open an untitled file in a
 new tab, which is no file of the Drive until its user changes it. Drive
 shows the files. The Office switcher navigates between apps
 without creating files, and the Meetings entry opens the page's own app.
+A document of the workspace opens in KISS Office from the Explorer (a
+click, or the row's menu for a text), and a file dragged from the
+Explorer onto the Drive is stored there: the page hands the file to the
+frame over the files bridge (``kiss-office-files``).
 Without a tunnel sign-in, the daemon reports an error and no tab opens.
 An office served under the page's own origin is not framed.
 The signed-in tests run a real ``kiss-relay`` and ``kiss-office``. They need
@@ -64,6 +68,10 @@ from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
     harness,  # noqa: F401  (module fixture used by param name)
 )
+from kiss.tests.server.test_office_convert import (  # noqa: F401  (two fixtures)
+    legacy,
+    soffice,
+)
 from kiss.tests.webapp.test_remote_terminal_tab import (
     _open_page,
     browser,  # noqa: F401  (module fixture used by param name)
@@ -76,6 +84,8 @@ the_tile_opens_the_office = pytest.mark.skipif(
     not singularity.installed(), reason="the office tiles of a release ask the daemon for nothing",
 )
 WEB = Path(__file__).resolve().parents[4] / "singularity" / "office" / "web"
+# Real documents, as the tests of the office read them.
+DOCX = WEB.parent / "tests" / "fixtures" / "docx"
 USER = "ada@example.com"
 SANDBOX = (
     "allow-scripts allow-same-origin allow-downloads allow-popups allow-forms allow-modals "
@@ -575,6 +585,194 @@ def test_the_office_switcher_reuses_open_apps_without_creating_files(
         assert frames.count() == 4
     finally:
         context.close()
+
+
+def _row(name: str) -> str:
+    """The Explorer's row of the file *name* of the workspace."""
+    sep = os.sep.replace("\\", "\\\\")
+    return f".explorer-row.is-file[data-explorer-path$='{sep}{name}']"
+
+
+def _a_document(work_dir: Path, name: str) -> Path:
+    """Put a real .docx, a list of two fruits, into the workspace *work_dir* as *name*; its path."""
+    path = work_dir / name
+    path.write_bytes((DOCX / "mammoth-simple-list.docx").read_bytes())
+    return path
+
+
+def _the_drive(page):
+    """Open the Drive of the office in a tab of *page*; its frame, once the page has answered
+    the frame's hello: the frame hears what it is handed."""
+    _show_view(page, "launcher")
+    page.click("#drive-btn")
+    drive = page.frame_locator("iframe.office-frame[title='KISS Drive']")
+    expect(drive.locator(".brand-name")).to_have_text("KISS Office", timeout=30000)
+    apps = drive.get_by_role("navigation", name="Apps")
+    apps.locator("[data-app=meetings]:not([hidden])").wait_for(state="attached", timeout=30000)
+    return drive
+
+
+def _carry_to_the_drive(page, name: str) -> None:
+    """Drag the Explorer's row of the file *name* to the middle of the office's frame, the
+    button held: ``page.mouse.up()`` drops it there."""
+    _show_view(page, "explorer")
+    row = page.locator(_row(name)).bounding_box()
+    frame = page.locator("iframe.office-frame").bounding_box()
+    assert row and frame
+    x, y = row["x"] + row["width"] / 2, row["y"] + row["height"] / 2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + 6, y + 6, steps=3)
+    page.mouse.move(frame["x"] + frame["width"] / 2, frame["y"] + frame["height"] / 2, steps=12)
+
+
+@the_tile_opens_the_office
+@pytest.mark.skipif(not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries")
+def test_a_file_of_the_explorer_opens_in_kiss_office(
+    browser, harness: ExplorerHarness, office: str,  # noqa: F811
+) -> None:
+    """A click on a document in the Explorer opens it in KISS Documents, in a tab of its own:
+    the page reads the file, opens the app and hands the file to its frame, which makes a
+    document of it in the Drive and says so.  A text opens in the page's own editor at a click,
+    as ever, and in KISS Documents from the menu of its row."""
+    fruit = _a_document(harness.work_dir, "fruit.docx")
+    minutes = harness.work_dir / "minutes.md"
+    minutes.write_text("# Minutes\n\nBring the cake.\n")
+    context, page = _open_page(browser, harness)
+    try:
+        frames = page.locator("#content-tab-area iframe.office-frame")
+        tabs = page.locator("#content-tab-list .chat-tab")
+        _show_view(page, "explorer")
+        page.click(_row("fruit.docx"))
+        documents = _office_app(page, "Documents")
+        made = 'Made from "fruit.docx". The file itself is unchanged.'
+        expect(documents.get_by_text(made)).to_be_visible(timeout=30000)
+        body = documents.get_by_role("textbox", name="Document")
+        expect(body).to_contain_text("Apple")
+        expect(body).to_contain_text("Banana")
+        expect(documents.get_by_role("textbox", name="Title", exact=True)).to_have_value("fruit")
+        # The file went to the office: the page shows no tab of the file itself.
+        assert frames.count() == 1 and tabs.filter(has_text="fruit.docx").count() == 0
+        _show_view(page, "explorer")
+        page.click(_row("minutes.md"))
+        expect(page.locator("#content-tab-list .active")).to_contain_text("minutes.md")
+        assert frames.count() == 1
+        _show_view(page, "explorer")
+        page.click(_row("minutes.md"), button="right")
+        menu = page.locator("#sidebar-context-menu .tree-ctx-item")
+        menu.filter(has_text="Open in KISS Office").click()
+        expect(frames).to_have_count(2, timeout=30000)
+        shown = page.frame_locator("iframe.office-frame:visible")
+        text = shown.get_by_role("textbox", name="Document")
+        expect(text).to_contain_text("Bring the cake.", timeout=30000)
+    finally:
+        context.close()
+        fruit.unlink()
+        minutes.unlink()
+
+
+@the_tile_opens_the_office
+@pytest.mark.skipif(not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries")
+def test_a_file_in_a_format_of_old_opens_in_kiss_office_once_the_daemon_converted_it(
+    browser, harness: ExplorerHarness, office: str, legacy: dict[str, bytes],  # noqa: F811
+) -> None:
+    """A .doc, an .xls and a .ppt open at a click as their formats of today do, each in its
+    app: the page has the daemon make that format of the file (with LibreOffice) and hands what
+    the daemon made to the frame, which says what it made a document of.  The text of the .doc
+    is in the document."""
+    files = {"old.doc": "Documents", "sums.xls": "Spreadsheets", "talk.ppt": "Presentations"}
+    for name in files:
+        (harness.work_dir / name).write_bytes(legacy[name.rpartition(".")[2]])
+    context, page = _open_page(browser, harness)
+    try:
+        for name, app in files.items():
+            _show_view(page, "explorer")
+            page.click(_row(name))
+            shown = _office_app(page, app)
+            made = f'Made from "{name}x". The file itself is unchanged.'
+            expect(shown.get_by_text(made)).to_be_visible(timeout=60000)
+            if app == "Documents":
+                body = shown.get_by_role("textbox", name="Document")
+                expect(body).to_contain_text("TextSentinel4f2a")
+    finally:
+        context.close()
+        for name in files:
+            (harness.work_dir / name).unlink()
+
+
+@the_tile_opens_the_office
+@pytest.mark.skipif(not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries")
+def test_a_file_dragged_from_the_explorer_onto_the_drive_is_stored_there(
+    browser, harness: ExplorerHarness, office: str,  # noqa: F811
+) -> None:
+    """While a file of the page is dragged, the frame of the office gives the pointer to the
+    page, so the drop on the Drive is the page's: it reads the file and hands it to the frame,
+    which stores it in the folder shown.  After the drag the frame takes the pointer again.
+    A link of the office to the stored file, clicked in the page, opens the Drive in a tab of
+    its own, at that file."""
+    fruit = _a_document(harness.work_dir, "fruit.docx")
+    context, page = _open_page(browser, harness)
+    try:
+        drive = _the_drive(page)
+        files = drive.get_by_role("grid", name="Files")
+        expect(files.locator(".name > .text")).to_have_count(0)
+        pointer = "getComputedStyle(document.querySelector('iframe.office-frame')).pointerEvents"
+        assert page.evaluate(pointer) == "auto"
+        _carry_to_the_drive(page, "fruit.docx")
+        expect(page.locator(".office-tab-view.drop-target")).to_have_count(1)
+        assert page.evaluate(pointer) == "none"
+        page.mouse.up()
+        expect(files.locator(".name > .text")).to_have_text(["fruit.docx"], timeout=30000)
+        expect(page.locator(".office-tab-view.drop-target")).to_have_count(0)
+        assert page.evaluate(pointer) == "auto"
+        # The address a chat sends in place of a file too large for a message.
+        item = files.locator(".row[data-id]").get_attribute("data-id")
+        page.evaluate(
+            """(href) => {
+              const link = document.createElement('a');
+              link.id = 'drive-link';
+              link.href = href;
+              document.getElementById('output').appendChild(link);
+            }""",
+            f"{office}/#open={item}",
+        )
+        page.locator("#drive-link").dispatch_event("click")
+        frames = page.locator("#content-tab-area iframe.office-frame")
+        expect(frames).to_have_count(2, timeout=30000)
+        assert f"&open={item}&ai=" in (frames.last.get_attribute("src") or "")
+        at_file = page.frame_locator("iframe.office-frame:visible")
+        shown = at_file.get_by_role("dialog", name="Preview of fruit.docx")
+        expect(shown.get_by_role("button", name="Download")).to_be_visible(timeout=30000)
+    finally:
+        context.close()
+        fruit.unlink()
+
+
+@the_tile_opens_the_office
+@pytest.mark.skipif(not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries")
+def test_a_file_of_the_drive_in_a_format_of_old_opens_once_the_page_had_it_converted(
+    browser, harness: ExplorerHarness, office: str, legacy: dict[str, bytes],  # noqa: F811
+) -> None:
+    """A .doc that is stored in the Drive opens there at a double click: no editor of the office
+    reads it, so the frame asks the page around it for the file in the format of today, the page
+    has the daemon make that (with LibreOffice) and answers, and the office opens the document
+    it makes of the answer, with the text of the .doc."""
+    old = harness.work_dir / "old.doc"
+    old.write_bytes(legacy["doc"])
+    context, page = _open_page(browser, harness)
+    try:
+        stored = _the_drive(page).get_by_role("grid", name="Files").locator(".row[data-id]")
+        _carry_to_the_drive(page, "old.doc")
+        page.mouse.up()
+        expect(stored.locator(".name > .text")).to_have_text(["old.doc"], timeout=30000)
+        stored.dblclick()
+        shown = page.frame_locator("iframe.office-frame:visible")
+        made = 'Made from "old.doc". The file itself is unchanged.'
+        expect(shown.get_by_text(made)).to_be_visible(timeout=60000)
+        expect(shown.get_by_role("textbox", name="Document")).to_contain_text("TextSentinel4f2a")
+    finally:
+        context.close()
+        old.unlink()
 
 
 async def _carry(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

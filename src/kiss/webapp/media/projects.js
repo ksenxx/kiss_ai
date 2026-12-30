@@ -6,7 +6,10 @@
 // The Projects page: a "New project" button and, under it, one settings
 // panel per project.  A project is a named group of chats whose
 // settings override the product's (the daemon half is
-// kiss/agents/sorcar/projects.py).  A panel has the look of the
+// kiss/agents/sorcar/projects.py).  It is on one machine, whose daemon
+// stores it: this daemon's (`machine` '') or a registered machine's,
+// by its name.  Its chats are chats of that machine, and its settings
+// stand over the settings of that machine.  A panel has the look of the
 // Settings sheet: name, description, then one row with the max
 // budget, the default model and the default working directory, a row
 // with the fallback model of a request a model refuses, the check
@@ -16,7 +19,15 @@
 // @@singularity:sharing-note@@
 //
 //   const view = ProjectsView.create(host, {
-//     api,                 // saveProject / deleteProject / setProjectPinned
+//     api,                 // saveProject / deleteProject / setProjectPinned,
+//                          // each with the `machine` of its project
+//                          // unless that is this daemon's
+//     machine,             // (): the machine the top strip's drop-down
+//                          // shows now: the one a new project is
+//                          // created on
+//     machineLabel,        // (machine): what a panel names its
+//                          // machine as; '' where it names none (no
+//                          // machine is registered)
 //     wirePickField,       // (button, kind, value): show the model
 //                          // ('model', 'fallback') or the folder
 //                          // ('folder') in the button, which opens
@@ -34,7 +45,11 @@
 // @@singularity:share-text-dep@@
 //     close,               // (): close the page's tab, content window too
 //   });
-//   view.update({projects, config, apiKeys})  -> repaint
+//   view.update({projects, settings})  -> repaint: the projects, each
+//                               with its `machine`, and the settings
+//                               of each machine, {config, apiKeys} by
+//                               its name; a machine that has not sent
+//                               its settings yet is not in them
 //   view.openNewProject()    -> show the New project panel
 //   view.focusProject(id)    -> scroll to a project's panel
 //   view.onSaved(ev)         -> a projectSaved reply
@@ -47,16 +62,21 @@
 // saved, or its Cancel is pressed, the page asks to be closed (`close`).
 // Its form is locked while its create is on its way (lockForm).  The
 // New project button is hidden while that panel is open: the page
-// opened next shows it again.
+// opened next shows it again.  The project it creates is one of the
+// machine the top strip's drop-down shows (`machine`): the panel names
+// that machine, is filled with that machine's settings and saves
+// there, and follows the drop-down until its create is on its way
+// (followMachine).
 //
-// A panel is pre-filled with the product's settings overlaid with what
-// the project overrides; its default folder, default model and
-// fallback model show the project's own or, written out, the ones of
-// the Settings sheet: the chats of a project that names none run in
-// that folder and on that model, and continue on that fallback model
-// when theirs refuses a request.  Save sends what the project
-// overrides and what the user edited (collectSettings); the daemon
-// keeps of it only what differs from the product's settings, so a
+// A panel names the machine of its project (`machineLabel`) and is
+// pre-filled with that machine's settings overlaid with what the
+// project overrides; its default folder, default model and fallback
+// model show the project's own or, written out, the ones of that
+// machine's Settings sheet: the chats of a project that names none run
+// in that folder and on that model, and continue on that fallback
+// model when theirs refuses a request.  Save sends what the project
+// overrides and what the user edited (collectSettings); the machine's
+// daemon keeps of it only what differs from its own settings, so a
 // project follows the Settings sheet again once its folder, its model
 // or its fallback model is set to the sheet's.  A field the user left
 // alone is not sent, so it keeps following them: such a field is
@@ -66,8 +86,8 @@
 // "Sounds" and "Notifications" hold what the Settings sheet keeps in
 // the browser, not on the daemon: whether each chat sound plays,
 // which sound it is and how loud, and what the user is notified of.
-// The page's `config` carries this browser's choices under the same
-// names, a panel shows them where its project has none, and Save
+// Every machine's `config` carries this browser's choices under the
+// same names, a panel shows them where its project has none, and Save
 // leaves out what is the browser's choice anyway (BROWSER_CHOICES):
 // a project stores a choice of its own, which then holds in every
 // browser that shows its chats.
@@ -357,6 +377,9 @@
 
   const PANEL_MARKUP =
     // @@singularity:sharing-line-markup@@
+    // The machine the project is on (paintMachine): no line where the
+    // page names no machine.
+    '<div class="project-machine" hidden></div>' +
     '<button type="button" class="project-pin-btn" aria-pressed="false">' +
     PIN_SVG +
     '</button>' +
@@ -427,6 +450,11 @@
 
   // @@singularity:owners-selector@@
 
+  // What a panel is filled with while the machine of its project has
+  // not sent its settings: nothing, as before the daemon has sent its
+  // own.
+  const NO_SETTINGS = {config: {}, apiKeys: {}};
+
   // Shown in a panel whose save was out when the connection dropped.
   const UNCONFIRMED =
     'The server connection dropped before this save was confirmed. ' +
@@ -454,7 +482,9 @@
    * names too.  Its masked key boxes get the eye toggle of
    * the Settings sheet's (`dressSecretInput` of *deps*, what the page
    * has from main.js), named as there, and the lists of its "Sounds"
-   * the sounds there are to choose from (`sounds`).
+   * the sounds there are to choose from (`sounds`).  `machine`: the
+   * machine the New project panel creates its project on (machineOf);
+   * the panel of a project goes by its project's.
    */
   function makePanel(project, deps) {
     const el = document.createElement('section');
@@ -481,6 +511,7 @@
       el,
       project,
       listed: project,
+      machine: '',
       dirty: false,
       edited: new Set(),
       requestId: '',
@@ -488,6 +519,26 @@
       submitted: null,
       changed: new Set(),
     };
+  }
+
+  /**
+   * The machine *panel*'s project is on, '' for this daemon's: the
+   * project's own, and for the New project panel the one its project
+   * is created on (ProjectsPage.followMachine).
+   */
+  function machineOf(panel) {
+    return panel.project ? panel.project.machine : panel.machine;
+  }
+
+  /**
+   * *command*, sent to the machine *panel*'s project is on: it names
+   * a registered machine, which this daemon forwards it to, and none
+   * for a project of this daemon's own.
+   */
+  function onMachine(panel, command) {
+    const machine = machineOf(panel);
+    if (machine) command.machine = machine;
+    return command;
   }
 
   /**
@@ -707,7 +758,13 @@
     ))
       picker.remove();
     for (const part of [picture, ...picture.querySelectorAll('*')]) {
-      for (const name of ['id', 'name', 'for', 'data-project-id'])
+      for (const name of [
+        'id',
+        'name',
+        'for',
+        'data-project-id',
+        'data-machine',
+      ])
         part.removeAttribute(name);
     }
     picture.setAttribute('aria-hidden', 'true');
@@ -796,20 +853,38 @@
   }
 
   /**
+   * Have *panel* say which machine its project is on: in its
+   * `data-machine`, which the lists of its models and folders go by
+   * (pickFieldMachine of main.js), and in the line over its name,
+   * which is hidden where the page names no machine (`machineLabel`
+   * of main.js).
+   */
+  function paintMachine(panel, page) {
+    const machine = machineOf(panel);
+    const line = field(panel, '.project-machine');
+    panel.el.dataset.machine = machine;
+    line.textContent = page.deps.machineLabel(machine);
+    line.hidden = !line.textContent;
+  }
+
+  /**
    * Fill *panel*'s settings fields (the budget, the models, the
    * folder, the check boxes, the sounds and the keys) with the
-   * product's settings overlaid with what its project overrides; the
-   * model, the fallback model and the folder show the project's own,
-   * else the ones of the Settings sheet (the page's
-   * `config.default_model`, `config.refusal_fallback_model` and
-   * `config.default_work_dir`), written out either way.  A field the
-   * user edited keeps the edit; the others follow the settings as the
-   * page last heard of them.
+   * settings of its project's machine (ProjectsPage.settingsOf)
+   * overlaid with what its project overrides; the model, the fallback
+   * model and the folder show the project's own, else the ones of that
+   * machine's Settings sheet (its `config.default_model`,
+   * `config.refusal_fallback_model` and `config.default_work_dir`),
+   * written out either way.  A field the user edited keeps the edit;
+   * the others follow the settings as the page last heard of them.
+   * The panel names that machine (paintMachine).
    */
   function paintSettings(panel, page) {
+    paintMachine(panel, page);
+    const {config, apiKeys} = page.settingsOf(panel);
     const own = ownSettings(panel);
-    const settings = Object.assign({}, page.config, own);
-    const keys = Object.assign({}, page.apiKeys, own.api_keys);
+    const settings = Object.assign({}, config, own);
+    const keys = Object.assign({}, apiKeys, own.api_keys);
     for (const [selector, kind, setting] of PICK_FIELDS) {
       const button = field(panel, selector);
       if (!panel.edited.has(button)) {
@@ -829,7 +904,7 @@
       // A sound this page has not got is no choice of the project's
       // (KissSounds.play): its chats play the browser's, which the
       // list shows.
-      if (control.selectedIndex === -1) control.value = page.config[setting];
+      if (control.selectedIndex === -1) control.value = config[setting];
     }
     for (const input of panel.el.querySelectorAll('input[data-key]')) {
       if (!panel.edited.has(input)) input.value = keys[input.dataset.key] || '';
@@ -838,8 +913,9 @@
   }
 
   /**
-   * Fill *panel*'s fields with the product's settings overlaid with
-   * what its project overrides, and drop the user's unsaved edits.
+   * Fill *panel*'s fields with the settings of its project's machine
+   * overlaid with what its project overrides, and drop the user's
+   * unsaved edits.
    */
   function paintPanel(panel, page) {
     const project = panel.project;
@@ -925,8 +1001,9 @@
     // The chat sounds and the notices are preferences of this browser
     // (main.js browserChatChoices), not settings of the product: the
     // project keeps its choice for one only while it differs.
+    const config = page.settingsOf(panel).config;
     for (const choice of BROWSER_CHOICES) {
-      if (settings[choice] === page.config[choice]) delete settings[choice];
+      if (settings[choice] === config[choice]) delete settings[choice];
     }
     for (const input of panel.el.querySelectorAll('input[data-key]')) {
       if (edited.has(input))
@@ -976,14 +1053,13 @@
   class ProjectsPage {
     /**
      * @param {HTMLElement} host The empty element the page fills.
-     * @param {{api: object, wirePickField: Function, dressSecretInput: Function, sounds: object, previewSound: Function, desktopNoticeNote: Function, askDesktopNotices: Function, shareText: Function, close: Function}} deps
+     * @param {{api: object, machine: Function, machineLabel: Function, wirePickField: Function, dressSecretInput: Function, sounds: object, previewSound: Function, desktopNoticeNote: Function, askDesktopNotices: Function, shareText: Function, close: Function}} deps
      *   What the page needs from main.js (see the head of this file).
      */
     constructor(host, deps) {
       this.host = host;
       this.deps = deps;
-      this.config = {};
-      this.apiKeys = {};
+      this.settings = new Map(); // machine -> its {config, apiKeys}
       this.panels = new Map(); // project id -> its panel
       this.painted = false; // whether update has painted the list once
       host.classList.add('projects-page');
@@ -1001,13 +1077,14 @@
      * way to the daemon): its pin is repainted, and in the first the
      * settings fields the user left as they were (repaintPanel).
      *
-     * @param {{projects: Array<object>, config: object, apiKeys: object}} data
-     *   The daemon's projects (oldest first), the product's settings
-     *   and its key values.
+     * @param {{projects: Array<object>, settings: Map<string, {config: object, apiKeys: object}>}} data
+     *   The projects, this daemon's (oldest first) before those of the
+     *   registered machines, each with its `machine`; and the settings
+     *   and key values of each machine that has sent them, by its
+     *   name ('' for this daemon's).
      */
     update(data) {
-      this.config = data.config;
-      this.apiKeys = data.apiKeys;
+      this.settings = data.settings;
       const list = this.host.querySelector('.projects-list');
       const tops = seen(list);
       const kept = new Map();
@@ -1049,22 +1126,57 @@
       if (empty.hidden === !kept.size) showOrHide(empty, !kept.size);
       for (const el of gone) leavePicture(el, list, tops);
       settle(tops);
-      repaintPanel(this.newPanel, this);
+      this.followMachine();
       this.painted = true;
     }
 
     /**
-     * Show the New project panel, filled with the product's settings,
-     * in place of the New project button: the panel stays until the
-     * page closes, so the button has nothing left to open.  A page
-     * that scrolls to bring the panel into view glides there as the
-     * blocks under the panel do (settle): one glide for all of it, so
-     * that the page scrolls to where the panel lies, not to where a
-     * glide under way draws it.
+     * The settings *panel* is filled with and compared against: those
+     * of the machine its project is on.
+     *
+     * @param {object} panel A panel of the page.
+     * @returns {{config: object, apiKeys: object}} That machine's
+     *     settings and key values; none while it has sent none.
+     */
+    settingsOf(panel) {
+      return this.settings.get(machineOf(panel)) || NO_SETTINGS;
+    }
+
+    /**
+     * Point the New project panel at the machine the top strip's
+     * drop-down shows (`machine` of main.js), where its project is
+     * created, and repaint it: it names that machine and shows that
+     * machine's settings in the fields the user left alone.  The user
+     * may move the drop-down while the panel is open: a model or a
+     * folder picked from the lists of the machine the panel leaves is
+     * none of the new one's, and gives way to that machine's own.  A
+     * create that is on its way stays with the machine it was sent to.
+     */
+    followMachine() {
+      const panel = this.newPanel;
+      const machine = panel.requestId ? panel.machine : this.deps.machine();
+      if (machine !== panel.machine) {
+        panel.machine = machine;
+        for (const [selector] of PICK_FIELDS)
+          panel.edited.delete(field(panel, selector));
+      }
+      repaintPanel(panel, this);
+    }
+
+    /**
+     * Show the New project panel, filled with the settings of the
+     * machine the top strip's drop-down shows (followMachine), in
+     * place of the New project button: the panel stays until the page
+     * closes, so the button has nothing left to open.  A page that
+     * scrolls to bring the panel into view glides there as the blocks
+     * under the panel do (settle): one glide for all of it, so that
+     * the page scrolls to where the panel lies, not to where a glide
+     * under way draws it.
      */
     openNewProject() {
       const button = this.host.querySelector('.projects-new-btn');
       const tops = seen(button.parentElement);
+      this.followMachine();
       showOrHide(button, false);
       showOrHide(this.newPanel.el, true);
       reveal(this.newPanel);
@@ -1156,7 +1268,9 @@
      * panel's unlocked for another try, and *text* says why.  The
      * settings fields the user left alone follow what the page was
      * sent while the save was out, which repaintPanel kept off the
-     * panel.
+     * panel.  The New project panel is for the machine the top strip
+     * shows again, which the user may have moved while the create was
+     * out (followMachine).
      *
      * @param {object} panel The panel whose save is over.
      * @param {string} text The reason, shown in the panel.
@@ -1165,8 +1279,12 @@
       panel.requestId = '';
       panel.dirty = true;
       reclaimSent(panel);
-      if (!panel.project) lockForm(panel, false);
-      paintSettings(panel, this);
+      if (panel.project) {
+        paintSettings(panel, this);
+      } else {
+        lockForm(panel, false);
+        this.followMachine();
+      }
       showError(panel, text);
     }
 
@@ -1231,7 +1349,9 @@
       else if (kind.contains('project-delete-no'))
         setShown(field(panel, '.project-confirm'), false);
       else if (kind.contains('project-delete-yes')) {
-        this.deps.api.deleteProject({projectId: panel.project.id});
+        this.deps.api.deleteProject(
+          onMachine(panel, {projectId: panel.project.id}),
+        );
       }
     }
 
@@ -1253,17 +1373,20 @@
     }
 
     /**
-     * The pin button: a project's pin is stored at once; the New
-     * project panel's is an edit of its form and travels with its save.
+     * The pin button: a project's pin is stored at once, on the
+     * project's machine; the New project panel's is an edit of its
+     * form and travels with its save.
      *
      * @param {object} panel The panel whose pin was pressed.
      */
     togglePin(panel) {
       if (panel.project) {
-        this.deps.api.setProjectPinned({
-          projectId: panel.project.id,
-          pinned: !panel.project.isPinned,
-        });
+        this.deps.api.setProjectPinned(
+          onMachine(panel, {
+            projectId: panel.project.id,
+            pinned: !panel.project.isPinned,
+          }),
+        );
       } else {
         paintPin(panel, !pinShown(panel));
         panel.dirty = true;
@@ -1271,9 +1394,10 @@
     }
 
     /**
-     * Send *panel*'s form to the daemon; a form without a name is not
-     * sent, and a page that scrolls to bring its name box into view
-     * glides there (settle).  What is sent is no unsaved edit: only
+     * Send *panel*'s form to the daemon, for the machine its project
+     * is on (onMachine); a form without a name is not sent, and a
+     * page that scrolls to bring its name box into view glides there
+     * (settle).  What is sent is no unsaved edit: only
      * what is typed from now on is one.  The edits of a save still out
      * go along: its answer is no longer the panel's.  The save of a
      * project the daemon has says what it changes (changesOf), and
@@ -1322,7 +1446,7 @@
           panel.changed.add(change);
         request.changed = Array.from(panel.changed);
       } else project.isPinned = pinShown(panel);
-      this.deps.api.saveProject(request);
+      this.deps.api.saveProject(onMachine(panel, request));
       panel.sent = panel.edited;
       panel.edited = new Set();
       panel.submitted = project;

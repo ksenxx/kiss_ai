@@ -6,8 +6,10 @@
 // Drag and drop of the things of the app, and the reading of what any
 // drag brings to a drop.  main.js names what is dragged (a file or a
 // folder of the Explorer, a file of Source Control, a picture of a
-// transcript, a file link, the tab of an open file) and decides what
-// a drop does with it; this file knows the browser's side of it:
+// transcript, a file link, the tab of an open file; a view of its own
+// names its things: the file of a message of the user chat) and
+// decides what a drop does with it; this file knows the browser's
+// side of it:
 //
 //   KissDrag.start(ev, items, label)   in a `dragstart`: the drag
 //                                      carries `items`
@@ -23,6 +25,9 @@
 //   KissDrag.watch(doc, onChange)      onChange(kind) when such a drag
 //                                      comes over the window and when
 //                                      it is over
+//   KissDrag.pasteChoice(clipboard)    in a `paste`: 'files' when the
+//                                      files of the clipboard are the
+//                                      paste, 'text' when its text is
 //
 // An item is a plain object:
 //
@@ -33,6 +38,14 @@
 //   {kind: 'media', url, name}
 //       a picture the page shows, at `url` (data:, blob: or an address
 //       of the daemon), under the name of its file
+//   {kind: 'file', name, type, size, get}
+//       a file that whoever started the drag holds and no machine has
+//       under a path (the file of a message of the user chat): its
+//       name, its type (a MIME type, '' where none is known) and its
+//       size in bytes, known at once; `get()` promises the File itself
+//       and rejects, with the reason as the error's message ("it was
+//       deleted"), when it cannot be had.  It is asked for at the
+//       drop, once the place that takes it is known
 //
 // The items stay in this window's memory: the drag's data holds only
 // the number of the drag (under TYPE), which a drop in this window
@@ -41,8 +54,8 @@
 // a drop takes none from there.  What a drag from another window does
 // bring is what the browser itself vouches for: its files, and the
 // addresses of the pictures and links dragged.  Every drag of a file
-// or a folder also carries its path as plain text, which any text
-// field, of this page or of another program, takes as typed.
+// or a folder of a machine also carries its path as plain text, which
+// any text field, of this page or of another program, takes as typed.
 
 (function (global) {
   'use strict';
@@ -301,6 +314,85 @@
     return brought;
   }
 
+  /** The text a clipboard holds under *type*; '' where it tells none. */
+  function heldText(data, type) {
+    return typeof data.getData === 'function' ? data.getData(type) || '' : '';
+  }
+
+  /**
+   * Whether *line*, a line of the text that came with pasted files,
+   * names one of *files*: by its name, or by a path that ends in it.
+   */
+  function namesFile(line, files) {
+    return files.some(
+      file =>
+        line === file.name ||
+        line.endsWith('/' + file.name) ||
+        line.endsWith('\\' + file.name),
+    );
+  }
+
+  /**
+   * What the markup *markup* shows: whether it has text of its own,
+   * and how many pictures.
+   */
+  function shownBy(markup) {
+    // A parsed document loads nothing and runs nothing.
+    const doc = new global.DOMParser().parseFromString(markup, 'text/html');
+    return {
+      text: !!doc.body.textContent.trim(),
+      pictures: doc.body.querySelectorAll('img').length,
+    };
+  }
+
+  /**
+   * What a paste into a text box that also takes files is: 'text',
+   * which the browser itself puts into the box, or 'files', which the
+   * box takes in place of the text.  A word processor and a
+   * spreadsheet put the copied text on the clipboard and a picture of
+   * it beside: that paste is its text.  The files are the paste where
+   * the text says no more than they do:
+   *
+   *   * there is no text (a screenshot, "Copy image", a file copied in
+   *     a file manager);
+   *   * a file is no picture (only a file manager puts one there);
+   *   * every line names one of the files (the Finder gives the name
+   *     of a copied file as text, GNOME Files its path);
+   *   * the markup is one picture ("Copy image" that gives the
+   *     picture's address as text).
+   *
+   * The last two hold for markup without text of its own.  Markup
+   * that has text is of a program that copied text, whatever that
+   * text is: a cell that holds the name of a picture comes with the
+   * markup of its table, and a file manager gives no markup.
+   *
+   * Nothing is read from the name of a file (Firefox makes one up
+   * for a pasted picture), from the order of the types or from
+   * text/rtf: browsers differ in each.  The files are read as those
+   * of a drop are (carriedFiles), from `files` and from the items of
+   * kind 'file' side by side: a box attaches what the items give,
+   * also where `files` lists none of it.
+   *
+   * @param {DataTransfer} data The clipboard of a `paste`.  One that
+   *     lacks `files`, `items`, `types` or `getData` is read as far as
+   *     it goes; none at all holds nothing.
+   * @returns {string} 'text' or 'files'.
+   */
+  function pasteChoice(data) {
+    const files = data ? carriedFiles(data).files : [];
+    if (!files.length) return 'text';
+    const lines = heldText(data, 'text/plain')
+      .split(/[\r\n]+/)
+      .map(line => line.trim())
+      .filter(Boolean);
+    if (!lines.length) return 'files';
+    if (files.some(file => !/^image\//i.test(file.type))) return 'files';
+    const shown = shownBy(heldText(data, 'text/html'));
+    if (shown.text) return 'text';
+    if (lines.every(line => namesFile(line, files))) return 'files';
+    return shown.pictures === 1 ? 'files' : 'text';
+  }
+
   // What the page was last told of the drag over its window (watch),
   // and how many of its elements the drag has entered and not left.
   const over = {kind: '', timer: 0, onChange: null, entered: 0};
@@ -388,5 +480,14 @@
     else current = null;
   }
 
-  global.KissDrag = {TYPE, start, dragged, carries, read, filesIn, watch};
+  global.KissDrag = {
+    TYPE,
+    start,
+    dragged,
+    carries,
+    read,
+    filesIn,
+    watch,
+    pasteChoice,
+  };
 })(typeof window !== 'undefined' ? window : globalThis);

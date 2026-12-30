@@ -44,7 +44,7 @@ import pytest
 from kiss.core.locked import locked_call
 from kiss.core.utils import _sharing_violation_may_clear
 from kiss.server.fs_actions import MUTATION_LOCK, fs_action
-from kiss.server.web_server import _OPEN_BINARY_MAX_BYTES
+from kiss.server.web_server import _OPEN_BINARY_MAX_BYTES, _UPLOAD_MAX_BYTES
 from kiss.tests.conftest import IS_WINDOWS
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_explorer_scm_commands import (
@@ -448,14 +448,27 @@ def test_data_that_is_not_base64_text_is_refused(
     assert _names(folder) == set()
 
 
-def test_a_file_above_the_download_cap_is_refused(harness: ExplorerHarness, folder: Path) -> None:
-    at_cap = base64.b64encode(b"\1" * _OPEN_BINARY_MAX_BYTES).decode()
+def test_a_file_above_the_upload_cap_is_refused(harness: ExplorerHarness, folder: Path) -> None:
+    """An upload takes 32 MiB, more than a download gives: a chat file of 25 MiB is stored."""
+    assert _OPEN_BINARY_MAX_BYTES < _UPLOAD_MAX_BYTES == 32 * 1024 * 1024
+    at_cap = base64.b64encode(b"\1" * _UPLOAD_MAX_BYTES).decode()
     assert _send(harness, _command(folder, "at.bin", data=at_cap))["ok"] is True
-    assert (folder / "at.bin").stat().st_size == _OPEN_BINARY_MAX_BYTES
-    above = base64.b64encode(b"\1" * (_OPEN_BINARY_MAX_BYTES + 1)).decode()
+    assert (folder / "at.bin").stat().st_size == _UPLOAD_MAX_BYTES
+    above = base64.b64encode(b"\1" * (_UPLOAD_MAX_BYTES + 1)).decode()
     reply = _send(harness, _command(folder, "big.bin", data=above))
-    assert reply["error"] == "File too large to upload: big.bin (the limit is 24 MB)"
+    assert reply["error"] == "File too large to upload: big.bin (the limit is 32 MB)"
     assert _names(folder) == {"at.bin"}
+    # A download keeps its own limit: the stored file is beyond it, and is not sent.
+    opened = _request(
+        harness,
+        {
+            "type": "openFile", "path": str(folder / "at.bin"), "workDir": str(folder),
+            "download": True,
+        },
+        "fileContent",
+    )
+    assert "base64" not in opened, sorted(opened)
+    assert opened["error"] == f"File too large to display: {folder / 'at.bin'}"
 
 
 def test_the_daemon_refuses_a_folder_outside_the_explorer_root(

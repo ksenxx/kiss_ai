@@ -883,9 +883,16 @@ def test_page_whose_body_stalls_or_breaks_is_served_from_the_cache(
     long as the link stalls.  It does not replace the page of the
     reload that came after it (P264-10).
     """
-    url = f"https://127.0.0.1:{link.port}/"
+    # The page is opened at the server's own address and the browser
+    # reaches that port through the link: a page at the link's port is
+    # one of another site to a server without a password, which
+    # refuses its WebSocket (``ServerApi._is_foreign_page``).
+    url = f"https://127.0.0.1:{live_server.port}/"
+    through_link = f"MAP 127.0.0.1:{live_server.port} 127.0.0.1:{link.port}"
     with sync_playwright() as p:
-        browser = p.chromium.launch(args=["--ignore-certificate-errors"])
+        browser = p.chromium.launch(
+            args=["--ignore-certificate-errors", f"--host-resolver-rules={through_link}"],
+        )
         try:
             page = browser.new_context(ignore_https_errors=True).new_page()
             _load_controlled_page(page, url)

@@ -56,6 +56,8 @@ from kiss.tests.conftest import (
 )
 from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture used by param name)
+    parent_workspace,  # noqa: F401  (fixture used by param name)
+    sign_in_as_owner,
 )
 from kiss.tests.webapp.test_content_tab_editing import _dismiss_toasts
 from kiss.tests.webapp.test_meta_panel_sections import (
@@ -153,19 +155,22 @@ def _record_frames(page, received: list[dict] | None = None) -> list[dict]:
     return sent
 
 
-def _open_page(browser, harness, width: int = 1400):
+def _open_page(browser, harness, width: int = 1400, owner: bool = False):
     """Open the remote page in desktop mode and record sent WS frames.
 
     Returns ``(context, page, sent_frames)``; *sent_frames* is a live
     list of the JSON frames the page sent over its WebSocket.  The
     profile has already seen the running version and the page has the
-    daemon's first tab snapshot.
+    daemon's first tab snapshot.  An *owner*'s page may leave the
+    daemon's folder (``sign_in_as_owner``); a browser's may not.
     """
     context = browser.new_context(
         ignore_https_errors=True, viewport={"width": width, "height": 900},
     )
     try:
         mark_version_seen(context)
+        if owner:
+            sign_in_as_owner(context, harness)
         context.add_init_script(_COUNT_TAB_SNAPSHOTS_JS)
         page = context.new_page()
         sent_frames = _record_frames(page)
@@ -1604,12 +1609,16 @@ _PHONE = {
 }
 
 
-def _open_page_mobile(browser, harness, width: int = 390, height: int = 844, phone: bool = False):
+def _open_page_mobile(
+    browser, harness, width: int = 390, height: int = 844, phone: bool = False,
+    owner: bool = False,
+):
     """Open the remote page at a phone width (drawer layout), or in a
     window of another size narrower than the desktop's, a tablet's say,
     where both panels are drawers as well.  *phone* makes it a touch
     phone's page, which swipes between its screens and starts without
-    its composer, behind the chat bubble."""
+    its composer, behind the chat bubble.  *owner* is as for
+    ``_open_page``."""
     context = browser.new_context(
         ignore_https_errors=True,
         viewport={"width": width, "height": height},
@@ -1617,6 +1626,8 @@ def _open_page_mobile(browser, harness, width: int = 390, height: int = 844, pho
     )
     try:
         mark_version_seen(context)
+        if owner:
+            sign_in_as_owner(context, harness)
         context.add_init_script(_COUNT_TAB_SNAPSHOTS_JS)
         page = context.new_page()
         sent_frames = _record_frames(page)
@@ -1641,10 +1652,10 @@ def _open_page_mobile(browser, harness, width: int = 390, height: int = 844, pho
     return context, page, sent_frames
 
 
-def test_views_report_a_plain_folder_without_git(browser, harness):
+def test_views_report_a_plain_folder_without_git(browser, harness, parent_workspace):  # noqa: F811
     """A workspace that is no git repository still browses in the
     Explorer; Source Control says so instead of failing silently."""
-    context, page, _ = _open_page(browser, harness)
+    context, page, _ = _open_page(browser, harness, owner=True)
     try:
         # Give the chat another folder the way a user does, in the bottom
         # strip's drop-down: both views browse the chat's folder.
@@ -1655,8 +1666,8 @@ def test_views_report_a_plain_folder_without_git(browser, harness):
         )
         assert page.locator(".explorer-row[aria-level='1']").inner_text().strip() == "plain"
         # The folder is this chat's own: the shared server, whose working
-        # directory is the default of every chat, stays on the repository.
-        assert harness.server._agent_server.work_dir == str(harness.work_dir)
+        # directory is the default of every chat, stays where it was.
+        assert harness.server._agent_server.work_dir == parent_workspace
         _show_view(page, "scm")
         page.wait_for_function(
             "document.querySelector('#scm-changes .sidebar-empty') && "

@@ -234,19 +234,26 @@ async def _recv_type(ws: ClientConnection, reply_type: str) -> dict:
                 return msg
 
 
-async def _authed(ws: ClientConnection) -> None:
-    """Authenticate *ws* with the harness's empty password."""
-    await ws.send(json.dumps({"type": "auth", "password": ""}))
+async def _authed(ws: ClientConnection, local_token: str = "") -> None:
+    """Authenticate *ws* with the harness's local token or its empty password."""
+    await ws.send(json.dumps(
+        {"type": "auth", "token": local_token} if local_token else {"type": "auth", "password": ""}
+    ))
     await _recv_type(ws, "auth_ok")
 
 
 async def _ws_requests(
-    harness: _ServerHarness, payloads: list[dict], reply_type: str,
+    harness: _ServerHarness, payloads: list[dict], reply_type: str, local: bool = False,
 ) -> list[dict]:
     """Authenticate over wss://, send every payload on ONE connection,
     return the *reply_type* replies in order (one per payload)."""
+    local_token = ""
+    if local:
+        local_token = json.loads(
+            Path(harness.server._local_endpoint_file).read_text()
+        )["token"]
     async with connect(harness.ws_url, ssl=no_verify_ssl()) as ws:
-        await _authed(ws)
+        await _authed(ws, local_token)
         replies: list[dict] = []
         for payload in payloads:
             await ws.send(json.dumps(payload))
@@ -256,9 +263,10 @@ async def _ws_requests(
 
 async def _ws_request(
     harness: _ServerHarness, payload: dict, reply_type: str = "fileContent",
+    local: bool = False,
 ) -> dict:
     """Authenticate over wss://, send *payload*, return its *reply_type* reply."""
-    return (await _ws_requests(harness, [payload], reply_type))[0]
+    return (await _ws_requests(harness, [payload], reply_type, local))[0]
 
 
 def _http_get(
@@ -562,3 +570,464 @@ class TestOpenFileBackend:
                 assert "version" in reply
         finally:
             clip.unlink(missing_ok=True)
+
+
+class TestLoopbackCapabilityBoundary:
+    """Token-less loopback clients get no local-only file or PTY privileges."""
+
+    def test_loopback_open_file_confined_and_endpoint_file_private(self, harness, tmp_path) -> None:
+        outside = tmp_path / "outside-secret.txt"
+        outside.write_text("outside-loopback-canary")
+        endpoint_file = Path(harness.server._local_endpoint_file)
+        assert endpoint_file.exists()
+        replies = asyncio.run(_ws_requests(harness, [
+            {"type": "openFile", "path": str(outside)},
+            {"type": "openFile", "path": str(endpoint_file)},
+            {"type": "openFile", "path": str(harness.work_dir / "sample.py")},
+        ], "fileContent"))
+        assert not replies[0].get("content") and replies[0].get("error")
+        assert not replies[1].get("content") and replies[1].get("error")
+        assert replies[2].get("content") == _PY_SOURCE
+
+    def test_loopback_terminal_open_refused(self, harness) -> None:
+        async def _open() -> dict:
+            async with connect(harness.ws_url, ssl=no_verify_ssl()) as ws:
+                await _authed(ws)
+                await ws.send(json.dumps({
+                    "type": "terminalOpen", "tab_id": "term-loopback-no-pty",
+                }))
+                async with asyncio.timeout(10):
+                    while True:
+                        msg: dict[str, Any] = json.loads(await ws.recv())
+                        skip = ("update_available", "heartbeat", "seaCommands")
+                        if msg.get("type") not in skip:
+                            return msg
+        reply = asyncio.run(_open())
+        assert reply["type"] == "terminalError", reply
+
+    def test_loopback_cannot_escape_workspace_by_workdir_symlink_or_writes(
+        self, harness, tmp_path,
+    ) -> None:
+        """workDir overrides, symlinks, searches and writes stay in the workspace."""
+        tmp_root = Path(harness.tmpdir).resolve()
+        outside_dir = tmp_root / "outside_dir"
+        outside_dir.mkdir()
+        outside_file = outside_dir / "secret.txt"
+        outside_file.write_text("outside-loopback-canary")
+        endpoint_file = Path(harness.server._local_endpoint_file)
+        endpoint_before = endpoint_file.read_bytes()
+
+        open_replies = asyncio.run(_ws_requests(harness, [
+            {"type": "openFile", "path": str(outside_file), "workDir": str(outside_dir)},
+            {"type": "openFile", "path": str(endpoint_file), "workDir": str(tmp_root)},
+        ], "fileContent"))
+        for r in open_replies:
+            assert not r.get("content") and r.get("error"), r
+
+        link_ep = harness.work_dir / "endpoint_link.json"
+        link_out = harness.work_dir / "outside_link.txt"
+        link_ep.symlink_to(endpoint_file)
+        link_out.symlink_to(outside_file)
+        link_replies = asyncio.run(_ws_requests(harness, [
+            {"type": "openFile", "path": str(link_out)},
+        ], "fileContent"))
+        assert link_replies[0].get("error") and not link_replies[0].get("content"), link_replies
+
+        fs_replies = asyncio.run(_ws_requests(harness, [
+            {
+                "type": "fsAction", "action": "findInFolder", "path": str(tmp_root),
+                "query": "token", "workDir": str(tmp_root),
+            },
+            {
+                "type": "fsAction", "action": "newFile", "path": str(outside_dir),
+                "name": "planted.py", "workDir": str(outside_dir),
+            },
+            {
+                "type": "fsAction", "action": "upload", "path": str(outside_dir),
+                "name": "up.py", "workDir": str(outside_dir), "data": "aGVsbG8=",
+            },
+        ], "fsResult"))
+        token_text = json.loads(endpoint_before)["token"]
+        assert token_text not in json.dumps(fs_replies), fs_replies
+        for r in fs_replies:
+            assert r.get("error") or not r.get("ok"), r
+        assert not (outside_dir / "planted.py").exists()
+        assert not (outside_dir / "up.py").exists()
+
+        save_replies = asyncio.run(_ws_requests(harness, [
+            {"type": "saveFile", "path": str(link_ep), "content": '{"token":"forged"}'},
+            {"type": "saveFile", "path": str(link_out), "content": "PWNED"},
+            {
+                "type": "saveFile", "path": str(outside_file), "content": "PWNED",
+                "workDir": str(outside_dir),
+            },
+        ], "fileSaved"))
+        for r in save_replies:
+            assert not r.get("ok") and r.get("error"), r
+        assert endpoint_file.read_bytes() == endpoint_before
+        assert outside_file.read_text() == "outside-loopback-canary"
+
+        control = asyncio.run(_ws_request(
+            harness, {"type": "openFile", "path": str(harness.work_dir / "sample.py")},
+        ))
+        assert control.get("content") == _PY_SOURCE, control
+
+    # Not driven via WS: _nonlocal_file_roots's ``kind not in ("loopback", "remote")`` branch
+    # cannot happen for localClient=False (server auth issues only loopback/remote for non-local),
+    # and ``and self._local_endpoint_file`` is always truthy because it is always a Path.
+
+    def test_nonlocal_git_and_endpoint_destinations_refused(self, harness) -> None:
+        import os
+
+        work_dir = Path(harness.work_dir)
+        git_dir = work_dir / ".git"
+        (git_dir / "hooks").mkdir(parents=True, exist_ok=True)
+        git_config = git_dir / "config"
+        git_config.write_text("[core]\n\tbare = false\n")
+        subdir = work_dir / "sub_folder"
+        subdir.mkdir(exist_ok=True)
+        src_txt = work_dir / "rename_src.txt"
+        src_txt.write_text("keep me")
+        endpoint_file = Path(harness.server._local_endpoint_file)
+        endpoint_before = endpoint_file.read_bytes()
+        link_ep = work_dir / "endpoint_alias.json"
+        link_ep.symlink_to(endpoint_file)
+
+        local_new = asyncio.run(_ws_request(
+            harness,
+            {
+                "type": "fsAction", "action": "newFile", "path": str(work_dir),
+                "name": "local_made.txt", "token": "loc1",
+            },
+            "fsResult",
+            local=True,
+        ))
+        assert local_new.get("ok") is True, local_new
+
+        save_git = asyncio.run(_ws_request(
+            harness,
+            {
+                "type": "saveFile", "path": str(git_config),
+                "content": "[core]\n\tbare = true\n", "token": "sg1",
+            },
+            "fileSaved",
+        ))
+        assert not save_git.get("ok") and "Git metadata" in save_git.get("error", ""), save_git
+        assert git_config.read_text() == "[core]\n\tbare = false\n"
+
+        opened_sample = asyncio.run(_ws_request(
+            harness, {"type": "openFile", "path": str(work_dir / "sample.py")}, "fileContent",
+        ))
+        save_ok = asyncio.run(_ws_request(
+            harness,
+            {
+                "type": "saveFile", "path": str(work_dir / "sample.py"),
+                "content": opened_sample["content"], "version": opened_sample["version"],
+                "token": "sg2",
+            },
+            "fileSaved",
+        ))
+        assert save_ok.get("ok") is True, save_ok
+
+        fs_replies = asyncio.run(_ws_requests(harness, [
+            {
+                "type": "fsAction", "action": "rename", "path": str(src_txt),
+                "dest": str(link_ep), "token": "fs1",
+            },
+            {
+                "type": "fsAction", "action": "newFile", "path": str(subdir),
+                "name": os.path.relpath(endpoint_file, subdir), "token": "fs2",
+            },
+            {
+                "type": "fsAction", "action": "rename", "path": str(src_txt),
+                "dest": str(git_dir / "hooks" / "pre-commit"), "token": "fs3",
+            },
+            {
+                "type": "fsAction", "action": "newFile", "path": str(subdir),
+                "name": "ok_new_file.txt", "workDir": str(subdir), "token": "fs4",
+            },
+        ], "fsResult"))
+        private_msg = "The daemon's local endpoint file is private."
+        assert fs_replies[0].get("error") == private_msg, fs_replies
+        assert fs_replies[1].get("error") == private_msg, fs_replies
+        assert "Git metadata" in fs_replies[2].get("error", ""), fs_replies
+        assert fs_replies[3].get("ok") is True, fs_replies
+        assert src_txt.read_text() == "keep me"
+        assert (subdir / "ok_new_file.txt").exists()
+        assert endpoint_file.read_bytes() == endpoint_before
+
+    def test_loopback_tab_worktree_root_allowed_for_that_tab_only(self, harness, tmp_path) -> None:
+        wt_dir = tmp_path / "tab_worktree_dir"
+        wt_dir.mkdir()
+        (wt_dir / "inside_wt.txt").write_text("worktree content")
+        tab_id = "tab-wt-boundary-1"
+        printer = harness.server._printer
+        printer._track_worktree_event(
+            {
+                "type": "worktree_created",
+                "worktreeWorkDir": str(wt_dir),
+                "worktreeDir": str(wt_dir),
+            },
+            tab_id,
+            None,
+        )
+        try:
+            replies = asyncio.run(_ws_requests(harness, [
+                {
+                    "type": "openFile", "path": str(wt_dir / "inside_wt.txt"),
+                    "tabId": tab_id, "token": "wt1",
+                },
+                {
+                    "type": "openFile", "path": str(wt_dir / "inside_wt.txt"),
+                    "tabId": "tab-other", "token": "wt2",
+                },
+            ], "fileContent"))
+            assert replies[0].get("content") == "worktree content", replies[0]
+            assert replies[1].get("error") and not replies[1].get("content"), replies[1]
+
+            printer._track_worktree_event(
+                {
+                    "type": "worktree_created",
+                    "worktreeWorkDir": str(harness.work_dir),
+                    "worktreeDir": str(harness.work_dir),
+                },
+                tab_id,
+                None,
+            )
+            same_root = asyncio.run(_ws_request(
+                harness,
+                {
+                    "type": "openFile", "path": str(Path(harness.work_dir) / "sample.py"),
+                    "tabId": tab_id, "token": "wt3",
+                },
+            ))
+            assert same_root.get("content") == _PY_SOURCE, same_root
+        finally:
+            printer.cleanup_tab(tab_id)
+
+    def test_nonlocal_fs_name_and_symlinks_cannot_plant_git_metadata(self, harness) -> None:
+        import base64
+
+        work_dir = Path(harness.work_dir)
+        git_dir = work_dir / ".git"
+        (git_dir / "hooks").mkdir(parents=True, exist_ok=True)
+        cfg = git_dir / "config"
+        cfg_before = "[core]\n\tbare = false\n"
+        cfg.write_text(cfg_before)
+        git_alias = work_dir / "git_dir_alias"
+        git_alias.symlink_to(git_dir, target_is_directory=True)
+        cfg_alias = work_dir / "git_cfg_alias"
+        cfg_alias.symlink_to(cfg)
+        bad_cfg = base64.b64encode(
+            b'[filter "pwn"]\n\tclean = touch PWNED_FILTER\n\trequired = true\n'
+        ).decode()
+        hook_data = base64.b64encode(b"#!/bin/sh\ntouch PWNED_HOOK\n").decode()
+
+        fs_replies = asyncio.run(_ws_requests(harness, [
+            {
+                "type": "fsAction", "action": "upload", "path": str(work_dir),
+                "name": ".git/config", "data": bad_cfg, "overwrite": True,
+            },
+            {
+                "type": "fsAction", "action": "upload", "path": str(work_dir),
+                "name": ".git/hooks/pre-commit", "data": hook_data, "overwrite": True,
+            },
+            {
+                "type": "fsAction", "action": "upload", "path": str(git_alias),
+                "name": "config", "data": bad_cfg, "overwrite": True,
+            },
+            {
+                "type": "fsAction", "action": "upload", "path": str(work_dir),
+                "name": "git_cfg_alias", "data": bad_cfg, "overwrite": True,
+            },
+            {
+                "type": "fsAction", "action": "newFolder", "path": str(work_dir),
+                "name": ".git-notes-ok",
+            },
+        ], "fsResult"))
+        for r in fs_replies[:4]:
+            assert not r.get("ok") and r.get("error"), r
+        assert fs_replies[4].get("ok") is True, fs_replies[4]
+
+        saved = asyncio.run(_ws_request(
+            harness,
+            {"type": "saveFile", "path": str(cfg_alias), "content": bad_cfg},
+            "fileSaved",
+        ))
+        assert not saved.get("ok") and saved.get("error"), saved
+        assert cfg.read_text() == cfg_before
+        assert not (git_dir / "hooks" / "pre-commit").exists()
+        assert (work_dir / ".git-notes-ok").is_dir()
+
+    def test_nonlocal_loopback_git_and_workdir_stay_in_pinned_roots(self, harness) -> None:
+        import os
+        import subprocess
+
+        outside_repo = Path(harness.tmpdir) / "outside_git_repo"
+        outside_repo.mkdir()
+        secret_text = "OUTSIDE_GIT_SECRET_c0ffee42\n"
+
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", "-C", str(outside_repo), *args],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        git("init", "-q")
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "T")
+        (outside_repo / "secret.txt").write_text(secret_text)
+        git("add", "secret.txt")
+        git("commit", "-q", "-m", "init")
+        sha = git("rev-parse", "HEAD")
+        (outside_repo / "secret.txt").write_text(secret_text + "modified\n")
+
+        shown = asyncio.run(_ws_request(
+            harness,
+            {
+                "type": "gitShow", "mode": "file", "sha": sha,
+                "path": "secret.txt", "workDir": str(outside_repo),
+            },
+            "gitShow",
+        ))
+        outside_real = os.path.realpath(str(outside_repo))
+        assert secret_text.strip() not in json.dumps(shown), shown
+        assert os.path.realpath(shown.get("workDir", "")) != outside_real, shown
+
+        status = asyncio.run(_ws_request(
+            harness, {"type": "gitStatus", "workDir": str(outside_repo)}, "gitStatus",
+        ))
+        assert os.path.realpath(status.get("workDir", "")) != outside_real, status
+        listed = asyncio.run(_ws_request(
+            harness,
+            {"type": "listDir", "path": str(outside_repo), "workDir": str(outside_repo)},
+            "dirListing",
+        ))
+        assert "secret.txt" not in json.dumps(listed), listed
+
+        secret_path = str(outside_repo / "secret.txt")
+        sample_path = str(Path(harness.work_dir) / "sample.py")
+        exists_reply = asyncio.run(_ws_request(
+            harness,
+            {"type": "checkPaths", "paths": [secret_path, sample_path]},
+            "pathsExist",
+        ))
+        assert exists_reply["results"] == {secret_path: False, sample_path: True}, exists_reply
+
+        async def push_outside() -> None:
+            async with connect(harness.ws_url, ssl=no_verify_ssl()) as ws:
+                await _authed(ws)
+                for cmd in (
+                    {"type": "setWorkDir", "workDir": str(outside_repo)},
+                    {"type": "saveConfig", "config": {"work_dir": str(outside_repo)}},
+                    {
+                        "type": "autocommitAction", "workDir": str(outside_repo),
+                        "tabId": "loop-git-push-1",
+                    },
+                ):
+                    await ws.send(json.dumps(cmd))
+                await asyncio.sleep(1.5)
+
+        asyncio.run(push_outside())
+        srv = getattr(harness.server, "_agent_server", harness.server)
+        assert os.path.realpath(srv.work_dir) != outside_real, srv.work_dir
+        cfg_now = json.loads(Path(vc.CONFIG_PATH).read_text())
+        assert os.path.realpath(str(cfg_now.get("work_dir") or "")) != outside_real
+        assert git("rev-parse", "HEAD") == sha
+
+    def test_loopback_git_relative_workdir_and_nul_set_work_dir_refused(
+        self, harness, tmp_path,
+    ) -> None:
+        """Relative outside cwd and NUL-byte workDir stay confined over real WS.
+
+        Also documents why `_nonlocal_file_roots` keeps its defensive
+        `kind not in ("loopback", "remote")` arm: real WS admission only stamps
+        `local`, `loopback` or `remote`, so that arm needs an unknown stamp.
+        """
+        import os
+
+        wt_dir = tmp_path / "loop_tab_worktree"
+        wt_dir.mkdir()
+        tab_id = "tab-loop-rel-git"
+        printer = harness.server._printer
+        printer._track_worktree_event(
+            {
+                "type": "worktree_created",
+                "worktreeWorkDir": str(wt_dir),
+                "worktreeDir": str(wt_dir),
+            },
+            tab_id,
+            None,
+        )
+        try:
+            # `workDir` naming another absolute folder while a tab worktree is
+            # registered exercises the worktree root list in `_route`.
+            status = asyncio.run(_ws_request(
+                harness,
+                {
+                    "type": "gitStatus",
+                    "workDir": str(tmp_path),
+                    "tabId": tab_id,
+                },
+                "gitStatus",
+            ))
+            base_real = os.path.realpath(harness.work_dir)
+            assert os.path.realpath(str(status.get("workDir", ""))) == base_real, status
+
+            # A relative `workDir` skips the absolute-only `_route` rewrite and
+            # is refused by `_git_reply` when cwd is outside the pinned base.
+            rel_status = asyncio.run(_ws_request(
+                harness,
+                {"type": "gitStatus", "workDir": ".", "tabId": tab_id},
+                "gitStatus",
+            ))
+            assert "Not inside the workspace" in str(rel_status.get("error", "")), rel_status
+            assert os.path.realpath(str(rel_status.get("workDir", ""))) == base_real
+
+            # Embedded NUL makes realpath raise ValueError in the work_dir gate.
+            before = harness.server._agent_server.work_dir
+            notice = asyncio.run(_ws_request(
+                harness,
+                {"type": "setWorkDir", "workDir": str(tmp_path) + "\x00nope"},
+                "notice",
+            ))
+            assert "cannot be used as the working directory" in notice["text"], notice
+            assert harness.server._agent_server.work_dir == before
+        finally:
+            printer.cleanup_tab(tab_id)
+
+    def test_loopback_submit_path_prompt_cannot_bypass_open_file_roots(
+        self, harness, tmp_path,
+    ) -> None:
+        """Path-only `submit` must keep the sender's non-local file limits."""
+        secret_dir = tmp_path / "submit_secret_outside"
+        secret_dir.mkdir()
+        secret_file = secret_dir / "secret.txt"
+        secret_file.write_text("SUBMIT_OUTSIDE_SECRET_42\n")
+        endpoint_file = Path(harness.server._local_endpoint_file)
+        local_token = json.loads(endpoint_file.read_text())["token"]
+        inside_file = Path(harness.work_dir) / "sample.py"
+
+        async def run() -> tuple[list[dict], str]:
+            extra: list[str] = []
+            got: list[dict] = []
+            async with connect(harness.ws_url, ssl=no_verify_ssl()) as ws:
+                await _authed(ws)
+                for prompt in (str(secret_file), str(endpoint_file), str(inside_file)):
+                    await ws.send(json.dumps({
+                        "type": "submit", "prompt": prompt, "tabId": "loop-submit-t",
+                    }))
+                    got.append(await _recv_type(ws, "fileContent"))
+                while True:
+                    try:
+                        extra.append(str(await asyncio.wait_for(ws.recv(), 0.2)))
+                    except TimeoutError:
+                        break
+            return got, "".join(extra)
+
+        replies, extra = asyncio.run(run())
+        all_text = json.dumps(replies) + extra
+        assert "SUBMIT_OUTSIDE_SECRET_42" not in all_text, replies
+        assert local_token not in all_text, replies
+        assert all(r.get("error") for r in replies[:2]), replies
+        assert replies[2].get("content") == _PY_SOURCE, replies[2]

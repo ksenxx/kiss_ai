@@ -2022,6 +2022,89 @@ def machine_history_write(name: str, cmd: dict[str, Any]) -> dict[str, Any] | No
     return {"type": "notice", "text": text, "tabId": str(cmd.get("tabId") or "")}
 
 
+MACHINE_PROJECT_WRITES = ("saveProject", "deleteProject", "setProjectPinned", "setChatProject")
+"""The project commands a registered machine applies to its own history.db.
+
+A project is its machine's: that machine's database holds it and the
+chats in it, and its settings stand over that machine's own.  A page
+that saves, pins or deletes a project of a registered machine, or
+moves a chat of that machine into or out of one, sends the command
+stamped ``machine`` (:func:`machine_project_write`); a ``getProjects``
+so stamped lists the machine's projects
+(:func:`machine_projects_reply`)."""
+
+
+def machine_projects_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
+    """Forward the ``getProjects`` *cmd* to registered machine *name* and return its reply.
+
+    Returns:
+        The machine's ``projects``: its projects as the user may see
+        them and, as ``chatProjects``, the project of every chat that
+        is in one.  When the machine is not registered, unreachable or
+        does not answer the user, a ``projects`` that lists nothing
+        and carries the ``error``.  Either is stamped ``machine`` and
+        ``forwarded``.
+    """
+    return _machine_reply(name, cmd, "projects", {}, errors=True, forwarded=True)
+
+
+def machine_project_write(name: str, cmd: dict[str, Any]) -> dict[str, Any] | None:
+    """Forward the project write *cmd* to registered machine *name*.
+
+    *cmd* is one of :data:`MACHINE_PROJECT_WRITES`.  It goes on the
+    machine's default link lane, as a write of the CHATS panel does
+    (:func:`machine_history_write`), and the machine runs a
+    connection's commands in order: the lists asked for after it see
+    the write.  The machine answers a save (``projectSaved``, or
+    ``projectError`` for one it does not make).  The other writes have
+    no reply: the link reads what the machine says of the write
+    between two ``ping``s (*taken* of
+    :meth:`~kiss.agents.sorcar.machines.MachineLink.request`), an
+    ``error`` frame for one it does not carry out for the user.
+
+    Returns:
+        What the page that sent the write awaits, stamped ``machine``.
+        A save: the machine's ``projectSaved`` or ``projectError``; a
+        ``projectError`` naming the save (``requestId``) when the
+        machine could not be reached or refused the command.  A move
+        of a chat: the ``chatProject`` that confirms it (the machine
+        tells its own pages, not this daemon), or the ``error`` that
+        refuses it, named as this daemon's is
+        (``commands.refusal_event``: ``code``, ``chatId``, ``moveId``).
+        A pin or a delete: ``None``, or a ``notice`` for the
+        requesting tab, as for a write of the CHATS panel.
+    """
+    kind = str(cmd["type"])
+    if kind == "saveProject":
+        reply = _machine_reply(name, cmd, "projectSaved", {}, errors=True, also="projectError")
+        if "error" not in reply:
+            return reply
+        project = cmd.get("project")
+        return {
+            "type": "projectError",
+            "id": str(project.get("id") or "") if isinstance(project, dict) else "",
+            "requestId": str(cmd.get("requestId") or ""),
+            "text": str(reply["error"]),
+            "machine": name,
+        }
+    reply = _machine_reply(name, cmd, "", {}, errors=True, taken=True)
+    failure = str(reply.get("error") or "")
+    if kind != "setChatProject":
+        if not failure:
+            return None
+        text = f"Could not update the project on {name}: {failure}"
+        return {"type": "notice", "text": text, "tabId": str(cmd.get("tabId") or "")}
+    event: dict[str, Any] = {"chatId": str(cmd.get("chatId") or ""), "machine": name}
+    if failure:
+        event.update(type="error", text=failure, code="chat_project_refused")
+    else:
+        event.update(type="chatProject", projectId=str(cmd.get("projectId") or ""))
+    move_id = cmd.get("moveId")
+    if isinstance(move_id, str) and move_id:
+        event["moveId"] = move_id
+    return event
+
+
 def machine_models_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any] | None:
     """Forward the model picker's ``getModels`` / ``selectModel`` *cmd* to machine *name*.
 
@@ -2085,6 +2168,8 @@ MACHINE_FORWARDERS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any] | N
     "getModels": machine_models_reply,
     "selectModel": machine_models_reply,
     **dict.fromkeys(MACHINE_HISTORY_WRITES, machine_history_write),
+    "getProjects": machine_projects_reply,
+    **dict.fromkeys(MACHINE_PROJECT_WRITES, machine_project_write),
 }
 """Every command a registered machine answers when it carries ``machine``, by its forwarder.
 
@@ -2101,6 +2186,7 @@ MACHINE_READ_QUEUES: dict[str, str] = {
     "getTaskEvents": "events",
     "getTaskTimeline": "timeline",
     "getTaskTags": "tags",
+    "getProjects": "projects",
 }
 """The reads a registered machine answers in the background, by the queue each waits in.
 
@@ -2111,8 +2197,8 @@ nothing there, so none of the sender's later commands waits for them;
 those sharing a queue are answered in the order asked, per connection
 and machine: the Explorer and the Source Control view as before, while
 a folded panel's events, a picture, the welcome screen's logos, the
-Task Info line's tags and compact mode's timeline wait for none of
-the others."""
+Task Info line's tags, compact mode's timeline and the machine's
+projects wait for none of the others."""
 
 MACHINE_COMMIT_TIMEOUT = 900.0
 """Seconds a machine gets to stage, write a commit message with an LLM and commit.
@@ -2229,13 +2315,14 @@ def _machine_reply(
     forwarded: bool = False,
     taken: bool = False,
     identify: bool = False,
+    also: str = "",
 ) -> dict[str, Any]:
     """Forward *cmd* to registered machine *name* and return its *reply_type* reply.
 
     The command goes to the machine's daemon minus ``machine`` and this
     daemon's ``connId`` over the machine's *lane* link
     (:func:`~kiss.agents.sorcar.machines.link_for`); *errors*,
-    *timeout* and *taken* are passed to
+    *timeout*, *taken* and *also* are passed to
     :meth:`~kiss.agents.sorcar.machines.MachineLink.request`.  The
     link's socket is closed with a ``saveConfig`` reply: the machine
     lists its models
@@ -2272,7 +2359,7 @@ def _machine_reply(
         # for: the machine was reported as not answering and backed off.
         reply = machines.link_for(machine, lane).request(
             payload, reply_type, timeout, errors=errors,
-            close_after=cmd["type"] == "saveConfig", taken=taken,
+            close_after=cmd["type"] == "saveConfig", taken=taken, also=also,
         )
         # The link stamped the command with a generation of its own,
         # which the machine echoes on some replies (``myModelsData``,

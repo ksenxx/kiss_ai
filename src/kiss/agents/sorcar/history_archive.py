@@ -260,7 +260,8 @@ def _due_units(db: sqlite3.Connection, cutoff: float) -> tuple[list[_Unit], set[
         (:func:`_dead_owners`), for the look each move takes again in
         its transaction (:func:`_require_due`).
     """
-    rows = db.execute(_ROWS_SQL).fetchall()
+    # A row whose id is NULL names no task: nothing could move it.
+    rows = db.execute(_ROWS_SQL + "WHERE id IS NOT NULL").fetchall()
     dead = _dead_owners(rows)
     marked = db.execute(
         "SELECT chat_id FROM main.chat_summaries WHERE is_pinned != 0 OR is_favorite != 0"
@@ -505,11 +506,12 @@ _TIED_SQL = (
     "SELECT o.id FROM old.task_history o WHERE "
     # The task itself,
     "EXISTS (SELECT 1 FROM main.task_history m WHERE m.id = o.id) "
-    # another task of its chat,
-    "OR (COALESCE(o.chat_id, '') != '' "
-    "AND EXISTS (SELECT 1 FROM main.task_history m WHERE m.chat_id = o.chat_id)) "
+    # another task of its chat (a row whose id is NULL is none: see _due_units),
+    "OR (COALESCE(o.chat_id, '') != '' AND EXISTS (SELECT 1 FROM main.task_history m "
+    "WHERE m.chat_id = o.chat_id AND m.id IS NOT NULL)) "
     # a sub-task of it,
-    "OR EXISTS (SELECT 1 FROM main.task_history m WHERE m.parent_task_id = o.id) "
+    "OR EXISTS (SELECT 1 FROM main.task_history m "
+    "WHERE m.parent_task_id = o.id AND m.id IS NOT NULL) "
     # or the task it is a sub-task of.
     "OR (COALESCE(o.parent_task_id, '') != '' "
     "AND EXISTS (SELECT 1 FROM main.task_history m WHERE m.id = o.parent_task_id)) "

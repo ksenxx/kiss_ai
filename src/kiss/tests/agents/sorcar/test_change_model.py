@@ -52,6 +52,7 @@ from kiss.tests.conftest import clear_classification_cache, executor_of, wait_fo
 from kiss.tests.persistence_helpers import close_db
 
 OWN_ENDPOINT_MODEL = "own-endpoint-model"
+OPENAI_KEY = "openai-test-key"
 
 
 class _DeletedInFlight(ScriptedHandler):
@@ -144,7 +145,10 @@ def _isolate_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     test_dir.mkdir()
     user_config.CONFIG_DIR = test_dir
     user_config.CONFIG_PATH = test_dir / "config.json"
-    yield
+    # A switch builds the new provider's client even when no request is sent.
+    with config_module.run_overlay() as overlay:
+        overlay["OPENAI_API_KEY"] = OPENAI_KEY
+        yield
     user_config.CONFIG_DIR = orig_dir
     user_config.CONFIG_PATH = orig_path
 
@@ -324,7 +328,7 @@ class TestChangeModelLiveSwap:
         set_model("gpt-5.5-mini")
 
         assert agent.model.base_url == "https://api.openai.com/v1"
-        assert agent.model.api_key != "router-token"
+        assert agent.model.api_key == OPENAI_KEY
         assert "extra_headers" not in agent.model.model_config
 
         # The same once the custom model's entry is deleted while it is the live model.
@@ -333,7 +337,7 @@ class TestChangeModelLiveSwap:
         set_model("gpt-5.5-mini")
 
         assert agent.model.base_url == "https://api.openai.com/v1"
-        assert agent.model.api_key != "router-token"
+        assert agent.model.api_key == OPENAI_KEY
         assert "extra_headers" not in agent.model.model_config
         # Nor is the default effort its adapter was built with, which the registry no longer names.
         assert "reasoning_effort" not in agent.model.model_config
@@ -452,6 +456,7 @@ class TestChangeModelLiveSwap:
         set_model("gpt-4o-mini")
 
         assert _openai_model(executor).base_url == "https://api.openai.com/v1"
+        assert _openai_model(executor).api_key == OPENAI_KEY
         assert "extra_headers" not in executor.model.model_config
 
     def test_explicit_responses_transport_stays_on_the_same_endpoint(

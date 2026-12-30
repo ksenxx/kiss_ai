@@ -44,6 +44,8 @@ from kiss.agents.sorcar.machines import (
     LOCAL_MACHINE,
     HistoryPage,
     Machine,
+    MachineError,
+    fetch_history,
     label_synced_rows,
     load_machines,
     local_machine_name,
@@ -2398,7 +2400,13 @@ class AgentServer(
         of ``limit`` rows (``HISTORY_PROJECT_PAGE`` when 0, and as many
         as asked for): a panel that has loaded several pages asks for
         all its rows again in one.  The reply echoes the project as
-        ``project``.
+        ``project``.  A project of a registered machine is named with
+        that machine as ``machine``: the page holds the machine's rows
+        of it under the same search and tag
+        (``machines.fetch_history``), none under a ``work_dir``, which
+        is a folder of this machine.  A machine that cannot be
+        asked is answered for with no rows and its ``error``: the panel
+        keeps the rows it has.
 
         The reply is stamped with the requesting connection's
         ``conn_id`` (when non-empty) so it reaches only the browser
@@ -2409,6 +2417,8 @@ class AgentServer(
         guest = viewer is not None and not viewer.owner
         visible = _EVERY_ROW if viewer is None else access.visible_tasks_sql(viewer, scope)
         registered = [] if guest else load_machines()
+        # The registered machine whose project the page is of, if any.
+        host = next((m for m in registered if project and m.name == machine), None)
         own_only = machine == LOCAL_MACHINE or bool(work_dir) or bool(project) or guest
         remote_only = bool(machine) and not own_only
         if own_only:
@@ -2427,7 +2437,7 @@ class AgentServer(
         local_limit, local_offset = (offset + page_size, 0) if machines else (page_size, offset)
         entries = (
             []
-            if remote_only
+            if remote_only or host is not None
             else _load_history(
                 limit=local_limit,
                 offset=local_offset,
@@ -2589,12 +2599,26 @@ class AgentServer(
         min_ts, max_ts = (
             (None, None) if remote_only else _history_date_range(visible, archived=bool(query))
         )
-        if machines or remote_only:
+        failure = ""
+        if (host is not None or machines or remote_only) and self.history_fanout_started:
             # From here the page waits for other machines: a ``ready`` that
             # holds its replies back for this machine's rows goes on
             # (``ServerApi.await_own_history``).
-            if self.history_fanout_started is not None:
-                self.history_fanout_started(conn_id)
+            self.history_fanout_started(conn_id)
+        if host is not None:
+            # The rows of a project of that machine, asked of it alone:
+            # no page of this daemon's to cut them into.
+            try:
+                if not work_dir:
+                    sessions = fetch_history(
+                        host, query or "", tag, page_size,
+                        "" if viewer is None else viewer.user, scope, project, offset,
+                    ).rows
+            except MachineError as exc:
+                failure = str(exc)
+            if viewer is not None:
+                sessions = [{**_OWN_ROW_MARKS, **row} for row in sessions]
+        elif machines or remote_only:
             page = merged_history(
                 HistoryPage(sessions, min_ts, max_ts),
                 machines,
@@ -2632,6 +2656,8 @@ class AgentServer(
         }
         if project:
             event["project"] = project
+        if failure:
+            event["error"] = failure
         # The WORKDIR dropdown's options, sent with page one of a view
         # only; the later pages of a scroll change nothing.
         if offset == 0:

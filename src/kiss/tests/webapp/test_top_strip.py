@@ -40,6 +40,7 @@ from kiss.tests.conftest import pick_in_strip, wait_for
 from kiss.tests.server.test_explorer_scm_commands import (
     _request,
     harness,  # noqa: F401  (module fixture used by param name)
+    inside_dir,  # noqa: F401  (fixture used by param name)
 )
 from kiss.tests.webapp.test_content_tab_editing import _dismiss_toasts
 from kiss.tests.webapp.test_content_tab_file_links import _inject_file_link
@@ -276,18 +277,24 @@ def suggested():
     stored.unlink(missing_ok=True)
 
 
-def _open(browser, harness, layout: str, width: int = 0, height: int = 0, touch: bool = False):
+def _open(
+    browser, harness, layout: str, width: int = 0, height: int = 0, touch: bool = False,
+    owner: bool = False,
+):
     """The page in a 1280x900 window (*layout* ``desktop``) or a 390x844
     one (``phone``), or in one of *width* x *height*, on a chat of its
     own in the repository: a page starts on the chat an earlier test
     left, with the folder picked there.  *touch* makes the phone one a
-    finger drives.  Returns ``(context, page, sent_frames)``."""
+    finger drives; *owner* is as for ``_open_page``.  Returns
+    ``(context, page, sent_frames)``."""
     if layout == "desktop":
-        opened = _open_page(browser, harness, width or 1280)
+        opened = _open_page(browser, harness, width or 1280, owner=owner)
         if height:
             opened[1].set_viewport_size({"width": width, "height": height})
     else:
-        opened = _open_page_mobile(browser, harness, width or 390, height or 844, phone=touch)
+        opened = _open_page_mobile(
+            browser, harness, width or 390, height or 844, phone=touch, owner=owner
+        )
     page = opened[1]
     page.evaluate("() => window._testApi.createNewTab()")
     page.wait_for_function(_FOLDER_IS_JS, arg=str(harness.work_dir), timeout=15000)
@@ -369,7 +376,7 @@ def _assert_marked_in_sight(page, name: str) -> None:
 )
 @pytest.mark.parametrize("engine", ["browser", "webkit"])
 def test_strip_is_one_line_at_the_top_middle_of_the_window(
-    request, harness, engine, layout, width, height
+    request, harness, inside_dir, engine, layout, width, height  # noqa: F811
 ):
     """In Chromium and in WebKit the strip spans the window's top edge
     and holds the icon, the machine, ">" and the folder on one line
@@ -382,7 +389,7 @@ def test_strip_is_one_line_at_the_top_middle_of_the_window(
     in the page's base font size."""
     touch = layout == "phone"
     context, page, _ = _open(
-        request.getfixturevalue(engine), harness, layout, width, height, touch
+        request.getfixturevalue(engine), harness, layout, width, height, touch, owner=True
     )
     try:
         _dismiss_toasts(page)
@@ -407,8 +414,9 @@ def test_strip_is_one_line_at_the_top_middle_of_the_window(
         # more (MAX_PATH less the room for a file name): the nesting
         # stops short of that there, at a path that the line of a wide
         # window has room for.
-        long_dir = harness.tmpdir
-        for n in range(12):
+        long_dir = str(inside_dir)
+        # Allow for narrow fonts and a short temporary path even at 2560 px.
+        for n in range(20):
             deeper = os.path.join(long_dir, f"a-folder-with-a-long-name-{n}")
             if sys.platform == "win32" and len(deeper) >= 248:
                 break
@@ -497,14 +505,16 @@ def test_file_beside_the_chat_leaves_the_strip_over_every_pane(browser, harness)
 
 
 @pytest.mark.parametrize("layout", _LAYOUTS)
-def test_folder_list_opens_under_its_button_and_searches(browser, harness, layout):
+def test_folder_list_opens_under_its_button_and_searches(
+    browser, harness, inside_dir, layout  # noqa: F811
+):
     """A click on the folder's name opens its list downward, inside the
     window and over everything else, with the keyboard in the search
     box and the folder in use marked.  Typing narrows the folders and
     leaves "Choose ...".  Escape, Tab and a press elsewhere close the
     list."""
-    repo, plain = str(harness.work_dir), str(harness.plain_dir)
-    context, page, _ = _open(browser, harness, layout)
+    repo, plain = str(harness.work_dir), str(inside_dir / "plain")
+    context, page, _ = _open(browser, harness, layout, owner=True)
     try:
         _set_work_dir(page, plain)
         page.wait_for_function(_FOLDER_IS_JS, arg=plain, timeout=15000)
@@ -522,9 +532,10 @@ def test_folder_list_opens_under_its_button_and_searches(browser, harness, layou
         assert seen["inUse"] == [plain], seen
         assert repo in seen["entries"] and seen["entries"][-1] == "Choose ...", seen
 
-        # What is typed narrows the folders, whatever its case ...
-        page.keyboard.type(os.sep + os.path.basename(repo).upper())
-        assert _folder_list(page)["entries"] == [repo, "Choose ..."]
+        # What is typed narrows the folders, whatever its case (the name
+        # of the plain folder: the repository's is part of its path too) ...
+        page.keyboard.type(os.sep + os.path.basename(plain).upper())
+        assert _folder_list(page)["entries"] == [plain, "Choose ..."]
         # ... and a text that no folder holds leaves the action alone.
         page.fill(_FOLDER_LIST + " .search-select-search", "no folder is called this")
         seen = _folder_list(page)
@@ -547,18 +558,18 @@ def test_folder_list_opens_under_its_button_and_searches(browser, harness, layou
         context.close()
 
 
-def test_a_pick_in_the_folder_list_reaches_the_daemon(browser, harness):
+def test_a_pick_in_the_folder_list_reaches_the_daemon(browser, harness, inside_dir):  # noqa: F811
     """"Choose ..." opens the folder picker.  A folder picked by typing
     part of its name and pressing Enter is sent to the daemon, and the
     strip names it."""
-    repo, plain = str(harness.work_dir), str(harness.plain_dir)
-    context, page, frames = _open(browser, harness, "desktop")
+    repo, plain = str(harness.work_dir), str(inside_dir / "plain")
+    context, page, frames = _open(browser, harness, "desktop", owner=True)
     try:
         page.click(_FOLDER_BTN)
         page.locator(_FOLDER_LIST + " .search-select-item", has_text="Choose ...").click()
         page.wait_for_selector("#folder-picker", state="visible", timeout=15000)
         assert not _folder_list(page)["open"]
-        # The picker takes the plain folder beside the repository: the
+        # The picker takes the plain folder inside the repository's: the
         # chat is in it now, and the list offers both.
         page.fill("#folder-picker .folder-picker-input", plain)
         _dismiss_toasts(page)
@@ -566,16 +577,20 @@ def test_a_pick_in_the_folder_list_reaches_the_daemon(browser, harness):
         page.wait_for_function(_FOLDER_IS_JS, arg=plain, timeout=15000)
         assert wait_for(lambda: [f["workDir"] for f in _sent(frames, "pickWorkDir")] == [plain])
 
+        # Back on the repository, whose name is part of the path of every
+        # folder inside it: the plain folder's own narrows the list to one.
+        pick_in_strip(page, "chat-workdir", repo)
+        page.wait_for_function(_FOLDER_IS_JS, arg=repo, timeout=15000)
         page.click(_FOLDER_BTN)
-        page.keyboard.type(os.sep + os.path.basename(repo))
-        assert _folder_list(page)["entries"] == [repo, "Choose ..."]
+        page.keyboard.type(os.sep + os.path.basename(plain))
+        assert _folder_list(page)["entries"] == [plain, "Choose ..."]
         page.keyboard.press("Enter")
         assert not _folder_list(page)["open"]
-        page.wait_for_function(_FOLDER_IS_JS, arg=repo, timeout=15000)
+        page.wait_for_function(_FOLDER_IS_JS, arg=plain, timeout=15000)
         assert wait_for(
-            lambda: [f["workDir"] for f in _sent(frames, "pickWorkDir")] == [plain, repo]
+            lambda: [f["workDir"] for f in _sent(frames, "pickWorkDir")] == [plain, repo, plain]
         )
-        assert page.evaluate(_STRIP_JS)["workdir"]["shown"] == f"\u200e{repo}\u200e"
+        assert page.evaluate(_STRIP_JS)["workdir"]["shown"] == f"\u200e{plain}\u200e"
     finally:
         context.close()
 

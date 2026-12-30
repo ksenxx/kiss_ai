@@ -156,6 +156,45 @@ def test_a_pass_moves_the_unused_chats_and_keeps_what_is_held(home: Path) -> Non
     assert (again.tasks, again.events, again.complete) == (0, 0, True)
 
 
+def test_rows_without_an_id_do_not_keep_archived_events_in_the_live_file(home: Path) -> None:
+    """Rows whose id is NULL stay, and what is archived or belongs to nobody still goes."""
+    hist, ev, old, oldev = _paths(home)
+    chat, ids = _old_chat("ancient apple", 2, 5)
+    no_id = "INSERT INTO task_history (id, timestamp, task) VALUES (NULL, 1234567890.0, 'no id')"
+    for _ in range(2):
+        th._get_db().execute(no_id)
+    # Rows that name the old chat, or a task of it, do not tie it to the live file.
+    of_chat = "UPDATE task_history SET chat_id = ?, parent_task_id = ? WHERE id IS NULL"
+    th._get_db().execute(of_chat, (chat, ids[0]))
+
+    report = history_archive.run()
+
+    assert (report.tasks, report.events, report.complete, report.skipped) == (2, 10, True, [])
+    assert (_count(ev, "events"), _count(oldev, "events")) == (0, 10)
+    assert _count(hist, "task_history", "id IS NULL") == 2
+
+    # What the passes before the fix left: archived events that are in the live file too.
+    # And archived events of a task that no history file knows, with such a row in both.
+    with closing(sqlite3.connect(ev)) as conn, conn:
+        conn.execute("ATTACH DATABASE ? AS oldev", (oldev,))
+        conn.execute("INSERT INTO main.events SELECT * FROM oldev.events")
+        conn.execute("UPDATE oldev.events SET task_id = 'nobody' WHERE task_id = ?", (ids[1],))
+        conn.execute("DELETE FROM main.events WHERE task_id = ?", (ids[1],))
+        for task in ("nobody", ids[0]):
+            conn.execute("INSERT INTO oldev.stub_transcripts VALUES (?, 0, 1)", (task,))
+    with closing(sqlite3.connect(old)) as conn, conn:
+        conn.execute(no_id)
+
+    # The hourly look, which only tidies: a whole pass would archive again what it brought back.
+    history_archive.run(None, None, history_archive.RUN_EVERY_S)
+
+    assert _count(ev, "events") == 0
+    assert _count(old, "task_history", "id IS NOT NULL") == 2
+    for table, rows in (("events", 5), ("stub_transcripts", 1)):
+        assert _count(oldev, table, "task_id = ?", (ids[0],)) == rows
+        assert _count(oldev, table) == rows
+
+
 def test_a_search_goes_on_into_the_archive_and_pages_across_both(home: Path) -> None:
     """A prompt search lists the live matches, then the archived ones, each marked as such."""
     chat_a, a_ids = _old_chat("ancient apple", 2, 5)

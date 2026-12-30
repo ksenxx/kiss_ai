@@ -212,9 +212,14 @@ class RemoteViewsFrameFlowTest(TwoClientHarness):
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.addCleanup(self.httpd.shutdown)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}/"
+        # Its ``HOME`` is empty: indexing a developer's can hold up the daemon,
+        # its pongs included, for longer than the keepalive of these tests.
         self.remote = start_remote_daemon(
             Path(self.remote_dir) / "home", password="pw-remote",
-            env={"KISS_HEADLESS": "1", "KISS_BROWSER_HOME": self.base},
+            env={
+                "KISS_HEADLESS": "1", "KISS_BROWSER_HOME": self.base, "HOME": self.remote_dir,
+                "PLAYWRIGHT_BROWSERS_PATH": str(_PLAYWRIGHT_CACHE),
+            },
         )
         self.addCleanup(self.remote.stop)
         host, port = self.remote.url.removeprefix("https://").split(":")

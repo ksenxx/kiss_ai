@@ -37,7 +37,7 @@ from typing import Any
 
 import psutil
 import pytest
-from playwright.sync_api import Browser, Locator, Page, WebSocket, sync_playwright
+from playwright.sync_api import Browser, BrowserType, Locator, Page, WebSocket, sync_playwright
 
 from kiss.agents.sorcar.local_endpoint import bundle_frames
 from kiss.agents.sorcar.task_metadata import ALL_TAGS
@@ -193,19 +193,29 @@ class Frames:
 class Link:
     """A loopback TCP relay to a daemon's port, whose connections a test can cut.
 
-    The network between a page and its daemon: a page opened at
-    :attr:`url` reaches the daemon through it, byte for byte, and a cut
-    is an outage that the daemon's process survives.
+    The network between a page and its daemon: a page of
+    :attr:`browser` reaches the daemon through it, byte for byte, and a
+    cut is an outage that the daemon's process survives.  The page is
+    opened at the daemon's own address and its Chromium is sent to the
+    relay for that port: to a daemon without a password a page at the
+    relay's port is one of another site, whose WebSocket it refuses.
     """
 
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, chromium: BrowserType) -> None:
         self._daemon = ("127.0.0.1", port)
         self._ends: list[socket.socket] = []  # every relayed connection's two sockets
         self._ends_lock = threading.Lock()
         self._server = socket.create_server(("127.0.0.1", 0))
-        self.url = f"https://127.0.0.1:{self._server.getsockname()[1]}"
         self._acceptor = threading.Thread(target=self._accept, daemon=True)
         self._acceptor.start()
+        route = f"MAP 127.0.0.1:{port} 127.0.0.1:{self._server.getsockname()[1]}"
+        try:
+            self.browser = chromium.launch(
+                args=["--ignore-certificate-errors", f"--host-resolver-rules={route}"],
+            )
+        except BaseException:
+            self._stop_relaying()
+            raise
 
     def _accept(self) -> None:
         while True:
@@ -247,7 +257,13 @@ class Link:
             self._hang_up(end)
 
     def close(self) -> None:
-        """Stop relaying: no connection is accepted any more and none is left."""
+        """Close the browser and stop relaying: no connection is accepted and none is left."""
+        try:
+            self.browser.close()
+        finally:
+            self._stop_relaying()
+
+    def _stop_relaying(self) -> None:
         # Linux wakes a thread blocked in accept() when the listening socket
         # is shut down, not when it is closed; BSD refuses the shutdown and
         # wakes it on the close.
@@ -969,9 +985,9 @@ def test_task_news_that_overtakes_the_first_chats_page_adds_no_request(
         ],
     )
     try:
-        link = Link(started.port)
+        link = Link(started.port, browser.browser_type)
         try:
-            page, frames = open_side_panel(browser, link.url)
+            page, frames = open_side_panel(link.browser, started.url)
             try:
                 # The list at rest holds one page, which fills its panel.
                 folder = frames.wait(frames.received, 0, type="configData")["config"]["work_dir"]
@@ -1013,9 +1029,9 @@ def asked_after_an_outage(browser: Browser, started: RemoteDaemon) -> list[str]:
     """Cut the connections of a page to the daemon *started* once the
     page is at rest, and return the types of the frames it sends from
     then on until the daemon it reached again has answered them."""
-    link = Link(started.port)
+    link = Link(started.port, browser.browser_type)
     try:
-        page, frames = open_side_panel(browser, link.url)
+        page, frames = open_side_panel(link.browser, started.url)
         try:
             folder = frames.wait(frames.received, 0, type="configData")["config"]["work_dir"]
             wait_until_answered(frames, 0, 0, folder)

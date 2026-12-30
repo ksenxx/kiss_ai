@@ -17,25 +17,36 @@ working directory is another repository, driven by headless Chromium:
   view on box's repository (its branch and commit);
 * a file clicked in box's Explorer opens with box's content, and a
   save writes it on box;
-* picking this machine again brings this daemon's folders back.
+* picking this machine again brings this daemon's folders back;
+* the folder a command for box names is box's, for a page that sends
+  no credential too (this daemon keeps such a page inside its own
+  working directory, which says nothing about box's folders).
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import json
+import os
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
+from websockets.asyncio.client import connect
 
 from kiss.agents.sorcar import machines as mach
-from kiss.tests.conftest import goto_retrying_network_change, pick_in_strip
+from kiss.tests.conftest import goto_retrying_network_change, pick_in_strip, posix_only
 from kiss.tests.remote_daemon import RemoteDaemon, forget_machines, start_remote_daemon
+from kiss.tests.server.conftest import no_verify_ssl
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
     _git,
+    _request,
     harness,  # noqa: F401  (module fixture)
+    sign_in_as_owner,
 )
 from kiss.tests.webapp.test_workspace_sections import _show_view
 
@@ -88,12 +99,14 @@ FILE_NAMES = (
 )
 
 
-def _open(browser: Browser, harness: ExplorerHarness) -> Page:
+def _open(browser: Browser, harness: ExplorerHarness, owner: bool = False) -> Page:
     context = browser.new_context(
         ignore_https_errors=True, viewport={"width": 1280, "height": 900},
         service_workers="block",
     )
     try:
+        if owner:
+            sign_in_as_owner(context, harness)
         context.add_init_script(
             "localStorage.setItem('kissTipsOptOut', '1');"
             # A folder added to this daemon's Explorer earlier.
@@ -134,7 +147,7 @@ def _wait_branch(page: Page, branch: str) -> None:
 def test_machine_pick_shows_the_machines_explorer_and_source_control(
     browser: Browser, harness: ExplorerHarness, box: Box,
 ) -> None:
-    page = _open(browser, harness)
+    page = _open(browser, harness, owner=True)
     try:
         assert page.evaluate(ROOT_PATHS) == [str(harness.work_dir), str(harness.plain_dir)]
         assert "README.md" in page.evaluate(FILE_NAMES)
@@ -198,3 +211,64 @@ def test_a_file_of_the_machine_opens_and_saves_there(
         assert not (harness.work_dir / "box-notes.txt").exists()
     finally:
         page.context.close()
+
+
+async def _shell_folder(harness: ExplorerHarness, work_dir: str, machine: str) -> str:
+    """Where the shell a page with no credential opens on *machine* starts, else the refusal."""
+    async with asyncio.timeout(60), connect(harness.ws_url, ssl=no_verify_ssl()) as ws:
+        await ws.send(json.dumps({"type": "auth", "password": ""}))
+        output = ""
+        while True:
+            msg = json.loads(await ws.recv())
+            if msg.get("type") == "auth_ok":
+                await ws.send(json.dumps({
+                    "type": "terminalOpen", "tab_id": "term-box", "cols": 100, "rows": 30,
+                    "workDir": work_dir, "machine": machine,
+                }))
+            elif msg.get("type") == "terminalOpened":
+                await ws.send(json.dumps({
+                    "type": "terminalInput", "tab_id": "term-box",
+                    "data": 'echo "in=[$(pwd -P)]"\n',
+                }))
+            elif msg.get("type") == "terminalError":
+                return str(msg["text"])
+            elif msg.get("type") == "terminalData":
+                output += str(msg["data"])
+                # The typed line is echoed too: it has the ``$`` the answer has not.
+                found = re.search(r"in=\[([^\]$]+)\]", output)
+                if found:
+                    await ws.send(json.dumps({"type": "terminalClose", "tab_id": "term-box"}))
+                    return found.group(1)
+
+
+@posix_only("a terminal tab needs a pty")
+def test_a_page_that_sends_no_credential_names_the_machines_own_folders(
+    harness: ExplorerHarness, box: Box,
+) -> None:
+    """The folder of a command for box is box's: its shell starts there, its status is read there.
+
+    ``box.work`` lies outside this daemon's working directory, where
+    this daemon keeps a page that sends no credential.  A name no
+    machine is registered under lifts nothing: the command is refused,
+    and without a machine the folder is this daemon's own again.
+    """
+    work = str(box.work)
+    assert harness.run(_shell_folder(harness, work, "box")) == os.path.realpath(work)
+    status = _request(
+        harness, {"type": "gitStatus", "workDir": work, "machine": "box"}, "gitStatus",
+        local=False,
+    )
+    assert (status["workDir"], status["branch"]) == (work, "box-main")
+
+    assert harness.run(_shell_folder(harness, work, "nowhere")) == (
+        "nowhere is not a registered machine"
+    )
+    stranger = _request(
+        harness, {"type": "gitStatus", "workDir": work, "machine": "nowhere"}, "gitStatus",
+        local=False,
+    )
+    assert stranger == {
+        "type": "gitStatus", "error": "no machine named 'nowhere'", "machine": "nowhere",
+    }
+    here = _request(harness, {"type": "gitStatus", "workDir": work}, "gitStatus", local=False)
+    assert (here["workDir"], here["branch"]) == (str(harness.work_dir), "main")

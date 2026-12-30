@@ -28,7 +28,6 @@ import warnings
 import zipfile
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -320,6 +319,7 @@ def test_every_lookup_answers_after_the_source_is_deleted(tmp_path: Path) -> Non
     assert report.files_read == report.files_indexed == len(SHOP) + 1 and report.notes == []
     head = git(repo, "rev-parse", "HEAD")
     first = git(repo, "rev-parse", "HEAD~1")
+    dates = {sha: git(repo, "log", "-1", "--format=%aI", sha) for sha in (head, first)}
     shutil.rmtree(repo)
     stores = [index.open_store(spec) for spec in (str(repo), f" {repo}/src/pkg ", "shop")]
     assert {store.path for store in stores} == {indexed.path}
@@ -350,10 +350,9 @@ def test_every_lookup_answers_after_the_source_is_deleted(tmp_path: Path) -> Non
         "1 definitions of Install\n\ndocs/guide.md:3-5  heading Guide > Install  ## Install\n"
         "     3\t## Install\n     4\t\n     5\trun it now"
     )
-    dates = [datetime.fromtimestamp(when, UTC).isoformat() for when in (SECOND, FIRST)]
     assert lookup.history(store, "docs/guide.md") == (
-        f"{head}  {dates[0]}  Test User  edit the guide\n    docs/guide.md (+1 -1)\n"
-        f"{first}  {dates[1]}  Test User  first commit\n    docs/guide.md (+9 -0)\n"
+        f"{head}  {dates[head]}  Test User  edit the guide\n    docs/guide.md (+1 -1)\n"
+        f"{first}  {dates[first]}  Test User  first commit\n    docs/guide.md (+9 -0)\n"
         "2 commits touch docs/guide.md (shown 2)"
     )
     assert lookup.sql(store, "SELECT city FROM t_2 ORDER BY id") == "city\nParis\nRome\n2 rows"
@@ -451,10 +450,11 @@ def test_grep_reads_every_stored_text_and_counts_exactly(
     for bomb in bombs:  # no ``re.error`` of ``re``: Overflow, Value and RecursionError
         assert " is no regular expression: " in _fails(lookup.grep, store, bomb)
     assert "no file matches 'nope/'" in _fails(lookup.grep, store, "a", "nope/")
-    monkeypatch.setattr(lookup, "GREP_SECONDS", 1.0)
-    started = time.monotonic()
-    assert "grep was stopped after 1 s" in _fails(lookup.grep, store, "(a+)+b", "wide.txt")
-    assert time.monotonic() - started < 30
+    with monkeypatch.context() as patch:
+        patch.setattr(lookup, "GREP_SECONDS", 1.0)
+        started = time.monotonic()
+        assert "grep was stopped after 1 s" in _fails(lookup.grep, store, "(a+)+b", "wide.txt")
+        assert time.monotonic() - started < 30
 
     # A search that dies says so with its error: it is never an answer of no matches.
     damaged = store.file_row("wide.txt").sha  # type: ignore[union-attr]
@@ -914,10 +914,9 @@ def test_a_git_run_stores_the_differences_alone(tmp_path: Path) -> None:
     assert tables == {"data/orders.csv": "t_1", "data/people.csv": "t_2", "data/stock.csv": "t_3"}
     assert lookup.sql(store, "SELECT name FROM t_1 WHERE id = 4") == "name\ndi\n1 rows"
     assert lookup.history(store, "src/pkg/util.py").split("\n")[::2] == [  # of a file that is gone
-        f"{head}  {datetime.fromtimestamp(SECOND + 60, UTC).isoformat()}  Test User  "
-        "change, add, remove and rename",
-        f"{git(repo, 'rev-parse', 'HEAD~2')}  {datetime.fromtimestamp(FIRST, UTC).isoformat()}  "
-        "Test User  first commit",
+        git(repo, "log", "-1", "--format=%H  %aI  %an  %s", commit)
+        for commit in ("HEAD", "HEAD~2")
+    ] + [
         "2 commits touch src/pkg/util.py (shown 2)",
     ]
     assert lookup.history(store, "src/pkg/util.py", limit=1).split("\n")[1:] == [
@@ -1087,12 +1086,15 @@ def test_a_store_of_the_previous_schema_is_filled_in_place(
     assert (plain.get_meta("unfinished"), plain.get_meta("snapshot_open")) == ("", "")
 
 
+ANY_BYTES = sys.platform != "darwin"
+"""Whether a file name may hold a byte that is no UTF-8 (macOS refuses to create one)."""
+
 ODD = (
     "tab\tname.txt", "new\nline.txt", "\nlead.txt", "a" * 40 + "\x1f",
-    os.fsdecode(b"caf\xe9.txt"),
+    *(["caf\udce9.txt"] if ANY_BYTES else []),
 )
 """File names with a tab, with a newline inside and in front, one that reads as the line
-git writes of a commit, and one with a byte that is no UTF-8."""
+git writes of a commit, and, where the system takes it, one with a byte that is no UTF-8."""
 
 
 def test_a_merge_is_the_last_commit_of_the_files_it_changed_itself(
@@ -1108,8 +1110,8 @@ def test_a_merge_is_the_last_commit_of_the_files_it_changed_itself(
     init_repo(repo)
     plain = ("rules.txt", "a.txt", "b.txt", "keep.txt", "late.txt", "lit\\xe9.txt")
     _write(repo, {name: b"base\n" for name in (*plain, *ODD)})
-    # A submodule whose name a store would spell as it spells the last of those files.
-    submodule = os.fsdecode(b"lit\xe9.txt")
+    # A submodule whose name a store would spell as it spells the last of the plain files.
+    submodule = "lit\udce9.txt" if ANY_BYTES else "module"
     (repo / submodule).mkdir()
     git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},{submodule}")
     base = _commit(repo, "base", FIRST)
@@ -1145,7 +1147,7 @@ def test_a_merge_is_the_last_commit_of_the_files_it_changed_itself(
     clean = git(repo, "rev-parse", "HEAD")
     assert index.merge_changes(repo, [clean, merge, base]) == {
         clean: set(),
-        merge: {"rules.txt", *ODD[:-1], "caf\\xe9.txt"},
+        merge: {"rules.txt", *(name.replace("\udce9", "\\xe9") for name in ODD)},
     }
     assert index.merge_changes(repo, []) == {}  # not HEAD's, which git reads for no commit
     with pytest.raises(KnowledgeError, match="git log failed"):
@@ -1243,7 +1245,8 @@ def test_a_folder_is_indexed_as_snapshots_of_its_files(
     os.symlink("README.md", root / "link")
     os.symlink("sub", root / "dirlink")
     os.mkfifo(root / "pipe")
-    Path(os.fsdecode(os.fsencode(root / "caf") + b"\xe9.txt")).write_bytes(b"no UTF-8 name\n")
+    if ANY_BYTES:
+        (root / "caf\udce9.txt").write_bytes(b"no UTF-8 name\n")
     (root / "sub" / "a.py").chmod(0o755)
     (root / "secret.txt").chmod(0)
     _age(*root.rglob("*"))
@@ -1259,7 +1262,7 @@ def test_a_folder_is_indexed_as_snapshots_of_its_files(
     assert report.new_commits == [f"{head} 11 added, 0 changed, 0 removed"]
     assert report.notes == [
         "left out: nested/ (nested git repository, index it separately)",
-        "left out: 'caf\\udce9.txt' (the name is not valid UTF-8)",
+        *(["left out: 'caf\\udce9.txt' (the name is not valid UTF-8)"] if ANY_BYTES else []),
         "not stored: big.txt (too large (25000 bytes))",
         "not stored: pipe (not a regular file)",
         "not stored: secret.txt (unreadable: Permission denied)",
@@ -1288,7 +1291,7 @@ def test_a_folder_is_indexed_as_snapshots_of_its_files(
         (root / "sub").chmod(0o755)
         assert (report.mode, report.files_read, report.files_indexed) == ("incremental", 0, 0)
         assert (report.head, report.new_commits, report.files_removed) == (head, [], 0)
-        assert report.notes[2] == "not walked: sub (Permission denied)"
+        assert "not walked: sub (Permission denied)" in report.notes
         assert store.file_row("sub/a.py") == rows["sub/a.py"]
     assert store.keys("commit") == [f"commit:{head}"]
 

@@ -56,9 +56,9 @@ def _noted_mutation_lock(reached: threading.Event, frame_locals: dict[str, Any])
     return False
 
 
-def _save(harness: _ServerHarness, payload: dict) -> dict:
+def _save(harness: _ServerHarness, payload: dict, local: bool = False) -> dict:
     payload = {"type": "saveFile", **payload}
-    return harness.run(_ws_request(harness, payload, "fileSaved"))
+    return harness.run(_ws_request(harness, payload, "fileSaved", local=local))
 
 
 def _open(harness: _ServerHarness, path: str) -> dict:
@@ -535,13 +535,16 @@ class TestSaveFile:
         assert "<p>replacement</p>" in target.read_text()
 
 
-def _new_prompt_file(harness: _ServerHarness, folder: object, name: str, token: str) -> dict:
+def _new_prompt_file(
+    harness: _ServerHarness, folder: object, name: str, token: str, local: bool = False,
+) -> dict:
     """Send the dialog's ``fsAction`` ``newFile`` for *name* in *folder*; return its reply."""
     payload = {
         "type": "fsAction", "action": "newFile", "path": str(folder), "name": name,
         "workDir": str(folder), "tabId": "chat-1", "token": token,
     }
-    return harness.run(_ws_request(harness, payload, "fsResult"))
+    return harness.run(_ws_request(harness, payload, "fsResult", local=local))
+
 
 
 class TestSavePromptCommands:
@@ -574,15 +577,22 @@ class TestSavePromptCommands:
         """
         assert _file_version(b"") == self.EMPTY_FILE_VERSION
         target = tmp_path.resolve() / "prompt.md"
-        created = _new_prompt_file(harness, target.parent, "prompt.md", "prompt:1")
+        created = _new_prompt_file(
+            harness, target.parent, "prompt.md", "prompt:1", local=True,
+        )
         assert created["path"] == str(target), created
-        theirs = _save(harness, {"path": str(target), "content": "theirs\n", "tabId": "chat-2"})
+        theirs = _save(
+            harness, {"path": str(target), "content": "theirs\n", "tabId": "chat-2"}, local=True,
+        )
         assert theirs["ok"] is True, theirs
         write = {"path": str(target), "content": "mine", "tabId": "chat-1"}
-        first = _save(harness, {**write, "version": self.EMPTY_FILE_VERSION, "token": "prompt:1"})
+        first = _save(
+            harness, {**write, "version": self.EMPTY_FILE_VERSION, "token": "prompt:1"},
+            local=True,
+        )
         assert (first["ok"], first.get("conflict"), first["token"]) == (False, True, "prompt:1")
         assert target.read_bytes() == b"theirs\n"
-        replaced = _save(harness, {**write, "force": True, "token": "prompt:2"})
+        replaced = _save(harness, {**write, "force": True, "token": "prompt:2"}, local=True)
         assert replaced["ok"] is True, replaced
         assert target.read_bytes() == b"mine"
 
@@ -592,7 +602,7 @@ class TestSavePromptCommands:
         folder = tmp_path.resolve()
         target = folder / "notes" / "plan one.md"
         prompt = "Fix the flaky test\r\n  then run the suite \u2713"  # no newline at its end
-        created = _new_prompt_file(harness, folder, "notes/plan one.md", "prompt:1")
+        created = _new_prompt_file(harness, folder, "notes/plan one.md", "prompt:1", local=True)
         assert created == {
             "type": "fsResult", "workDir": str(folder), "tabId": "chat-1", "token": "prompt:1",
             "action": "newFile", "path": str(target), "ok": True,
@@ -602,19 +612,19 @@ class TestSavePromptCommands:
         saved = _save(harness, {
             "path": created["path"], "token": "prompt:1", "content": prompt, "tabId": "chat-1",
             "version": self.EMPTY_FILE_VERSION,
-        })
+        }, local=True)
         assert saved["ok"] is True and "error" not in saved, saved
         assert (saved["path"], saved["token"]) == (str(target), "prompt:1")
         assert target.read_bytes() == prompt.encode()
 
         # The name is taken now: refused, and the file is as it was until
         # the dialog's Replace writes over it.
-        taken = _new_prompt_file(harness, folder, "notes/plan one.md", "prompt:2")
+        taken = _new_prompt_file(harness, folder, "notes/plan one.md", "prompt:2", local=True)
         assert (taken["token"], taken["exists"]) == ("prompt:2", True), taken
         assert taken["error"] == "A file or folder notes/plan one.md already exists"
         assert target.read_bytes() == prompt.encode()
         write["content"] = "second"
-        replaced = _save(harness, {"path": str(target), "token": "prompt:3", **write})
+        replaced = _save(harness, {"path": str(target), "token": "prompt:3", **write}, local=True)
         assert (replaced["ok"], replaced["token"]) == (True, "prompt:3"), replaced
         assert target.read_bytes() == b"second"
 
@@ -623,7 +633,7 @@ class TestSavePromptCommands:
     ) -> None:
         folder = tmp_path.resolve() / "picked"
         folder.mkdir()
-        refused = _new_prompt_file(harness, folder, "../outside.md", "prompt:4")
+        refused = _new_prompt_file(harness, folder, "../outside.md", "prompt:4", local=True)
         assert refused["token"] == "prompt:4" and "exists" not in refused, refused
         assert refused["error"] == "Not a valid name: '../outside.md'"
         assert not os.path.lexists(folder.parent / "outside.md")

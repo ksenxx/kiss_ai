@@ -21,7 +21,9 @@ by a tool, it asks the agent to make a different call in its place.
 
 from __future__ import annotations
 
+import contextvars
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -217,3 +219,26 @@ def refusal_result(name: str, text: str) -> str:
         text: The refusal's text.
     """
     return REFUSED_PREFIX.format(name=name) + text
+
+
+parallel_bash_veto: contextvars.ContextVar[Callable[[str], Verdict] | None] = (
+    contextvars.ContextVar("parallel_bash_veto", default=None)
+)
+"""Returns the Bash ``Verdict`` of one inner command of ``run_commands_parallel``.
+
+Set by ``KISSAgent`` while a ``run_commands_parallel`` tool runs.  ``run_commands_pool``
+asks it for each inner command SEQUENTIALLY on the calling agent thread (never on pool
+worker threads, where thread-local hook state would race or be absent) before any shell
+starts that command: a refused verdict never runs its command, ``allow_with_note`` text
+is appended to that command's output, and ``end_run`` stops every remaining command."""
+
+
+parallel_bash_end_run: contextvars.ContextVar[Callable[[Verdict], None] | None] = (
+    contextvars.ContextVar("parallel_bash_end_run", default=None)
+)
+"""Notifies ``KISSAgent`` that an inner ``Bash`` verdict ended the run.
+
+Paired with :data:`parallel_bash_veto`: when an inner verdict has ``ends_run`` set,
+``run_commands_pool`` passes it to this callback so the outer ``run_commands_parallel``
+call settles with the same run-ending verdict (see ``KISSAgent._redirect_ended``).
+"""

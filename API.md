@@ -433,6 +433,10 @@
   - `cmd`: The ``worktreeAction`` command.
   - `ctx`: The transport context of the current call (unused).
 
+- **office_convert** — Convert a legacy office file for KISS Office in the background. The backend's ``officeConvert`` handler has LibreOffice convert the file and answers the sender with ``officeConverted``.  That takes seconds for a common file and up to two minutes for a huge one, and each connection's commands are dispatched one at a time, so the command runs as a background task, as :meth:`worktree_action` does: what the page sends next is not held up behind the conversion.<br/>`async office_convert(cmd: dict[str, Any], ctx: ApiContext) -> None`
+  - `cmd`: The ``officeConvert`` command.
+  - `ctx`: The transport context of the current call (unused).
+
 - **autocommit_action** — Run the Git Commit button's command on the backend. The backend reports through a tab-stamped ``autocommit_done`` broadcast, which a daemon-link peer is never sent.  Another daemon forwards the Git Commit of a tab picked onto this machine over such a link and waits for that event as the reply, so a link's command is stamped ``replyTo`` with its connection id and the backend sends that connection its own copy of the outcome (``_commit_main_tree`` of :mod:`kiss.server.merge_flow`).<br/>`async autocommit_action(cmd: dict[str, Any], ctx: ApiContext) -> None`
   - `cmd`: The ``autocommitAction`` command.
   - `ctx`: The transport context of the current call.

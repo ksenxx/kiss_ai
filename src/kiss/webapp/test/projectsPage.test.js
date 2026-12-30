@@ -2352,8 +2352,9 @@ test('a prompt sent right after a project is picked goes out at once, in the pro
   assert.strictEqual(box.value, '');
   assert.deepStrictEqual(workDirChecks(posted), []);
   assert.strictEqual(lastMsg(posted, 'setWorkDir'), null);
-  // Blog's folder is this machine's: a task for another one runs in
-  // that machine's folder and in no project.
+  // Blog is this machine's project, and so is its folder: a task for
+  // another machine runs in that machine's folder and in no project
+  // of this one.
   click(win, byId(win, 'new-chat-btn'));
   pickOption(win, select, 'p3');
   assert.ok(byId(win, 'chat-workdir').disabled, 'locked on Blog\u2019s folder');
@@ -2364,7 +2365,7 @@ test('a prompt sent right after a project is picked goes out at once, in the pro
   assert.ok(!('workDir' in there) && !('projectId' in there));
 });
 
-test('a new chat\u2019s project pick outlives a reload and goes with its tab; a chat of another machine is offered no project', () => {
+test('a new chat\u2019s project pick outlives a reload and goes with its tab; a chat of another machine is offered no project of this one', () => {
   const paper = project('p1', 'Paper', {
     settings: {default_work_dir: '/work/paper'},
   });
@@ -2408,7 +2409,9 @@ test('a new chat\u2019s project pick outlives a reload and goes with its tab; a 
   assert.deepStrictEqual(workDirChecks(posted), []);
   assert.strictEqual(lastMsg(posted, 'setWorkDir'), null);
 
-  // A chat of a registered machine: the projects are this daemon's.
+  // A chat of a registered machine that has no project of its own:
+  // this daemon's projects are not offered to it
+  // (projectsPageMachine.test.js: a machine's own projects are).
   const remote = openPage([]);
   send(remote.win, {type: 'projects', projects: [paper], chatProjects: {}});
   send(remote.win, {type: 'machines', machines: MACHINES});
@@ -2417,7 +2420,7 @@ test('a new chat\u2019s project pick outlives a reload and goes with its tab; a 
   assert.ok(byId(remote.win, 'chat-project-wrap').hidden);
   const sent = submit(remote.win, remote.posted, 'run there');
   assert.strictEqual(sent.machine, 'gpu-box');
-  assert.ok(!('projectId' in sent), 'a task for another machine names none');
+  assert.ok(!('projectId' in sent), 'a task for another machine names none of this one');
 });
 
 test('the page names the product by its brand, and a panel is blank while the daemon has sent no settings: no folder and no model is shown, and the folder list offers the ways to pick one', () => {

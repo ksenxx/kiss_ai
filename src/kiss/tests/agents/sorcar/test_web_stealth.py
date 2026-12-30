@@ -67,6 +67,7 @@ from types import FrameType
 from urllib.parse import parse_qs, quote, urlparse
 from zoneinfo import ZoneInfo
 
+import psutil
 import pytest
 
 from kiss.agents.sorcar import http_deadline, web_stealth, web_use_tool
@@ -421,6 +422,26 @@ _CF_FLOWS = {
     # ... and one that sets a challenge every time besides.
     "loop": ["block", "tick"] * 7,
 }
+# netcup.com's bot check of 28 Dec 2026: Anubis' proof-of-work page in its
+# unbranded build (HTTP 403), under the site's own title and wording, with
+# Anubis' solver script at the site's address.  The module does not run
+# here (the server answers every path as HTML); the page reloads by itself.
+_BRANDED_ANUBIS_PAGE = (
+    "<title>Verifying that you're not a bot...</title>"
+    "<script id='anubis-main' defer type='module' "
+    "src='/.within.website/x/cmd/anubis/static/js/main.mjs?cacheBuster=v1.27.0'></script>"
+    "<body><h1>Verifying that you're not a bot...</h1><p>Loading...</p>"
+    "<footer>This site is protected by Anexia Cloud Solutions.</footer>"
+    "<script>setTimeout(() => location.reload(), 1500)</script></body>"
+)
+# DuckDuckGo's picture puzzle, as html.duckduckgo.com answered on 29 Dec 2026.
+_DDG_PUZZLE_PAGE = (
+    "<title>DuckDuckGo</title><body><a href='/html/'>DuckDuckGo</a>"
+    "<form id='challenge-form' action='/anomaly.js' method='post'>"
+    "<div>Unfortunately, bots use DuckDuckGo too.</div><div>Please complete the following "
+    "challenge to confirm this search was made by a human.</div>"
+    "<div>Select all squares containing a duck:</div><button>Submit</button></form></body>"
+)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -449,7 +470,9 @@ class _Handler(BaseHTTPRequestHandler):
     the caller's address (bare or as JSON, an error page without either);
     ``/anubis``
     answers the first request per query with an Anubis page that reloads
-    after 16 s (more than the ordinary 12 s wait); ``/sorry/index`` is
+    after 16 s (more than the ordinary 12 s wait) and ``/anubis-branded``
+    with netcup.com's (:data:`_BRANDED_ANUBIS_PAGE`), which reloads after
+    1.5 s; ``/ddg-puzzle`` is DuckDuckGo's picture puzzle; ``/sorry/index`` is
     Google's "unusual traffic" page; ``/aws-challenge`` answers the first
     request per query with AWS WAF's blank token interstitial (HTTP 202,
     empty title, no text, the ``*.awswaf.com`` challenge script -- which
@@ -591,6 +614,15 @@ class _Handler(BaseHTTPRequestHandler):
                 )
             else:
                 body = "<title>Real content</title><body><h1>Welcome</h1></body>"
+        elif path == "/anubis-branded":
+            n = counts.challenge(self.path)
+            if n == 1:
+                status = 403
+                body = _BRANDED_ANUBIS_PAGE
+            else:
+                body = "<title>Real content</title><body><h1>Welcome</h1></body>"
+        elif path == "/ddg-puzzle":
+            body = _DDG_PUZZLE_PAGE
         elif path == "/turnstile":
             # Cloudflare's interactive managed challenge: the widget iframe
             # (served by the test's route on challenges.cloudflare.com)
@@ -909,6 +941,17 @@ def _serve_crossref_answer(route) -> None:
     route.fulfill(status=200, content_type="application/json", body=json.dumps(_CROSSREF_ANSWER))
 
 
+def _serve_ddg_puzzle(route) -> None:
+    """Answer a DuckDuckGo search with its picture puzzle."""
+    route.fulfill(status=200, content_type="text/html", body=_DDG_PUZZLE_PAGE)
+
+
+def _serve_search_results(route) -> None:
+    """Answer a Bing search with a results page."""
+    body = "<title>tea - Search</title><body><h1>Results</h1></body>"
+    route.fulfill(status=200, content_type="text/html", body=body)
+
+
 @pytest.fixture(autouse=True)
 def own_counts() -> None:
     """Give the test request counts of its own, whatever the tests before it asked for.
@@ -1060,6 +1103,20 @@ def test_unattended_browser_has_no_webauthn(tool, server):
     assert web_stealth.disabled_blink_features(unattended=False) == (
         "--disable-blink-features=AutomationControlled"
     )
+
+
+def test_chromium_keeps_the_experiments_of_a_stock_build(tool, server):
+    """Chromium is not started with the driver's ``--disable-field-trial-config``.
+
+    With that switch Chromium 156 sends a TLS ClientHello and a header
+    order that no Chromium started by a person sends, and DuckDuckGo
+    answered such a browser with its picture puzzle (29 Dec 2026).
+    """
+    tool.go_to_url(f"{server}/inert")
+    command_line = psutil.Process(tool._browser_pid).cmdline()
+    assert "--ignore-gpu-blocklist" in command_line  # the browser's own line
+    assert "--disable-field-trial-config" not in command_line
+    assert web_stealth.DROPPED_DRIVER_SWITCHES == ("--disable-field-trial-config",)
 
 
 def test_unattended_browser_does_not_ask_before_it_opens_a_desktop_app(
@@ -2895,6 +2952,56 @@ def test_anubis_proof_of_work_gets_its_longer_wait(tool, server):
     assert web_stealth.challenge_wait_secs(web_stealth.CLOUDFLARE_CHALLENGE) == 12
 
 
+def test_anubis_under_a_sites_own_name_is_known_by_its_solver_script(tool, server):
+    """netcup.com's check, Anubis with the site's title and wording, is waited out."""
+    tool.go_to_url(f"{server}/inert")  # launches the browser when this test runs alone
+    tree = tool.go_to_url(f"{server}/anubis-branded?t={time.monotonic_ns()}")
+    assert tree.startswith("Page: Real content"), tree[:300]
+    assert "Note:" not in tree
+    vendor = web_stealth.challenge_vendor
+    title, text = "Verifying that you're not a bot...", "Loading... protected by Anexia"
+    folder = "/.within.website/x/cmd/anubis/static/js"
+    # At the site's address or under a prefix of it, among the page's other scripts.
+    netcup = f"https://www.netcup.com{folder}/main.mjs?cacheBuster=v1.27.0"
+    assert vendor(title, text, netcup) == web_stealth.ANUBIS_CHECK
+    forge = f"https://cdn.example/app.js https://git.example/forge{folder}/main.mjs"
+    assert vendor("Dein Browser wird gepr\u00fcft!", "", forge) == web_stealth.ANUBIS_CHECK
+    # Not the wording alone, Anubis' benchmark script, a mention in a query,
+    # or a source that is not a URL.
+    for scripts in (
+        "",
+        f"https://a.example{folder}/bench.mjs",
+        f"https://a.example/app.js?from={folder}/main.mjs",
+        f"https://[broken{folder}/main.mjs",
+        f"https://a.example:bad{folder}/main.mjs",
+        f"https://a.example:65536{folder}/main.mjs",
+    ):
+        assert vendor(title, text, scripts) is None, scripts
+
+
+def test_duckduckgo_puzzle_is_answered_on_bing(tool, server):
+    """DuckDuckGo's picture puzzle sends the query to Bing; with no query it is reported at once."""
+    tool.go_to_url(f"{server}/inert")  # launches the browser when this test runs alone
+    tool._context.route("https://html.duckduckgo.com/**", _serve_ddg_puzzle)
+    tool._context.route("https://www.bing.com/**", _serve_search_results)
+    try:
+        tree = tool.go_to_url("https://html.duckduckgo.com/html/?q=tea+%22green%22")
+    finally:
+        tool._context.unroute("https://html.duckduckgo.com/**")
+        tool._context.unroute("https://www.bing.com/**")
+    first = tree.splitlines()[0]
+    assert first.startswith("Note: DuckDuckGo answered with its picture puzzle"), first
+    assert "opened on Bing instead" in first
+    assert "URL: https://www.bing.com/search?q=tea+%22green%22" in tree
+    # The puzzle where no query can be read from the address (a search that was POSTed).
+    start = time.monotonic()
+    tree = tool.go_to_url(f"{server}/ddg-puzzle")
+    first = tree.splitlines()[0]
+    assert first.startswith("Note: 127.0.0.1:") and "(DuckDuckGo picture puzzle)" in first, first
+    assert "did not clear" not in first
+    assert time.monotonic() - start < 8
+
+
 def test_aws_waf_token_challenge_is_waited_out(tool, server):
     """AWS WAF's blank Challenge interstitial yields the real page, not "(empty page)".
 
@@ -3710,6 +3817,11 @@ def test_challenge_vendor_recognises_each_vendor():
         ("https://www.google.com/search",
          "Our systems have detected unusual traffic from your computer network. IP address: 1.2"):
             "Google 'unusual traffic' page",
+        ("DuckDuckGo", "\nDuckDuckGo\n\n\nUnfortunately, bots use DuckDuckGo too.\nPlease ..."):
+            "DuckDuckGo picture puzzle",
+        # Its results for a search on the wording, and its front page.
+        ("bots use DuckDuckGo too at DuckDuckGo", "Unfortunately, bots use DuckDuckGo too."): None,
+        ("DuckDuckGo", "Search privately. 'Unfortunately, bots use DuckDuckGo too.' is ..."): None,
         # Ordinary content that merely talks about these things.
         ("Newest 'python' Questions - Stack Overflow", "Ask Question"): None,
         ("CAPTCHA accessibility guide", "A captcha asks: are you a robot? Security check required"):
@@ -3859,6 +3971,14 @@ def test_search_fallback_url_maps_google_queries_to_bing():
     assert web_stealth.search_fallback_url("https://google.co.uk/search?q=tea") == (
         "https://www.bing.com/search?q=tea"
     )
+    # DuckDuckGo's three front ends; a POSTed search and its other pages name no query.
+    for search in ("html.duckduckgo.com/html/", "lite.duckduckgo.com/lite", "duckduckgo.com/"):
+        assert web_stealth.search_fallback_url(f"https://{search}?q=tea+%22green%22&kl=us-en") == (
+            "https://www.bing.com/search?q=tea+%22green%22"
+        ), search
+    assert web_stealth.search_fallback_url("https://html.duckduckgo.com/html/") is None
+    assert web_stealth.search_fallback_url("https://duckduckgo.com/about?q=tea") is None
+    assert web_stealth.search_fallback_url("https://duckduckgo.com.evil.example/?q=tea") is None
 
 
 def test_google_unusual_traffic_page_is_reported_when_no_query_is_known(tool, server):

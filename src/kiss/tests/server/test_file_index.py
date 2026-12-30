@@ -409,6 +409,40 @@ class TestScan:
         assert len(index.paths) == 25
         assert set(index.paths) >= {f"d{i}/" for i in range(10)}, "shallow entries come first"
 
+    def test_a_directory_with_more_entries_than_an_index_holds_is_indexed_empty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Its names are left out, and the walk goes on to what follows it.
+
+        A folder of 8.8 million files below the home directory stopped every
+        thread of the daemon for seconds at each scan.  The cap is a million
+        entries; it is set to 30 here, as the test above sets the index's:
+        a million files take minutes to make and to remove.  That the read
+        stops at the cap shows in the time of a scan alone and is not asserted.
+        """
+        touch(
+            tmp_path, "src/main.py", "zz/later.py", "dump/sub/inner.py",
+            *[f"dump/f{i}.py" for i in range(30)], *[f"edge/f{i}.py" for i in range(30)],
+        )
+        _settle(tmp_path)
+        monkeypatch.setattr(file_index, "_DIR_ENTRIES_CAP", 30)
+        with caplog.at_level(logging.INFO, logger=file_index.__name__):
+            index = FileIndex.scan(str(tmp_path))
+        paths = set(index.paths)
+        assert "dump/" in paths, "the directory itself can still be mentioned"
+        assert not any(p.startswith("dump/") and p != "dump/" for p in paths)
+        assert {f"edge/f{i}.py" for i in range(30)} <= paths, "as many as the cap are listed"
+        assert {"src/main.py", "zz/later.py"} <= paths, "the walk went on past the directory"
+        assert f"{tmp_path / 'dump'} holds more than 30 entries" in caplog.text
+        # Its empty listing is kept like any other: an unchanged one is not read again ...
+        assert index.listings["dump"][1:] == ([], [])
+        again = FileIndex.scan(str(tmp_path), {}, index)
+        assert not again.relisted and again.paths == index.paths
+        # ... and one that shrank to the cap is listed, with what lies below it.
+        (tmp_path / "dump" / "f0.py").unlink()
+        shrunk = set(FileIndex.scan(str(tmp_path), {}, again).paths)
+        assert {"dump/f1.py", "dump/sub/", "dump/sub/inner.py"} <= shrunk
+
     def test_bulk_data_directories_collapse_to_their_entry(self, tmp_path: Path) -> None:
         dumps = [f"bench/results/r{i}.json" for i in range(_BULK_DATA_MIN_FILES)]
         touch(tmp_path, "bench/run.py", *dumps)

@@ -81,6 +81,14 @@ MAX_DEPTH = 12
 # by substring, so a too-small cap silently hides whole subtrees.
 _SCAN_FILES_CAP = 1_000_000
 
+# A directory that holds more entries than this is indexed as an empty one:
+# no index could hold its names (``_SCAN_FILES_CAP``), and reading and
+# sorting millions of them stops every thread of the daemon for seconds
+# (2026-12-30: a folder of 8.8 million files below the home directory, 3.7 s
+# inside the one ``sorted`` call, which keeps the interpreter lock) and
+# ends the walk before the directories that follow it are indexed.
+_DIR_ENTRIES_CAP = _SCAN_FILES_CAP
+
 # Directory names that never hold anything worth mentioning to an agent,
 # whether or not a ``.gitignore`` says so.
 JUNK_DIR_NAMES = frozenset({"node_modules", "__pycache__", "venv", "site-packages"})
@@ -261,6 +269,8 @@ def _list_dir(abs_dir: str) -> tuple[list[str], list[str]] | None:
     gives ``None``, and one the OS refused (see :data:`_refused`) is
     answered so without asking again.  ``is_dir`` reads the type the kernel
     returned with the entry, so no per-entry ``stat`` system call happens.
+    A directory with more than :data:`_DIR_ENTRIES_CAP` entries is not read
+    to its end and gives two empty lists.
 
     Where several users work on the machine the folder is opened first,
     where a door may show it (:func:`kiss.core.guest.open_listed`), and
@@ -277,7 +287,13 @@ def _list_dir(abs_dir: str) -> tuple[list[str], list[str]] | None:
     try:
         fd = guest.open_listed(abs_dir)
         with os.scandir(abs_dir if fd is None else fd) as it:
-            for entry in it:
+            for count, entry in enumerate(it):
+                if count == _DIR_ENTRIES_CAP:
+                    logger.info(
+                        "%s holds more than %d entries; they are left out of the file picker",
+                        abs_dir, _DIR_ENTRIES_CAP,
+                    )
+                    return [], []
                 if not entry.is_dir(follow_symlinks=False) or entry.is_junction():
                     files.append(entry.name)
                 elif not _is_hidden_dir(entry):
@@ -764,6 +780,8 @@ class FileIndex:
         A directory the OS refuses to let this process read (see
         :data:`_refused`), or whose listing fails for now, is indexed as its
         bare ``dir/`` entry: nothing below it, and no listing of it is kept.
+        So is one with more than :data:`_DIR_ENTRIES_CAP` entries, whose empty
+        listing is kept like any other until the directory changes.
 
         What belongs to another user of the machine
         (:func:`kiss.core.guest.others_below`, asked for whoever the

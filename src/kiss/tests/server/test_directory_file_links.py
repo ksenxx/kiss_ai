@@ -39,6 +39,7 @@ class TestDirectoryFileLinks(IsolatedAsyncioTestCase):
         # Each cleanup is registered as its resource is acquired.
         server, root = await start_tls_daemon(self, "kiss-dirlink-")
         self.port = server.port
+        self.local_token = json.loads(Path(server._local_endpoint_file).read_text())["token"]
         self.work_dir = root / "repo"
 
     def _chmod(self, path: Path, mode: int) -> None:
@@ -47,11 +48,15 @@ class TestDirectoryFileLinks(IsolatedAsyncioTestCase):
         self.addCleanup(os.chmod, path, 0o755)
 
     async def _open(self, path: str) -> dict[str, Any]:
-        """Authenticate, send ``openFile`` for *path*, return the reply."""
+        """Authenticate as a local client, send ``openFile`` for *path*, return the reply.
+
+        Directory-listing formatting includes paths outside the workspace (``/``),
+        which only local-token clients may open (token-less loopback cannot).
+        """
         async with connect(
             f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(), proxy=None,
         ) as ws:
-            await ws.send(json.dumps({"type": "auth", "password": ""}))
+            await ws.send(json.dumps({"type": "auth", "token": self.local_token}))
             await recv_until(ws.recv, "auth_ok")
             await ws.send(
                 json.dumps(

@@ -40,6 +40,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from kiss.agents.sorcar import persistence
+from kiss.core import singularity
 from kiss.core.user_config import recent_work_dirs
 from kiss.server.explorer import birth_time
 from kiss.tests.conftest import (
@@ -47,6 +48,10 @@ from kiss.tests.conftest import (
     goto_retrying_network_change,
     reload_retrying_network_change,
     wait_for,
+)
+from kiss.tests.server.test_explorer_scm_commands import (
+    parent_workspace,  # noqa: F401  (fixture used by param name)
+    sign_in_as_owner,
 )
 from kiss.tests.server.test_scm_worktrees_and_actions import (
     harness,  # noqa: F401  (module fixture used by param name)
@@ -70,6 +75,11 @@ from kiss.tests.webapp.test_workspace_sections import (
     _wait_for_tab_snapshot,
     browser,  # noqa: F401  (module fixture used by param name)
 )
+
+# What the menu of a text file's row has after "Open to the Side" on a page
+# that has KISS Office, whose apps open a text when that is asked for: the
+# page of the whole product.  A release has no office, and no such item.
+_OFFICE_ITEM = ["Open in KISS Office"] if singularity.installed() else []
 
 
 def _css(value: str) -> str:
@@ -129,12 +139,14 @@ def _open_page(
     width: int = 1400,
     received_frames: list[dict] | None = None,
     fixed_time: float | None = None,
+    owner: bool = False,
 ):
     """Open the remote page with clipboard access and record the WS
     frames the client sends (and, into *received_frames* when given,
     the daemon's).  A window *width* of 900px or more is in desktop
     mode; a narrower one has the phone's layout (``_show_task_info``).
-    With *fixed_time* (epoch seconds) the page's clock starts there."""
+    With *fixed_time* (epoch seconds) the page's clock starts there.
+    An *owner*'s page may leave the daemon's folder."""
     context = browser.new_context(
         ignore_https_errors=True,
         viewport={"width": width, "height": 900},
@@ -143,6 +155,8 @@ def _open_page(
     try:
         if fixed_time is not None:
             context.clock.set_system_time(fixed_time)
+        if owner:
+            sign_in_as_owner(context, harness)
         page = context.new_page()
         sent_frames = _record_frames(page, received_frames)
         _load_page(page, harness)
@@ -232,6 +246,21 @@ def _settle(page) -> None:
     by the tab activation on load) run out, so a menu's keyboard focus
     is not stolen mid-test."""
     page.wait_for_timeout(400)
+
+
+def _open_page_in_repo(browser, harness):
+    """``_open_page`` where the daemon stands in the folder that holds the
+    repository (``parent_workspace``): the chat, which starts in the
+    daemon's folder there, is given the repository.  The frames sent
+    until then are left out of the record."""
+    context, page, frames = _open_page(browser, harness)
+    try:
+        _set_work_dir(page, str(harness.work_dir))
+    except BaseException:
+        context.close()
+        raise
+    del frames[:]
+    return context, page, frames
 
 
 def _open_explorer(page):
@@ -340,6 +369,7 @@ def test_explorer_file_menu_matches_vscode(browser, harness, worktree):
         labels = _menu_labels(page)
         assert labels == [
             "Open to the Side",
+            *_OFFICE_ITEM,
             "Select for Compare",
             "Cut",
             "Copy",
@@ -965,8 +995,10 @@ def test_open_to_the_side_keeps_the_current_tab(browser, harness, worktree):
         context.close()
 
 
-def test_source_control_lists_every_worktree(browser, harness, worktree):
-    context, page, frames = _open_page(browser, harness)
+def test_source_control_lists_every_worktree(
+    browser, harness, worktree, parent_workspace,  # noqa: F811
+):
+    context, page, frames = _open_page_in_repo(browser, harness)
     try:
         _open_scm(page)
         page.wait_for_selector("#scm-changes .scm-worktree-hdr", timeout=15000)
@@ -1326,6 +1358,7 @@ def test_explorer_multi_select_and_multi_target_menu(browser, harness, worktree,
         _explorer_row(page, "c.txt").click(button="right")
         assert _menu_labels(page) == [
             "Open to the Side",
+            *_OFFICE_ITEM,
             "Compare Selected",
             "Cut",
             "Copy",
@@ -1623,12 +1656,14 @@ def _wait_diff_tab(page, modified_text: str) -> dict:
     return _diff_tab_texts(page)
 
 
-def test_graph_file_click_opens_a_diff_editor(browser, harness, worktree):
+def test_graph_file_click_opens_a_diff_editor(
+    browser, harness, worktree, parent_workspace,  # noqa: F811
+):
     """Clicking a file under a commit of the Graph opens a VS Code-style
     diff editor: the parent's version on the left, the commit's on the
     right, titled "name (parent ↔ sha)"; a file of the "Uncommitted
     changes" row diffs HEAD against the working tree."""
-    context, page, frames = _open_page(browser, harness)
+    context, page, frames = _open_page_in_repo(browser, harness)
     try:
         _open_scm(page)
         tabs_before = page.locator(".chat-tab").count()
@@ -1795,7 +1830,9 @@ _PICKER_PLACE_JS = """
 """
 
 
-def test_folder_picker_changes_the_workspace(browser, harness, worktree):
+def test_folder_picker_changes_the_workspace(
+    browser, harness, worktree, parent_workspace,  # noqa: F811
+):
     """The strip's "Choose ..." picks the folder of the chat on screen.
 
     The picker is no dialog over the page: it opens at the top of the
@@ -1806,7 +1843,7 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
     default of every other chat, stays where it was (no ``setWorkDir``,
     no ``saveConfig``).
     """
-    context, page, frames = _open_page(browser, harness)
+    context, page, frames = _open_page_in_repo(browser, harness)
     repo = str(harness.work_dir)
     plain = str(harness.plain_dir)
     try:
@@ -1919,7 +1956,7 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         # Source Control view reports no repository.
         assert [f["workDir"] for f in _sent(frames, "pickWorkDir")] == [plain]
         assert wait_for(lambda: plain in [row["path"] for row in recent_work_dirs()])
-        assert harness.server._agent_server.work_dir == repo
+        assert harness.server._agent_server.work_dir == parent_workspace
         assert page.eval_on_selector("#chat-workdir", "el => el.value") == plain
         _show_view(page, "scm")
         page.wait_for_function(
@@ -1983,7 +2020,7 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         assert [f["workDir"] for f in _sent(frames, "pickWorkDir")] == [plain, repo]
         assert not _sent(frames, "setWorkDir")
         assert not _sent(frames, "saveConfig")
-        assert harness.server._agent_server.work_dir == repo
+        assert harness.server._agent_server.work_dir == parent_workspace
         # The composer's Save button opens the picker for the prompt,
         # between the transcript and the composer.  Closed after the
         # composer was emptied, which takes its Save button away, it
@@ -3071,7 +3108,9 @@ def _wait_first_root(page, path: str) -> None:
     )
 
 
-def test_add_folder_and_remove_beside_the_chats_folder(browser, harness, worktree):
+def test_add_folder_and_remove_beside_the_chats_folder(
+    browser, harness, worktree, parent_workspace,  # noqa: F811
+):
     """Add Folder to Explorer / Remove Folder, beside the chat's own folder.
 
     The added folder is listed from the REAL file system, actions on it
@@ -3081,7 +3120,7 @@ def test_add_folder_and_remove_beside_the_chats_folder(browser, harness, worktre
     its first folder is the one the top strip's drop-down shows, and
     it follows a pick made there.
     """
-    context, page, frames = _open_page(browser, harness)
+    context, page, frames = _open_page_in_repo(browser, harness)
     plain = str(harness.plain_dir)
     repo = str(harness.work_dir)
     root_buttons = "#explorer-tree > .explorer-row.is-root button"
@@ -3165,7 +3204,7 @@ def test_add_folder_and_remove_beside_the_chats_folder(browser, harness, worktre
             _row_at(os.path.join(plain, "only.txt")), timeout=15000,
         )
         assert [f["workDir"] for f in _sent(frames, "pickWorkDir")] == [plain]
-        assert harness.server._agent_server.work_dir == repo
+        assert harness.server._agent_server.work_dir == parent_workspace
         # Back on the repository, the added folder is a row of its own
         # again.
         _set_work_dir(page, repo)

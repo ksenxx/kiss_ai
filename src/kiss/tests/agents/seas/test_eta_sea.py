@@ -254,7 +254,8 @@ def test_llm_call_hook_adds_the_task_context_to_the_prompt_once_a_run() -> None:
         assert sent == [system, {"role": "user", "content": added}]
         assert sea.task_id == task_id and "Count the stars" in shown
         # The history the answer's estimate is corrected by is being read meanwhile.
-        assert sea.history is not None and sea.history.result() == eta_sea._estimates_of_caller()
+        assert sea.history is not None
+        assert sea.history.result() == eta_sea._estimates_of_caller().result()
         later = [{"role": "user", "content": f"again {target}"}]
         assert sea.llm_call_hook(later) == later
     unnamed = [{"role": "user", "content": "no target"}, {"role": "user", "content": 7}]
@@ -375,7 +376,7 @@ def test_corrected_learns_from_the_tasks_that_had_ended_by_the_asked_instant() -
     run = EtaSea()
     run.prompt(target_text(task_id, now))
     asked = [{"role": "user", "content": target_text(task_id, now)}]
-    with Pause(eta_sea._estimates_of_caller.__code__, any_call) as read:
+    with Pause(eta_observations.predictions.__code__, any_call) as read:
         run.llm_call_hook(asked)
         assert read.paused.wait(10) and run.history is not None and not run.history.done()
     assert run.tools([]) == [run.task_context] and run.history is None

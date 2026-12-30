@@ -33,8 +33,8 @@ from kiss.agents.sorcar import cron_agent
 from kiss.tests.agents.sorcar.test_finish_summary_html_e2e import DrainedStandInServer
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
+    asks_for,
     finish_response,
-    request_text,
     tool_call_response,
 )
 from kiss.tests.server.test_run_agent_subagent_tab import DaemonLocalHarness
@@ -66,9 +66,8 @@ class TestSubagentTabEvents(DaemonLocalHarness):
 
     def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
         """Script the parent (fan out, then finish) and hold each child until watched."""
-        text = request_text(request).rstrip()
         for kid in KIDS:
-            if text.endswith(f"{kid} say done"):
+            if asks_for(request, f"{kid} say done"):
                 if not self.watched.wait(timeout=60):
                     self.gate_timeouts.append(kid)
                 return finish_response(f"SUB-RESULT-{kid}")

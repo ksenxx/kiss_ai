@@ -832,6 +832,22 @@ def refusal_event(cmd: dict[str, Any], text: str) -> dict[str, Any]:
     return event
 
 
+def link_answer(cmd: dict[str, Any], event: dict[str, Any]) -> dict[str, Any]:
+    """Return *event*, the answer to *cmd*, naming the request of a registered machine it answers.
+
+    A daemon that forwards a project command for one of its pages
+    (``getProjects``, ``saveProject``) takes the first event of the
+    awaited type for the answer.  Echoing the ``generation`` its link
+    stamped the command with (:func:`request_generation`) keeps the
+    late answer to an earlier request from passing for this one's: a
+    save would otherwise be told what became of another.  A page's
+    command is answered without it, as before.
+    """
+    if generation := request_generation(cmd, of_link=True):
+        event["generation"] = generation
+    return event
+
+
 def sender_of(cmd: dict[str, Any], tab_user: str | None = None) -> access.Viewer:
     """Return who the command *cmd* acts for.
 
@@ -1232,6 +1248,24 @@ class _CommandsMixin:
             conn_id: Requesting connection id (``""`` reaches all).
         """
         broadcast_to_conn(self.printer, event, conn_id)
+
+    def _work_dir_pick_allowed(self, cmd: dict[str, Any], new_dir: str) -> bool:
+        """Whether *cmd*'s sender may move the global work_dir to *new_dir*.
+
+        A token-less loopback client (``authKind == "loopback"`` without the
+        local token) must not re-root the daemon-wide working directory
+        outside the workspace it was admitted to (``baseWorkDir``), where
+        tasks and local clients would then run by default.
+        """
+        if cmd.get("localClient", True) or cmd.get("authKind") != "loopback":
+            return True
+        base = str(cmd.get("baseWorkDir") or "") or self.work_dir
+        try:
+            target_real = Path(os.path.realpath(new_dir))
+            base_real = Path(os.path.realpath(base))
+        except (OSError, ValueError):
+            return False
+        return target_real.is_relative_to(base_real)
 
     def _apply_new_work_dir(self, new_dir: str, replacing: str | None = None) -> bool:
         """Adopt *new_dir* as the one global working directory.
@@ -2742,7 +2776,8 @@ class _CommandsMixin:
         """Send the asking page the projects its user may see and the chats that are in them."""
         with _PROJECTS_PUBLISH_LOCK:
             self._broadcast_to_conn(
-                projects_event(sender_of(cmd), with_chats=True), cmd.get("connId", ""),
+                link_answer(cmd, projects_event(sender_of(cmd), with_chats=True)),
+                cmd.get("connId", ""),
             )
 
     def _publish_projects(self, project_id: str, seen: Collection[str] = ()) -> None:
@@ -2874,12 +2909,32 @@ class _CommandsMixin:
             text: The refusal, shown in that panel.
         """
         self._broadcast_to_conn(
-            {
+            link_answer(cmd, {
                 "type": "projectError", "id": project_id,
                 "requestId": str(cmd.get("requestId", "") or ""), "text": text,
-            },
+            }),
             cmd.get("connId", ""),
         )
+
+    def _refuse_project_write(self, cmd: dict[str, Any], what: str, error: Exception) -> None:
+        """Tell the sender of *cmd*, and nobody else, that the database did not take its write.
+
+        A delete, a pin or a move of a chat that the database fails
+        wrote nothing.  Its sender is told, as that of a save is
+        (:meth:`_refuse_project`): a page puts the chat it moved back,
+        and a daemon that forwarded the command for one of its pages
+        does not take the silence for a write that was made
+        (``sidebar_panels.machine_project_write``).
+
+        Args:
+            cmd: The ``deleteProject``, ``setProjectPinned`` or
+                ``setChatProject`` command.
+            what: What the command was to do ("delete the project").
+            error: Why the database did not.
+        """
+        logger.warning("Could not %s", what, exc_info=True)
+        refusal = refusal_event(cmd, f"Could not {what}: {error}.")
+        self._broadcast_to_conn({**refusal, "command": cmd["type"]}, cmd.get("connId", ""))
 
     def _cmd_save_project(self, cmd: dict[str, Any]) -> None:
         """Create or update a project of the Projects page.
@@ -2989,10 +3044,10 @@ class _CommandsMixin:
                 self._refuse_project(cmd, project_id, "This project no longer exists.")
                 return
             self._broadcast_to_conn(
-                {
+                link_answer(cmd, {
                     "type": "projectSaved", "id": saved_id,
                     "requestId": str(cmd.get("requestId", "") or ""),
-                },
+                }),
                 cmd.get("connId", ""),
             )
             self._publish_projects(saved_id)
@@ -3005,16 +3060,25 @@ class _CommandsMixin:
         it, a nudge to list their history again (``tasks_updated``);
         their tabs then show what is left to them (``AgentServer.revoke``), and
         after that what they wrote into its chats with ask waits no
-        longer (:meth:`_end_void_writes`).
+        longer (:meth:`_end_void_writes`).  A delete the database fails
+        is an ``error`` to the sender (:meth:`_refuse_project_write`).
         """
         project_id = _opt_str(cmd.get("projectId")) or ""
         with _PROJECTS_PUBLISH_LOCK:
             viewers = self.printer.connected_viewers()
-            saw = {user: mode_of(viewer, "project", project_id) for user, viewer in viewers.items()}
+            try:
+                saw = {
+                    user: mode_of(viewer, "project", project_id)
+                    for user, viewer in viewers.items()
+                }
+                deleted = _delete_project(project_id)
+            except (sqlite3.Error, OSError) as e:
+                self._refuse_project_write(cmd, "delete the project", e)
+                return
             grantees = {
                 user: viewers[user] for user, mode in saw.items() if mode in access.SHARED_MODES
             }
-            if not _delete_project(project_id):
+            if not deleted:
                 return
             self._publish_projects(project_id, [user for user, mode in saw.items() if mode])
             for user in grantees:
@@ -3024,10 +3088,19 @@ class _CommandsMixin:
         self._end_void_writes()
 
     def _cmd_set_project_pinned(self, cmd: dict[str, Any]) -> None:
-        """Persist the pin of a project.  Every connected user who sees it gets ``projects``."""
+        """Persist the pin of a project.  Every connected user who sees it gets ``projects``.
+
+        A pin the database fails is an ``error`` to the sender
+        (:meth:`_refuse_project_write`).
+        """
         project_id = _opt_str(cmd.get("projectId")) or ""
         with _PROJECTS_PUBLISH_LOCK:
-            if _set_project_pinned(project_id, bool(cmd.get("pinned"))):
+            try:
+                pinned = _set_project_pinned(project_id, bool(cmd.get("pinned")))
+            except (sqlite3.Error, OSError) as e:
+                self._refuse_project_write(cmd, "pin the project", e)
+                return
+            if pinned:
                 self._publish_projects(project_id)
 
     def _cmd_set_chat_project(self, cmd: dict[str, Any]) -> None:
@@ -3043,7 +3116,8 @@ class _CommandsMixin:
         wrote into the chat with ask, who may ask there no longer,
         waits no longer: dropped in the hold the chat is moved in, so
         that a second command that moves the chat back at once leaves
-        no message waiting through both.  A project that is gone is an
+        no message waiting through both.  A project that is gone, and a
+        move the database fails (:meth:`_refuse_project_write`), is an
         ``error`` to the sender, named as every refusal of the command
         is (:func:`refusal_event`), and nothing is written.
         """
@@ -3053,15 +3127,18 @@ class _CommandsMixin:
             return
         with _WRITE_REQUESTS_LOCK, _PROJECTS_PUBLISH_LOCK:
             viewers = list(self.printer.connected_viewers().values())
-            reached = [mode_of(viewer, "chat", chat_id) for viewer in viewers]
-            left = _chat_project(chat_id)
             try:
+                reached = [mode_of(viewer, "chat", chat_id) for viewer in viewers]
+                left = _chat_project(chat_id)
                 _set_chat_project(chat_id, project_id)
             except LookupError:
                 refusal = refusal_event(cmd, "This project no longer exists.")
                 self._broadcast_to_conn(
                     {**refusal, "command": "setChatProject"}, cmd.get("connId", ""),
                 )
+                return
+            except (sqlite3.Error, OSError) as e:
+                self._refuse_project_write(cmd, "move the chat", e)
                 return
             self._publish_chat_project(
                 chat_id, project_id, left=left, move_id=str_field(cmd, "moveId"),
@@ -4996,6 +5073,31 @@ class _CommandsMixin:
             with self._state_lock:
                 self._office_opens -= {conn_id}
 
+    def _cmd_office_convert(self, cmd: dict[str, Any]) -> None:
+        """Convert a ``.doc``, ``.xls`` or ``.ppt`` file to what KISS Office opens, for the sender.
+
+        The command carries the file's ``name`` and its bytes in base64
+        (``data``).  Replies with an ``officeConverted`` event, stamped
+        with the sender's ``connId`` and echoing the command's
+        ``request``: the new ``name`` and ``data``, or an ``error``
+        sentence with its ``code`` (``no_converter``, ``old_converter``,
+        ``too_large``, ``invalid`` or ``failed``), as
+        :func:`kiss.server.office_convert.reply` gives them.  A guest
+        may send this command.  The conversion blocks this worker
+        thread, not the sender's connection
+        (``ServerApi.office_convert``), and the module bounds how many
+        run and wait at a time.
+        """
+        from kiss.server import office_convert
+
+        self._broadcast_to_conn(
+            {
+                "type": "officeConverted", "request": str_field(cmd, "request"),
+                **office_convert.reply(cmd.get("name"), cmd.get("data")),
+            },
+            str_field(cmd, "connId"),
+        )
+
     def _cmd_connect_open(self, cmd: dict[str, Any]) -> None:
         """Answer with the link that shows KISS Connect to the sender in a tab, then sync.
 
@@ -6023,7 +6125,8 @@ class _CommandsMixin:
             # The directory in use is not checked again (the sheet sends it
             # back with every save); another one must exist.
             if new_work_dir and not (
-                (new_work_dir == self.work_dir or os.path.isdir(new_work_dir))
+                self._work_dir_pick_allowed(cmd, new_work_dir)
+                and (new_work_dir == self.work_dir or os.path.isdir(new_work_dir))
                 and self._apply_new_work_dir(new_work_dir)
             ):
                 self._refuse_work_dir(conn_id)
@@ -6449,7 +6552,11 @@ class _CommandsMixin:
         new_dir = cmd.get("workDir", "")
         conn_id = cmd.get("connId", "")
         adopted = False
-        if isinstance(new_dir, str) and new_dir:
+        if (
+            isinstance(new_dir, str)
+            and new_dir
+            and self._work_dir_pick_allowed(cmd, new_dir)
+        ):
             with self._state_lock:
                 self._last_active_file.pop(conn_id, None)
                 self._last_active_content.pop(conn_id, None)
@@ -6668,6 +6775,7 @@ class _CommandsMixin:
         "deleteTrick": _cmd_delete_trick,
         "editTrick": _cmd_edit_trick,
         "officeOpen": _cmd_office_open,
+        "officeConvert": _cmd_office_convert,
         "connectOpen": _cmd_connect_open,
         "connectSync": _cmd_connect_sync,
         "googleSync": _cmd_google_sync,

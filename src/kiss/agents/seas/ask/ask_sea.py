@@ -70,9 +70,9 @@ file access, memory or browser; do not look for them, and never read \
 ~/{{HOME_DIR}}/history.db yourself.
 1. Call `task_context(task_id)` once with the task id named in the prompt. It \
 returns all you can know: status, elapsed time, spend, the sub-agent tasks, \
-the tail of the progress log, and the newest transcript entries (TOOL CALL, \
-RESULT, OUTPUT, ASSISTANT, THOUGHT, SUMMARY, USER, ASK ANSWER, FINISH, TASK \
-RESULT), oldest first.
+what each running sub-agent is doing, the tail of the progress log, and the \
+newest transcript entries (TOOL CALL, RESULT, OUTPUT, ASSISTANT, THOUGHT, \
+SUMMARY, USER, ASK ANSWER, FINISH, TASK RESULT), oldest first.
 2. Call `finish` with the answer as one HTML paragraph (`<p>…</p>`).
 
 ## How to write the answer

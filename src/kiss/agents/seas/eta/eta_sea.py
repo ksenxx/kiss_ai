@@ -84,11 +84,10 @@ known when it was made):
 
 from __future__ import annotations
 
-import contextvars
 import math
 import re
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from typing import Any
 
 import numpy as np
@@ -97,6 +96,7 @@ from kiss.agents.seas.base.base_sea import ALLOW, Verdict, WorkerSea, end_run, r
 from kiss.agents.sorcar import eta_observations, time_left
 from kiss.agents.sorcar.time_left import TimeLeft
 from kiss.core.brand import render_brand
+from kiss.core.tool_interrupt import result_interruptible
 from kiss.core.utils import coerce_bool, ensure_html
 
 QUESTION = (
@@ -142,8 +142,8 @@ file access, memory or browser; do not look for them, and never read \
 ~/{{HOME_DIR}}/history.db yourself.
 1. The prompt ends with the TASK CONTEXT of the task it names: all that was \
 known when the question was asked: status, elapsed time, spend, the latest \
-round count the task reported, the sub-agent tasks, the tail of the progress \
-log, and the newest transcript entries (TOOL \
+round count the task reported, the sub-agent tasks, what each running \
+sub-agent is doing, the tail of the progress log, and the newest transcript entries (TOOL \
 CALL, RESULT, OUTPUT, ASSISTANT, THOUGHT, SUMMARY, USER, ASK ANSWER, FINISH, \
 TASK RESULT), oldest first. Its "Now" line is the instant your estimate counts \
 from. Only when the prompt has no TASK CONTEXT, call `task_context(task_id)` \
@@ -162,7 +162,9 @@ is a judgement: give its numbers even when unsure.
 - No preamble, bullets, headings, restating of the question, "Based on the \
 transcript", hedging filler or emoji.
 - "Status: running" means the task hasn't finished; much of the work may \
-happen in the listed sub-agent tasks. USER entries are the user's later \
+happen in its sub-agents. While some run, say what they are doing, and judge \
+the time left from them: the slowest one the task waits for, then what the task \
+still has to do with their results. USER entries are the user's later \
 messages; ASK ANSWER entries are answers to questions the user asked about \
 the task earlier."""
 
@@ -261,11 +263,11 @@ CONTEXT_HEADING = "\n\nTASK CONTEXT\n\n"
 _TASK_ID = re.compile(r"\b[0-9a-f]{32}\b")
 
 
-def _estimates_of_caller() -> list[dict[str, Any]]:
-    """Return the estimates of the history among the rows of the user the calling code runs for."""
+def _estimates_of_caller() -> Future[list[dict[str, Any]]]:
+    """Begin to read the estimates in the history rows of the user the calling code runs for."""
     from kiss.server import access
 
-    return eta_observations.predictions(own=access.caller_rows_sql())
+    return eta_observations.reading(access.caller_rows_sql())
 
 
 class EtaSea(WorkerSea):
@@ -430,10 +432,10 @@ class EtaSea(WorkerSea):
         ``task_context`` tool still serves the latter.
 
         The estimate of the answer is corrected by the history
-        (:meth:`corrected`), a third of a second to read: the read
-        starts here, on a thread of its own in the context of this
-        call (the user the run is for), and goes on while the model
-        answers (:attr:`history`).
+        (:meth:`corrected`), half a second to read: the read starts
+        here, shared with the other runs that ask for it now
+        (:func:`~kiss.agents.sorcar.eta_observations.reading`), and
+        goes on while the model answers (:attr:`history`).
 
         Args:
             new_messages: The messages the next model call adds.
@@ -450,9 +452,7 @@ class EtaSea(WorkerSea):
             named = eta_observations.TARGET.findall(_text_of(content))
             if named:
                 added = CONTEXT_HEADING + self.task_context(named[-1][0])
-                reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eta-history")
-                self.history = reader.submit(contextvars.copy_context().run, _estimates_of_caller)
-                reader.shutdown(wait=False)  # the read goes on; its thread ends with it
+                self.history = _estimates_of_caller()
                 return [
                     *new_messages[:index],
                     {**message, "content": _with_text(content, added)},
@@ -481,11 +481,13 @@ class EtaSea(WorkerSea):
             agent: The estimate the agent stated.
         """
         history, self.history = self.history, None
-        made = history.result() if history else _estimates_of_caller()
+        made = result_interruptible(history or _estimates_of_caller())
         known = eta_observations.query(made, task_id, as_of, agent)
         if known is None:
             return agent
-        estimate = self.calibrate(known, eta_observations.history(made, as_of))
+        # Copies: other runs correct with the same read, and a script may change its rows.
+        past = [dict(one) for one in eta_observations.history(made, as_of)]
+        estimate = self.calibrate(known, past)
         return estimate if time_left.is_estimate(estimate) else agent
 
     def calibrate(self, known: dict[str, Any], past: list[dict[str, Any]]) -> TimeLeft:

@@ -185,9 +185,10 @@ def test_run_agent_sub_tasks_get_the_parents_add_to_tools(
     assert result.success is True, result
     assert "parent-done" in result.text
 
-    # Every sub-task's prompt ends with the parent's own prompt suffix.
+    # In every sub-task's prompt the parent's own prompt suffix follows the
+    # task; a note on the memories may come after it.
     for marker in ("CHILD-A", "CHILD-B", "CHILD-C"):
-        assert child_last_messages[marker].rstrip().endswith(parent_suffix.strip()), (
+        assert parent_suffix.strip() in child_last_messages[marker].partition(marker)[2], (
             marker, child_last_messages[marker][-300:],
         )
 

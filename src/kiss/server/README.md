@@ -291,7 +291,8 @@ runs the task text as its prompt.
    the caller's `add_to_prompt`; a run with memory also gets a block
    listing the memory pages relevant to the task text (its first and
    last 2,000 characters when longer than 4,000) appended by the
-   executor (`MemoryTools.recall`, at most five pages), not by any
+   executor (`MemoryTools.recall`, up to five non-generated pages plus
+   up to three generated knowledge pages), not by any
    layer, and a task with attachments gets a note that they are
    inline in the message.  `toolsHook` is called once with the
    built-in toolset (of the run's tool profile; empty under `"none"`)
@@ -841,10 +842,16 @@ project's keys in their environment in place of the daemon's
 (`run_overlay_env`).  A `run_agent` / `run_parallel` sub-task that
 inherits the caller's chat id runs under the same project.  `run()`
 has no project argument: a run is in the project its `chat_id` is in,
-and a new chat is in none.  The web page names a project for a new
-chat with `projectId` on its first `submit` (`""` for none; a project
-that is gone leaves the chat where it is), and names none for a task
-of a registered `machine`: projects are each daemon's own.  A
+and a new chat is in none.  Each project lives in its own machine's
+`history.db` (this daemon's or a registered machine's) and overrides
+that machine's global settings.
+The web page names a project of the chat's machine for a new chat with
+`projectId` on its first `submit` (`""` for none; a project of another
+machine is never sent, and a project that is gone leaves the chat
+where it is).  For a registered `machine`, `RemoteTab._frame`
+(`remote_tabs.py`) forwards `projectId` untouched, so that machine's
+daemon puts the chat in that project and applies its settings
+(`TaskRunner._enter_project`, `_apply_project_defaults`).  A
 headless `run_sea()` and a library run read no project.
 The daemon resolves both working directory and model on every run
 (`TaskRunner._enter_project` and `_apply_project_defaults`).  The
@@ -859,13 +866,26 @@ global `work_dir`.  A task in a project runs in the project's
 `default_work_dir`, else in the global `work_dir`, whatever folder
 its command names or its tab picked (`projects.run_project` tells a
 project that overrides nothing from no project); only a sub-agent
-dispatch (`parentTaskId`) keeps the folder its command names.  The
-page shows the same rule: the folder drop-down of a project's chat is
-locked on that folder.  A `submit` for a registered `machine` names
-the folder the page's top strip (`#top-strip`) shows for that machine as
-`machineWorkDir`: the forwarder sends it on as the command's
-`workDir` (`RemoteTab._frame`) and drops a `workDir` of the page,
-which is a path of this machine.  A SEA's own `work_dir` setting
+dispatch (`parentTaskId`) keeps the folder its command names.  On
+this machine, the page shows the same rule: the folder drop-down of a
+project's chat is locked on that folder (`tabFolderProjectId`,
+`tabInProject`, `renderChatWorkDir`).  For a chat of a registered
+machine in a project of that machine (`machineTabWorkDir`,
+`renderChatWorkDir`), when the project sets a `default_work_dir`, the
+strip shows that folder and is locked (disabled), with a tooltip
+naming the folder and the machine, and Explorer, Source Control, the
+Task Info folder row, terminals opened from the chat, and transcript
+file links use it (`sidebarWorkDir`, `tabBrowseWorkDir`,
+`transcriptFileWorkDir`); when that project sets no folder of its
+own, the strip shows that machine's own folder, unlocked (a pick
+changes that machine's folder, as for a chat in no project).  A
+`submit` for a registered `machine` names that folder as
+`machineWorkDir` (`machineTabWorkDir`): the forwarder sends it on as
+the command's `workDir` (`RemoteTab._frame`) and drops a `workDir` of
+the page, which is a path of this machine, and when the chat is in a
+project on that machine, that daemon's `_apply_project_defaults` runs
+the task in the project's `default_work_dir` (else that machine's
+global `work_dir`).  A SEA's own `work_dir` setting
 still replaces the settled folder; a relative one is anchored at it
 (`sea_apply.calling_work_dir`).  At daemon start, `user_config.startup_work_dir`
 resolves `--workdir`, stored `work_dir` (first folding in and
@@ -898,14 +918,22 @@ and broadcasts `recentWorkDirs` without changing the global `work_dir`
 (`setWorkDir` changes the global `work_dir`, and is still what a chat
 on a registered remote machine sends with `machine`).
 
-The Projects page speaks five commands.  `getProjects` is answered to
-the asking page with `projects` (every project, oldest first, as
+The Projects page speaks five commands, all also registered in
+`sidebar_panels.MACHINE_FORWARDERS` so an optional `machine` forwards
+them to that registered machine's daemon.  `getProjects` is answered
+to the asking page with `projects` (every project, oldest first, as
 `{id, name, description, settings, isPinned, createdAt, updatedAt}`
 and the six keys `access.project_view` adds: `owner` (the `user` of
 the project's row, `""` for every project `saveProject` creates),
 `access` (`"owner"`), `sharedBy` (`""`), `sharedWith` (`0`),
 `sharedAll` (`false`) and `sharedGroups` (`[]`); plus `chatProjects`,
-chat id to project id).  `saveProject`
+chat id to project id); stamped `machine`,
+`sidebar_panels.machine_projects_reply` forwards it on the machine's
+default link lane (so lists stay ordered after writes; the remote
+daemon's `_cmd_get_projects` echoes the link's `generation` via
+`commands.link_answer`) and returns `projects` stamped `machine` and
+`forwarded: true` (or `{type: "projects", error, machine,
+forwarded: true}` on refusal or link error).  `saveProject`
 (`project`: `id` for an update, `name`, `description`, `isPinned`,
 the whole `settings` form, which an update may leave out to keep the
 stored settings; `requestId`; and for an update `changed`, the list
@@ -929,28 +957,92 @@ characters; `deleteProject` and `setProjectPinned` (`pinned`) name a
 `projectId`; each change is followed by a `projects` broadcast
 without `chatProjects`.  `setChatProject` (`chatId`, `projectId`,
 `""` for none) is broadcast as `chatProject`, and one that names a
-project that is gone is an `error` to its sender
-(`code: "chat_project_refused"` and the `chatId`, so the page undoes
-the move it showed).  The page sends it from three places
+project that is gone or fails to write is an `error` to its sender
+(`code: "chat_project_refused"`, `chatId`, and any `moveId`, so the
+page undoes the move it showed; `_refuse_project_write` also sends a
+plain `error` to the sender when `deleteProject` or `setProjectPinned`
+fails to write).  The four write commands
+(`sidebar_panels.MACHINE_PROJECT_WRITES`: `saveProject`,
+`deleteProject`, `setProjectPinned`, `setChatProject`) are forwarded
+by `sidebar_panels.machine_project_write` on the machine's default
+link lane and queued in `ServerApi.history_writes` so a
+`tasks_updated` broadcast nudges every page to refresh merged history
+and machine projects after a write:
+`saveProject` uses `MachineLink.request(..., also="projectError")`
+(both `projectSaved` and `projectError` echo the link's `generation`
+via `commands.link_answer`) and returns the reply stamped `machine`
+(without `forwarded`; an unregistered or unreachable machine or a
+command refusal synthesises `projectError`
+with `id`, `requestId`, `text` and `machine`); `deleteProject` and
+`setProjectPinned` run with `taken=True`, returning nothing on
+success or a `notice` (`text`, `tabId`) on refusal or failure; and
+`setChatProject` runs with `taken=True`, returning `chatProject`
+(`chatId`, `projectId`, `machine`, optional `moveId`) on success or
+`error` (`code: "chat_project_refused"`, `chatId`, `machine`, `text`,
+optional `moveId`) on refusal or failure.  On the Projects page
+(`media/projects.js`, `media/main.js`), **New project** creates the
+project on the machine shown in the top strip (`headerMachine`),
+pre-filling from that machine's global settings (`projectDefaults`,
+`requestMachineSettings`: `getConfig`, plus `getModels` when that
+machine's models are not cached yet, both stamped `machine`) and
+following changes to the top strip's machine drop-down until Save is
+sent (`followMachine`); once a machine is registered, every project
+panel shows `.project-machine` (rendered `On <machine>` via CSS
+`::before`) over its name and fills its model, fallback-model and
+folder pickers from `panel.dataset.machine` (`pickFieldMachine`).
+In the CHATS list (`makeHistoryProjectPanel`, `makeTaskMachineLabel`),
+a project of a registered machine shows that machine's name on a
+second line under its own name (`.history-project-machine`, matching
+the machine name on the second line of a task row or chat header that
+ran on a registered machine; a project of this machine shows no second
+line, just as this machine's tasks and chats omit the machine name on
+theirs), and every project's "…" menu ends with the machine's name
+(tooltip `On this machine` or `On machine <name>`, as a chat's menu
+does); clicking the project's header opens a new chat in that project
+on that machine (`openNewChatInProject`), and the **Machine** filter
+narrows the listed projects to that machine
+(`historyMachineListsProject`).  The page sends `setChatProject`
+(stamped `machine` for a registered machine's chat) from three places
 (`moveChatToProject` in `media/main.js`, which lists the chat in its
 new place ahead of the daemon's answer): the project drop-down in
-the top strip for a chat the daemon has created (a new chat's project
+the top strip (`#chat-project`, `renderChatProject`, listing
+"Default" and the projects of the chat's own machine for a chat on
+any machine) for a chat the daemon has created (a new chat's project
 goes with its first `submit`, above), the chat's menu in the CHATS
-list ("Move to project" there only lists under it where the chat
-can go, `listHistoryMoveTargets`: `Move to <name>` for every other
-project and "Remove from project" for a chat that is in one; a press
-on such a line sends the move), and a drop in that list, while it
-groups its chats by project, of a chat dragged by its header with
-the mouse or, after a press of half a second, with a finger: on a
-project's panel the drop takes the chat into that project, on the
-rest of the list or on the "Remove from project" bar under it out of
-the one it is in.  `projects` carries
-API keys, so it goes to this daemon's pages only and never to a
-daemon-link peer, which gets the list only as the reply to its own
-`getProjects` (`web_server.OWN_PAGES_EVENT_TYPES`).  `getHistory`
-with `project` (and `limit`, default `HISTORY_PROJECT_PAGE`, 200)
-returns the task rows of that project's chats that ran on this
-machine and echoes `project` and `limit`.  A page of everything takes
+list ("Move to project" there lists only the projects of that chat's
+own machine, `historyMoveTargets` / `listHistoryMoveTargets`:
+`Move to <name>` for every other project on that machine and
+"Remove from project" for a chat that is in one; a press on such a
+line sends the move), and a drop in that list, while it groups its
+chats by project, of a chat dragged by its header with the mouse or,
+after a press of half a second, with a finger (`beginHistoryChatDrag`,
+`historyDropProject`): on a project's panel of the same machine the
+drop takes the chat into that project (a project of another machine
+is no drop target), and on the rest of the list or on the "Remove
+from project" bar (`historyDropBar`) under it out of the project it
+is in.  A chat held by two machines (a `history.db` copied from one
+to the other) is one panel of the CHATS list (`noteHistoryChatOwners`,
+`historyChatOwner`, `historyGroupFor`): it stands for this
+machine's copy when the list holds a task of it that ran here or a
+listed project of this machine has the chat, and otherwise for the
+copy of the machine its newest task ran on (of tasks launched at
+once, the one the list has first); the panel is listed under the
+project that copy's machine has the chat in, with the other copy's
+tasks, its header opens that copy, its menu holds the buttons the
+user has for that copy (`putHistoryOwnerButtons`: none of the
+owner's where that machine says another user shared the chat), and a
+move (drag, "Move to project") acts on it.
+`projects` carries API keys, so it goes to this daemon's pages only
+and never to a daemon-link peer, which gets the list only as the
+reply to its own `getProjects` (`web_server.OWN_PAGES_EVENT_TYPES`).
+`getHistory` with `project` (and `limit`, default
+`HISTORY_PROJECT_PAGE`, 200) returns the task rows of that project's
+chats, on this machine when `machine` is empty or fetched from that
+registered machine alone via `machines.fetch_history` (with `project`
+and `offset`) when `machine` names one (returning no rows under a
+local `work_dir` filter, and returning `error` with no rows when
+unreachable so the panel keeps what it has), and echoes `project` and
+`limit`.  A page of everything takes
 `limit` too (default `HISTORY_PAGE`, 50, and `HISTORY_MAX_PAGE`, 500,
 at most) and echoes it: a CHATS list that does not fill its panel asks
 for as many rows again as it holds, and a refresh asks in one request
@@ -2325,12 +2417,13 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   claimed the event (below).  A browser that takes no notification
   from a page (Chrome on Android) shows none.  A project's
   "Notifications" group decides each of the three boxes for its chats
-  where it has a choice of its own (`chatNoticeChoice`).  A chat
-  whose tasks go to a registered
-  machine is in no project of this daemon: the browser's choices hold
-  for it, whatever project was picked in its tab before the machine,
-  and what a sub-agent asks sounds, and is told, as the project of
-  the chat it works for has it (`main.js` `tabNoticeProject`).  A
+  where it has a choice of its own (`chatNoticeChoice`).  A chat's
+  project is one of the machine its tasks go to (`tabProjectId`,
+  `chatProjectOn`): a project of another machine picked in its tab
+  before switching machines does not count, while a project on that
+  chat's registered machine does.  What a sub-agent asks sounds, and is
+  told, as the project of the chat it works for has it (`main.js`
+  `tabNoticeProject`).  A
   user who is away from every page of the browser is told of a finish
   or a question by one of them: the page that is given the Web Lock
   `kiss-chat-notice:<tab>:<id>` shows the notification of the
@@ -2545,7 +2638,11 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   `DEFAULT_AUDIO_MODEL`; it follows a first attempt whose request
   raised while the first model was not `DEFAULT_AUDIO_MODEL` (a
   failure of `DEFAULT_AUDIO_MODEL` itself is not retried) or whose
-  text looked like a refusal (`looks_like_stt_refusal`).
+  text looked like a refusal (`looks_like_stt_refusal`, which flags
+  only replies without a language tag; one branch of `_STT_REFUSAL_RE`
+  pairs `_ASKS_FOR_AUDIO` with a word beginning `transcri` or
+  `translat`, in either order, with at most 80 intervening characters
+  on the same line).
   `_transcription_config` uses
   temperature 0, with `stream_stall_timeout` for a non-GPT model and
   `timeout` plus `modalities: ["text"]` for a `gpt-*` model; the
@@ -2598,7 +2695,17 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   the wake word's audio, `expect_wake_prefix`, so that the word is
   written in Latin letters
   whatever the language of the rest, and alone when nothing follows
-  it) and,
+  it; when `expect_wake_prefix` is set and no `voice_languages` are
+  listed, `transcribe_pcm` also starts a second transcript of the
+  same trimmed recording in parallel on the `MAX_SECOND_TRANSCRIPTS`
+  (4) pool `_SECOND_TRANSCRIPTS` without expecting the wake word,
+  `_ask_for_second_transcript`, carrying an `unwanted` event set as
+  soon as the recording is decided so an unstarted attempt makes no
+  model call or guest spend charge, and when the first transcript
+  confirms the wake word with words after it `_wake_word_was_added`
+  waits up to `SECOND_TRANSCRIPT_WAIT_SECONDS` (3.0 s) and drops the
+  utterance if the second transcript is English, holds a letter or
+  digit and does not begin with the wake word) and,
   when `"en"` is in `voice_languages`, has `transcribe_english` hear
   the post-wake audio meanwhile.  That answer counts only when it has
   come by the time `transcribe_pcm` returns, the command text is
@@ -2881,7 +2988,15 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   at 300 characters) and the `<process did exit ...>` line, rather
   than the whole command line and call log; a launch that fails
   outright (the bundled Chromium itself) reaches the client that
-  asked for the tab as a `browserError` with the same summary.  A
+  asked for the tab as a `browserError` with the same summary.  After
+  `launch_persistent_context`, `BrowserTabService._cdp_url_published`
+  polls `DevToolsActivePort` every `_PORT_FILE_POLL` (0.02 s) for up
+  to `_PORT_FILE_TIMEOUT` (10.0 s) until a fresh DevTools URL
+  different from any stale one in the profile before launch is
+  written, so an agent attaching right after launch neither races
+  before the file appears nor dials a gone browser's port (a browser
+  that still publishes none after 10 s keeps showing its tabs while
+  logging a warning that no agent can attach).  A
   browser or a Playwright driver that answers no more is ended
   instead of kept as the service's: when the page of an open is not
   there after 5 s (`_TEARDOWN_TIMEOUT`), or a close runs out of its
@@ -3287,7 +3402,11 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   relaunches with the switch; later launches get it up front, and a
   remembered string whose major version no longer matches the browser
   (Chrome updated under the daemon) is forgotten and relearned once
-  (`WebUseTool._reconcile_headless_user_agent`).  A browser nobody
+  (`WebUseTool._reconcile_headless_user_agent`).  `WebUseTool` also
+  passes `ignore_default_args` with `web_stealth.DROPPED_DRIVER_SWITCHES`
+  (`"--disable-field-trial-config"`), dropping the driver's default
+  switch that otherwise alters Chromium's TLS and HTTP header
+  fingerprint relative to stock Chrome.  A browser nobody
   watches through its own window (the agent's windowless one, and the
   Browser tab's wherever it runs, since that one is watched through
   its stream) is launched without WebAuthn
@@ -3306,10 +3425,18 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   `xdg-settings`.  A page that
   answers with a bot-protection interstitial is recognised by
   `web_stealth.challenge_vendor` (Cloudflare, Anubis, Akamai,
-  Imperva, PerimeterX/HUMAN, Google's `/sorry/`, generic CAPTCHA
-  pages, from the block page's own title and body wording; AWS WAF's
-  blank token challenge and its "Human Verification" CAPTCHA puzzle
-  also from the page's `*.awswaf.com` script URLs) and given
+  Imperva, PerimeterX/HUMAN, Google's `/sorry/`, DuckDuckGo's picture
+  puzzle — `DUCKDUCKGO_PUZZLE`, bare title `"DuckDuckGo"` with body
+  text starting with `"Unfortunately, bots use DuckDuckGo too."`
+  (after optional whitespace and an optional `"DuckDuckGo"` label) —
+  and generic CAPTCHA
+  pages, from the block page's own title and body wording; Anubis also
+  from its solver script path
+  `/.within.website/x/cmd/anubis/static/js/main.mjs`
+  (`_has_anubis_solver`), so custom-branded or translated Anubis pages
+  are recognised too; AWS WAF's blank token challenge and its "Human
+  Verification" CAPTCHA puzzle also from the page's `*.awswaf.com`
+  script URLs) and given
   `web_stealth.challenge_wait_secs(vendor)` to clear on its own: 12 s,
   45 s for Anubis's CPU-bound proof of work, 5 s for
   `CLOUDFLARE_BLOCK` (Cloudflare's HTTP 403 "Sorry, you have been
@@ -3325,7 +3452,8 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   a persistent block without telling the agent to complete an
   interactive check), 3 s for AWS WAF's puzzle
   (which only a person solves; its "Begin" button is never pressed),
-  re-derived when one interstitial gives way to another's; a vendor with a widget
+  0 s for `DUCKDUCKGO_PUZZLE` and `REDDIT_BLOCK` (neither clears on its
+  own), re-derived when one interstitial gives way to another's; a vendor with a widget
   gets it pressed like a person after a 1.2 s reaction time —
   Turnstile's box once, a 60-140 ms click; HUMAN's `#px-captcha`
   press-and-hold button (walmart, fiverr) with an 8-10 s hold under a
@@ -3347,8 +3475,13 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   the seconds actually waited, with the advice to call
   `show_browser()` so the user can complete the check or to use
   another source (`WebUseTool._settle_challenge`; a Google search
-  that got the `/sorry/` page is re-opened on Bing instead, with a
-  note saying so, and a semanticscholar.org paper or search page kept
+  that got the `/sorry/` page, or a DuckDuckGo search
+  (`duckduckgo.com`, `www.`, `html.` or `lite.` with an empty path or
+  `/`, `/html`, `/html/`, `/lite` or `/lite/` and a nonempty `q`
+  parameter in the URL)
+  that hit `DUCKDUCKGO_PUZZLE`, is re-opened on Bing instead with a
+  note saying so (`web_stealth.search_block_reason`,
+  `web_stealth.search_fallback_url`), and a semanticscholar.org paper or search page kept
   behind AWS WAF's puzzle — the site's policy for this network's IP
   address, which an un-automated Chrome meets too — is looked up on
   Crossref's open works API, `web_stealth.content_fallback`, rendered
@@ -3431,7 +3564,16 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   used to be a `trial` click, whose press the driver carries out for
   real and withholds from the page, and one ended by its timeout in
   the middle of that press let the page take a click that the tool
-  then issued again.
+  then issued again.  Before `click`, `press_key` and
+  `type_text(..., press_enter=True)`, `WebUseTool._popups` queries
+  CDP (`Target.getTargetInfo` and `Target.getTargets`, sharing
+  `_POPUPS_TIMEOUT_SECS`, 12.0 s, across the attach and both calls)
+  for child tabs whose `openerId` is the current page, and afterwards
+  `WebUseTool._adopt_new_tab` waits up to `_LIVE_PAGE_TIMEOUT`
+  (15.0 s) while `_popup_pending` shows the browser opened a child
+  tab whose Playwright `page` event has not yet arrived, so
+  slow-answering `target="_blank"` links still hand focus to the new
+  tab.
   Raw input (`mouse.move`, `mouse.wheel`, a key press, typed text),
   which the Playwright protocol gives no timeout, runs behind a
   liveness probe of the page (`_require_responsive_renderer`) and
@@ -3521,34 +3663,111 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   memory protocol prompt block, and a recall the run makes for free
   before its first model call: the whole task text (its head and
   tail past 4,000 characters) is the search query, and the five best
-  pages are appended to the task message under the heading
-  `# Memory pages relevant to this task`, one line each with name,
-  last update date and summary, for the model to `memory_read` /
-  `memory_pull` as it needs (`MemoryTools.recall`; a failed search
-  appends nothing).  A search (the recall's or `memory_search`'s)
-  syncs and searches each selected memory on its own worker thread
-  while the task thread waits in 0.1 s slices without joining the
-  pool (`MemoryTools.search`, `tool_interrupt.result_interruptible`), so a Stop pressed
-  during a first-time index build lands at once; the abandoned worker
-  starts no further embedding batch once the cancel event is set
-  (`VectorIndex.sync(cancel=)`, checked between batches), finishing
-  the scan, the batch under way, a query embedding already in flight
-  and the stale-row cleanup in the
-  background, which is all process exit then waits for, and skips the
-  search itself once the cancel is set (`MemoryTools._search_one`:
-  nobody reads an abandoned worker's hits).  The sync before a search
-  starts no further batch of pages that are indexed and only lack
-  statement vectors, all of them right after an upgrade, once it has
-  run 5 s (`memoryfield.tools.BACKFILL_SECONDS`, per memory, counted
-  from the sync's start, so the scan and the new and changed pages
-  take from it, and a batch under way is finished): the rest waits for
-  later searches or a `memory_refresh`.  Meanwhile a query whose
-  shortlist, the 100 pages closest to it by page embedding
-  (`memoryfield.index.SHORTLIST_PAGES`; `k` of them when that is
-  more), holds a page still without those vectors is ranked by page
-  embedding alone, and when the selected memories differ in that, all
-  of them are searched again by page embedding, whose scores are lower
-  than the ones made with a statement and do not compare with them.
+  non-generated pages (`RECALL_PAGES`, 5) are appended to the task
+  message under `RECALL_HEADING` (`# Memory pages relevant to this
+  task`), one line each with name, title and optional summary, plus the
+  verification date when available (only agent-written pages, including
+  legacy pages without a `writer`, fall back to the update date;
+  unverified job-written pages show no date), followed by up to three
+  best generated knowledge pages (`RECALL_GENERATED_PAGES`, 3, under
+  `RECALL_GENERATED_HEADING`, searched with `generated=True`, without
+  a second sync or the reranker, skipping any page already listed
+  above) so generated `writer: knowledge` pages never crowd out
+  hand-written pages, for the model to `memory_read` / `memory_pull`
+  as it needs (`MemoryTools.recall`; if the non-generated search fails,
+  nothing is appended; if the generated search fails, recall keeps the
+  first search's results).  Each memory directory's SQLite index
+  (`<sanitized-model-code>.sqlite3`, for example
+  `text-embedding-3-small.sqlite3`, `memoryfield.index.SCHEMA_VERSION`
+  `"7"`) stores `pages`,
+  `statements` and four derived tables (`memoryfield.derived`, all
+  updated inside the page-row transaction): `chunks` (1-bit SimHash
+  codes of page vectors in `codes.CHUNK_SLOTS`, 1,024-slot rows,
+  reloaded incrementally by revision), contentless FTS5 `lexical`
+  (`porter unicode61`, fed words cut by `memoryfield.lexical.folded`),
+  per-page/per-statement `terms` and document frequencies `df`, plus
+  partial indexes `pages_generated` and `pages_unsure` so
+  `VectorIndex.search(..., generated=True/False)` filters candidates
+  on both sides.  First-stage search is hybrid (`VectorIndex.search`,
+  `memoryfield.codes`, `memoryfield.lexical`): with
+  `keep = max(codes.SHORTLIST, k)` (`codes.SHORTLIST`, 384), the
+  in-memory 1-bit SimHash codes (`codes.CodeTable.shortlist`) pass at
+  most `keep` eligible slots through unchanged, and otherwise retain
+  up to `max(codes.SCAN_KEEP, 8 * keep)` slots (`codes.SCAN_KEEP`,
+  4,096) by Hamming distance before asymmetric float-vs-sign scoring
+  selects `keep`. In either case `VectorIndex._candidates` then reads
+  the exact float32 vectors of the shortlisted pages; on an index
+  with statements, the candidate set is the union of up to
+  `max(memoryfield.index.SHORTLIST_PAGES, k)` pages by cosine and the
+  same number by BM25 (`SHORTLIST_PAGES`, 100; `lexical.plan`,
+  bounded by `GATE_BUDGET` 20,000 and `SCORING_BUDGET` 1,000,000),
+  ranked by
+  `index._fused`, which mixes `PAGE_COSINE_SHARE` (0.25) page cosine
+  and 0.75 best-statement cosine with z-scored page and
+  best-statement BM25 (`PAGE_BM25_WEIGHT` 0.3,
+  `STATEMENT_BM25_WEIGHT` 0.3) and projects the result back onto the
+  similarity scale so scores compare across memories.  Statement
+  embeddings (`index.serialize_statements`, `STATEMENT_FORMAT` `"1"`)
+  are stored as `int8` codes (`"1b"`) whenever every statement stays
+  within `INT8_TOLERANCE` (0.05) of its unit vector, falling back to
+  `float16` (`"1"`) for sparse vectors; while any candidate lacks
+  current statement vectors, the query falls back to page-embedding
+  ranking alone, and when selected memories differ in that, all of
+  them are searched again by page embedding, whose scores are lower
+  than those made with a statement and do not compare with them.  A
+  search (the recall's, `memory_search`'s or `memory_pull`'s) runs
+  each selected memory on its own worker thread while the task thread
+  waits in 0.1 s slices without joining the pool (`MemoryTools.search`,
+  `tool_interrupt.result_interruptible`), so a Stop pressed during a
+  search lands at once.  Before searching, `memoryfield.tools._sync_for_search`
+  starts or joins a single shared per-index-file daemon thread
+  (`_Sync`, tracked in `_SYNCS` by `index.path`, so concurrent
+  searches embed each page once) and waits at most `SYNC_SECONDS`
+  (10.0 s from that sync's start, while `index.embed_query` runs
+  concurrently on a 1-worker pool); a search arriving when a sync is
+  already `SYNC_SECONDS` old does not wait.  A longer sync continues
+  in the background on that daemon thread (process exit does not wait
+  for it; batches already written are kept) while the search queries
+  what is indexed so far.  A Stop or worker failure while the search's workers are still
+  running cancels the sync that search started, even after that sync's
+  timed join has expired (while query embedding, stale-hit repair, or
+  another memory's worker is still pending); once those workers finish
+  cleanly, the background sync keeps running, and another uncancelled
+  waiter starts its own sync if the one it waited on was cancelled; a sync error is
+  re-raised to uncancelled
+  waiters or, when none remain, logged via `user_context.log_failure`
+  (without error text for a guest) so the next search syncs again.
+  While any selected memory is still syncing (`_syncing`),
+  `memory_search`, `memory_pull` and `recall` append `INDEXING_NOTE`
+  naming those memories (`recall` still emits `RECALL_HEADING` plus
+  that note when nothing matches yet, and `_no_hits` returns
+  `"No matches."` instead of `"No memory pages yet."` while syncing).
+  `VectorIndex.sync(cancel=)`
+  walks the directory in blocks of `SYNC_BLOCK_PAGES` (20,000) pages
+  (using `stat_key` with `RACY_WINDOW_NS`, 3 s, racy-clean hashing
+  and CAS `revision`/`generation` tokens), starts no further
+  embedding batch or directory block once cancelled (cancellation
+  before a full listing finishes skips missing-row discovery, while
+  already identified stale rows are still processed, and a cancelled
+  scan is not recorded as a full pass), and skips the search itself
+  once cancelled (`MemoryTools._search_one`).  When the last full pass
+  spent more than `FULL_PASS_FREE_SECONDS` (0.05 s) listing the
+  directory and reading index rows combined,
+  `VectorIndex.full_pass_due` defers the next full listing for
+  `FULL_PASS_INTERVAL` (100) times that measured duration after the
+  pass finished; `memory_write` and `memory_delete` submit the touched
+  page for indexing on a worker thread (`MemoryTools._index_page`) and
+  wait up to `WRITE_INDEX_SECONDS` (10.0 s; slow or failed indexing
+  does not undo the write or deletion), and `MemoryTools._search_one`
+  checks returned hits against disk (`VectorIndex.stale`),
+  re-indexing changed or deleted hits and repeating the search up to
+  `STALE_ROUNDS` (3) times before dropping any still-stale hit.  The
+  sync before a search starts no further batch of pages that are
+  indexed and only lack statement vectors, all of them right after an
+  upgrade, once it has run 5 s (`memoryfield.tools.BACKFILL_SECONDS`,
+  per memory, counted from the sync's start, so the scan and the new
+  and changed pages take from it, and a batch under way is finished):
+  the rest waits for later searches or a `memory_refresh`.
   A search ranked with statements has a second stage, on by default
   (`memoryfield.rerank`, `memoryfield.tools.rerank_hits`): a
   cross-encoder hosted by OpenRouter (`rerank.RERANK_MODEL`,
@@ -3586,8 +3805,13 @@ removed: ...` for `add_to_system_prompt`, `add_to_prompt` and
   a run whose work directory is inside a git repository also attaches
   that repository's domain memory, a sub-directory named after the
   repository's main checkout directory (linked worktrees resolve to it
-  through `git rev-parse --git-common-dir`, so they share one domain;
-  `sorcar_agent._memory_settings`, `_repo_memory_domains`).
+  through `git rev-parse --git-common-dir`, so they share one domain),
+  and outside any git work tree `_repo_memory_domains` falls back to
+  `memoryfield.folders.folder_memory_domains`, attaching the domain
+  memory of the nearest folder at or above the resolved working
+  directory registered in `$KISS_HOME/knowledge/folders.json` by
+  `/git_extract_knowledge`
+  (`sorcar_agent._memory_settings`, `_repo_memory_domains`).
 - **Worktrees are not a setting.**  A run starts in the user's
   checkout.  When `work_dir` is inside a git repository the agent
   calls the `create_worktree` tool before its first edit of a path
@@ -7189,8 +7413,9 @@ generation probe), which for an OpenAI-compatible model that has no
 entry yet is Chat Completions, where OpenAI refuses the function
 tools of its reasoning models and points to `/v1/responses`.  A model
 refused there whose entry does not name the Responses API, and which
-is not one of the mirrored OpenRouter Claude, Gemini or OpenAI
-slugs, is
+is not one of the mirrored OpenRouter Claude, Gemini or
+`_OPENROUTER_LISTED_PREFIXES` slugs (the OpenAI slugs and the three
+`_OPENROUTER_LISTED_LADDERS` families above), is
 probed on the Responses API (`test_responses_api`: generation, then
 the tool round-trip; a model on a native adapter has no
 OpenAI-compatible endpoint and so does not pass), and a pass writes
@@ -7365,10 +7590,8 @@ every rate, GPT-5.4 through GPT-6.3 (every GPT-6 point
 release; not the 5.4 mini and nano) one over 272,000 and Gemini 3.1
 Pro one over 200,000 at 2x input and cache and 1.5x output (direct
 `gemini-2.5-pro` no longer has a long-context uplift because Google
-routes it to `gemini-3.8-flash` at flat rates, whereas OpenRouter's
-`openrouter/google/gemini-2.5-pro-preview` carries its own 200K
-`prompt_tiers`).  In `calculate_cost`, written cache tokens on a
-model with no separate `cache_write_price_per_1M` default to the
+routes it to `gemini-3.8-flash` at flat rates).  In
+`calculate_cost`, written cache tokens on a model with no separate `cache_write_price_per_1M` default to the
 input rate (and 1-hour cache writes default to
 `cache_write_price_per_1M`), rather than $0.  Neither long-prompt
 rule applies
@@ -8353,7 +8576,29 @@ event of which carries a cost.
   `auto_classify: False`, which skips a choice between two base
   prompts that would both be discarded; the other usual tools stay), `/ask` (answers a question about the current task
   in two or three sentences from one `task_context` call over its
-  status, spend, progress log and digested persisted events — the log
+  status, spend, sub-agent tasks and running sub-agent activity,
+  progress log and digested persisted events — running sub-agent rows
+  omit `steps`/`cost`, which are recorded only at finish, and
+  `task_digest._activity_section` / `_running_tree` selects up to
+  `_ACTIVE_SHOWN` (16) running non-side-channel sub-agents and their
+  running nested sub-agents breadth-first (taking a parent's newest
+  children when room runs out), then prints each worker's children
+  indented immediately under it; each worker targets `_ACTIVE_CHARS`
+  (14,000) divided across the selected workers and capped at
+  `_ACTIVE_CHILD_CHARS` (1,600) (`_activity_lines` always keeps the
+  newest action even past that target, and headings and indentation
+  are extra): elapsed time, latest own-task `steps`/`cost` from
+  step-counter `usage_info` events (`_own_usage`, excluding aggregate
+  live spend), last event age and kind, task text, latest round plan,
+  newest `SUMMARY`, and up to `_ACTIVE_ENTRIES` (5) newest actions
+  clipped to `_ACTIVE_ENTRY_CHARS` (220), fetched per sub-agent by
+  `_newest_events` in up to two SQLite queries (first finding the
+  newest eligible event sequence number, stopping in one query if
+  none exists, then packing a union of the last eligible event, up to
+  `_NEWEST_EVENTS` (24) newest non-streamed events, the last `summary`
+  tool call, and the last step-counter `usage_info` event within the
+  `_SUMMARY_WINDOW` (5,000) sequence-number window ending at that
+  sequence number); the log
   is rebuilt from the task's own persisted `Write` / `Edit` calls to
   its `PROGRESS.md` (`task_digest.progress_log_tail`; a call whose
   result was an error or that a Stop interrupted counts as having
@@ -8421,16 +8666,29 @@ event of which carries a cost.
   one that had ended the steps and cost its usage events dated by
   then state, so a charge that reached it later is not shown; a
   sub-agent row written before 2026-10-10, whose events state no
-  totals, is shown as it is), so the agent calls `finish` at once
+  totals, is shown as it is, and running sub-agent activity is dated
+  at that instant too; `/eta`'s prompt instructs the agent to state
+  what running sub-agents are doing and judge time left from the
+  slowest waited-on sub-agent plus remaining parent work), so the
+  agent calls `finish` at once
   instead of asking for the context first, a whole model round trip
   (the text is appended to a text content and, to a list of blocks,
   as a block of the type of its text blocks, `text` or the Responses
-  API's `input_text`, and since 2026-12-21 a hook that finds such a
-  target also starts reading the history's estimates on a background
-  thread (`eta-history`, copying `contextvars`), so the read goes on
-  while the model answers; `corrected()` takes its result once,
-  waiting for a read that has not ended, and reads the history itself
-  when there is none to take; once the context
+  API's `input_text`, and a hook that finds such a
+  target starts or joins a shared history read
+  (`eta_observations.reading(access.caller_rows_sql())`) on a single
+  shared `eta-history` worker thread (`eta_observations._reader`,
+  copying `contextvars`), coalescing simultaneous queued reads for the
+  same database path and row filter (at most one read running and one
+  queued per key, while reads for other keys queue on the same
+  single-worker executor) so concurrent callers for the same key share
+  work while the model answers; `corrected()` awaits that
+  future (or starts/joins one then if the hook saw no target) with
+  `tool_interrupt.result_interruptible` (leaving the
+  shared read running if one caller is stopped) and passes shallow
+  `dict` copies of `eta_observations.history(made, as_of)` to
+  `calibrate()` so callers sharing a read cannot mutate each other's
+  rows; once the context
   of a task the session's user
   may read has been returned, by the hook or by the tool, later calls
   are sent as they are, and until then the hook looks for a target in
@@ -8460,7 +8718,10 @@ event of which carries a cost.
   `tool_call_hook` corrects its estimate with the outcomes of the
   estimates made for the tasks that have finished by then
   (`EtaSea.calibrate`: a line in log space fitted on every scored
-  estimate of `eta_observations.predictions`, which reads those whose
+  estimate of `eta_observations.predictions` — `eta_observations._select`
+  packs matching `task_history` rows in SQLite with
+  `json_group_array(json_array(...))` under the read lock and decodes
+  them in one `json.loads` call — which reads those whose
   history rows were created (`timestamp`) in the last `HISTORY_DAYS`,
   90, days (since 2026-12-17 the time-left sentence of an answer is
   read once and remembered, `eta_observations._read`, an `lru_cache`
@@ -9526,8 +9787,47 @@ event of which carries a cost.
   candidate with the best validation average; `settings()` is
   `{"tool_profile": "full"}` (`gepa_sea.TOOL_PROFILE`), so the run is on
   the caller's model),
-  `/git_extract_knowledge` (builds and refreshes a repository's
-  knowledge memory and can schedule its daily refresh), `/good_morning`
+  `/git_extract_knowledge` (`seas/git_extract_knowledge/`, a
+  `WorkerSea` with `settings()` `{"tool_profile": "full"}` that
+  builds, incrementally refreshes (`update <source>`) and answers
+  read-only questions (`ask <question>`) over the durable memory of a
+  git repository (`<path or clone URL>`) or a plain folder (plain
+  folders are registered in `$KISS_HOME/knowledge/folders.json` via
+  `memoryfield.folders.register_folder` so Sorcar runs inside them
+  attach the domain memory): `git_knowledge_index.py` (which defines
+  `STORE_NAME`, `knowledge.sqlite3`) and `git_knowledge_extract.py`
+  build `<memory root>/<slug>/knowledge.sqlite3` (where `memory_dir`
+  defaults to `$KISS_HOME/memories`; `git_knowledge_store.py` defines
+  the schema, `SCHEMA_VERSION` `"4"`, eleven block `KINDS` — `repo`,
+  `dir`, `file`, `chunk`, `symbol`, `commit`, `change`, `tag`,
+  `branch`, `author`, `note` — with code indexing and extractors for
+  CSV/TSV, JSON/JSONL/NDJSON, Jupyter notebooks, DOCX/PPTX/XLSX/XLSM,
+  PDF and SQLite, plus FTS5 `blocks_fts` ranked by
+  `bm25(blocks_fts, 4.0, 1.0, 2.0)` weighted by `HISTORY_RANK_FACTOR`
+  0.6 for `change` and 0.8 for `commit`), `git_knowledge_pages.py`
+  writes `kb-`-prefixed generated pages (`PAGE_PREFIX`, `writer:
+  knowledge`, `MAX_PAGE_BYTES` 8,192, `PAGE_WORKERS` 32,
+  `PAGES_BUDGET_USD` $10) per file that has data tables or extractor
+  output or is stored non-binary text of at least `MIN_PAGE_LINES`
+  (20) lines without a `.min.js`, `.min.css` or `.map` suffix
+  (`GENERATED_SUFFIXES`; only eligible `code` and `doc` files longer
+  than `PART_LINES`, 600 lines, split into up to `MAX_PARTS`, 40,
+  parts, with the last part taking the remainder), per directory
+  (covering shorter files) and per month of git history alongside
+  curated pages and the `knowledge-lookup` guide (`LOOKUP_PAGE`); the
+  `kb-` generator leaves hand-written pages alone (separately,
+  `index_repo` rewrites `knowledge-lookup`, and the update workflow
+  revises stale curated pages and removes obsolete ones), while
+  generated pages stay separated at recall (`RECALL_GENERATED_PAGES` 3
+  beside `RECALL_PAGES` 5), and it schedules a nightly incremental
+  refresh where new jobs default to 03:00 local time
+  (`DAILY_UPDATE_HOUR` 3, `0 3 * * *`) and `DAILY_UPDATE_MODEL`
+  `claude-fable-5-1` (`JOB_NAME_PREFIX`
+  `"git-knowledge daily update: "`, `DAILY_UPDATE_BUDGET_USD` $40,
+  `DAILY_UPDATE_TIMEOUT_SECONDS` 14,400 s; existing jobs with no
+  schedule or the old `0 4 * * *` schedule in `PREVIOUS_SCHEDULES`
+  move to 03:00, while custom hours, existing models and paused status
+  are preserved)), `/good_morning`
   (a `WorkerSea` whose only tools are `finish` and `stored_recommendations`:
   it greets you, lists the suggestions of the last `/recommendations` run
   that are still open (those you have not run as a task), never
@@ -10401,10 +10701,10 @@ event of which carries a cost.
   sync's own ssh probe of each peer's host name, so a machine whose
   daemon never answered maps too — else the machine's name or a host
   of its address; a row of an unregistered host stays this daemon's);
-  the local page of the Local filter, a `workDir`-scoped query or a
-  `project` query holds this
-  machine's own rows only (`_load_history(own_only=True)`: unstamped
-  rows), so two synced daemons
+  the local page of the Local filter, a `workDir`-scoped query, or a
+  local `project` query (one without a registered `machine`) holds
+  this machine's own rows only (`_load_history(own_only=True)`:
+  unstamped rows), so two synced daemons
   never echo each other's copies through the fan-out; once per
   database a background thread started at daemon start
   (`persistence._backfill_task_machines`,
@@ -10418,8 +10718,8 @@ event of which carries a cost.
   keeps it); the
   favourite star, pin and delete item of a remote machine's row, and
   the favourite star, pin, retyped title and delete item of a chat
-  whose rows are all that machine's (items of the row's "…" menu),
-  act on that machine's task database:
+  whose panel stands for that machine's copy (`historyGroupMachine`;
+  items of the row's "…" menu), act on that machine's task database:
   `setFavorite`, `setChatSummary`, `setChatFavorite` (the chat's star,
   `chat_summaries.is_favorite`, which each history row carries as
   `chat_is_favorite` and the CHATS panel's Favorites filter honours
@@ -10818,9 +11118,12 @@ event of which carries a cost.
   request pending, a phone with its CHATS card off the screen, does
   not wait),
   so the rows are on the wire first; the top strip (`#top-strip`) then shows the
-  machine and that machine's working directory, with the directories
-  picked there before in the drop-down, so a pick or the folder picker
-  changes the machine's working directory, never this daemon's --
+  machine and that machine's working directory (or, for a chat in a
+  project on that machine that sets a `default_work_dir`, that
+  project's folder, locked), with the directories
+  picked there before in the drop-down, so an unlocked pick or the
+  folder picker changes the machine's working directory, never this
+  daemon's --
   `getMachineWorkDirs`, and `setWorkDir` with `machine`, which the
   daemon proxies to the machine and answers with the machine's
   `machineWorkDirs` (a pick's reply alone adds `set: true` and
@@ -11170,8 +11473,8 @@ event of which carries a cost.
   is uploaded into it with `fsAction` `upload` (`path` the folder,
   `name` the file's, which may hold the folders of a dropped folder,
   made when missing as for `newFile`, `data` its bytes in base64):
-  at most `_OPEN_BINARY_MAX_BYTES` (24 MiB) once decoded
-  (`File too large to upload: <name> (the limit is 24 MB)`), decoded
+  at most `_UPLOAD_MAX_BYTES` (32 MiB) once decoded
+  (`File too large to upload: <name> (the limit is 32 MB)`), decoded
   strictly (`upload failed: the data is not base64`), refused with
   `exists` when a file or a symbolic link has the name, which with
   `overwrite: true` is replaced by one rename inside the folder,
@@ -11188,10 +11491,25 @@ event of which carries a cost.
   Explorer rows (the pressed row alone, or the whole selection when
   the pressed row is in it, a selected folder standing for the rows
   inside it), Source Control rows (not those of deleted files), file
-  links, the tabs of open files and the pictures of
-  a transcript, of the Artifacts line and of the picture viewer; files
+  links, the tabs of open files, and the pictures of
+  a transcript, of the Artifacts line and of the picture viewer (the
+  drop handlers also accept held-file items — `{kind: 'file', name,
+  type, size, get}` — from any drag source that supplies them, calling
+  `get()` lazily on drop via `itemFile` for chat attachments and
+  Explorer uploads, not moves or terminals); files
   and folders of the user's computer and the pictures and links of
-  other pages are dragged in from outside.  The
+  other pages are dragged in from outside.  `KissDrag.pasteChoice`
+  also decides `'text'` vs `'files'` for pastes into a text box that
+  accepts files (reading `files` and `items` of kind `'file'` via
+  `carriedFiles`: `'text'` when no files are present, `'files'` when
+  `text/plain` has no non-empty lines or any file is not `image/*`,
+  `'text'` when parsed `text/html` via `DOMParser` (`shownBy`) has
+  non-empty text so word-processor and spreadsheet copies paste as
+  text rather than rendered images, `'files'` when every non-empty
+  plain-text line names one of the files (`namesFile`) or the HTML
+  holds one `<img>`, and `'text'` otherwise); the composer's `paste`
+  listener skips attaching clipboard file items when `pasteChoice`
+  returns `'text'`.  The
   chat takes a drop on its transcript and on its composer
   (`takeDrop`): a file or a picture becomes an attachment, and the
   path of a machine's folder or a plain link goes into the message at
@@ -11205,7 +11523,7 @@ event of which carries a cost.
   or Alt held; a file link or a tab dropped on it is not moved.  Files
   and folders of the user's computer and pictures of the page dropped
   on it are uploaded (at most `UPLOAD_MAX_FILES`, 200, files of at
-  most `UPLOAD_MAX_BYTES`, 24 MiB, each, asking before a file is
+  most `UPLOAD_MAX_BYTES`, 32 MiB, each — notice `'Too large (over 32 MiB): ...'` — asking before a file is
   replaced); the picture viewer's picture is a path item of its file,
   not an upload.  A terminal takes only path items of the machine its
   shell runs on and types their shell-quoted paths
@@ -11905,7 +12223,9 @@ event of which carries a cost.
   (`#meta-launcher-query` with `#meta-launcher-query-clear`;
   `filterLauncherTiles` / `launcherTileMatches` in `media/main.js`
   matches the trimmed text case-insensitively against each tile's
-  `.launcher-tile-name` or `aria-label` without a leading `"Open "`,
+  `.launcher-tile-name` (or `aria-label` without a leading `"Open "`)
+  or its `data-suite` attribute (so searching `"office"` lists every
+  tile carrying `data-suite="KISS Office"`),
   shows `"No apps found"` in `#meta-launcher-status` when nothing
   matches, opens the first visible tile on Enter, and clears non-empty
   text on Escape).  Alongside the nine app tiles, `#meta-launcher`
@@ -11913,11 +12233,13 @@ event of which carries a cost.
   and `#browser-btn`, moved from `#meta-footer` on 12-15 with the same
   tooltips and click handlers, and ten enterprise
   placeholder tiles (`#documents-btn`, `#presentations-btn`,
-  `#spreadsheets-btn`, `#meetings-btn`, `#drive-btn`, `#calendar-btn`,
-  `#chat-btn`, `#connect-btn`, `#sdlc-btn` and `#simpleapp-btn`), each
-  carrying a `data-enterprise` attribute naming an enterprise-only
-  feature (KISS Documents, KISS Presentations, KISS Spreadsheets, KISS
-  Meetings, KISS Drive, Calendar, Chat, KISS Connect, SDLC, Baby TV)
+  `#spreadsheets-btn`, `#drive-btn`, `#calendar-btn`, `#chat-btn`,
+  `#meetings-btn`, `#connect-btn`, `#sdlc-btn` and `#simpleapp-btn`),
+  each carrying a `data-enterprise` attribute naming an
+  enterprise-only feature (KISS Documents, KISS Presentations, KISS
+  Spreadsheets, KISS Drive, KISS Calendar, KISS Chat, KISS Meetings,
+  KISS Connect, SDLC, Baby TV; the first seven also carry
+  `data-suite="KISS Office"`)
   and at a click showing a sticky
   `info` notice (`id: 'enterprise-feature'`, naming
   `kisssorcar@gmail.com`, via `onEnterpriseTileClick`, without closing
@@ -12117,7 +12439,13 @@ event of which carries a cost.
   promptlets (`#tricks-panel`, in `#composer-panels` right above the
   composer), the sign-in panel, the tips (`media/tips.js`, a
   `kiss-tips-panel` under the Tips button's row in Settings, or a row
-  of `#chat-panels` for the tips the daemon shows at load) and the
+  of `#chat-panels` for the tips the daemon shows at load; on
+  `beforeunload` or `pagehide`, either `assetLoadGuard.js` counter in
+  `sessionStorage` (`sorcar-asset-reloads` or `sorcar-asset-stalls`)
+  makes `giveVersionBack` set `givenUp`, and it clears
+  `SEEN_VERSION_KEY` (`kissTipsSeenVersion`) only when `shownVersion`
+  is non-null and matches the stored value, allowing the replacement
+  document to auto-open those tips if otherwise eligible) and the
   folder dialog (`placeFolderPicker`: above the composer for Save
   Prompt, at the top of the chat pane in `#chat-panels` for a working
   directory, at the top of the Explorer for a folder added there,
@@ -12149,7 +12477,16 @@ event of which carries a cost.
   outcomes.", no tagline) and six starter prompt cards
   (`#welcome-chips`, `.welcome-chip` with `data-prompt`, filled into
   the composer without sending by `onWelcomeChipClick` so the user can
-  edit before submitting), assistant text renders streamed markdown
+  edit before submitting; during welcome-page height transitions
+  `welcomeRows` bumps positive plain-decimal computed
+  `gridTemplateRows` pixel heights strictly below 10,000 px up by one
+  unit in their sixth significant digit so Chromium's six-digit
+  serialization and 1/64 px layout
+  truncation do not shrink held rows by a step, and `restScrollHeight` temporarily
+  detaches active `rowGlides` animations while reading `scrollHeight`
+  in `scrollPanelToEnd` and `distanceFromBottom` so gliding rows do
+  not skew auto-scroll or bottom-distance checks), assistant text
+  renders streamed markdown
   incrementally as tokens arrive, and `appStart.html`, `appWindow.html`
   and `viz_trajectory`'s `/media/theme.js` share `media/theme.js`,
   which reads `theme` and `contrast` from the URL fragment or query
@@ -12177,7 +12514,9 @@ event of which carries a cost.
   `#app` and `#content-tab-bar` while its
   `aria-expanded` is `false`, so a panel that fills the window keeps
   the button that closes it, and the transcript keeps no room for a
-  button over its corner, `--corner-room: 0px` in `media/main.css`):
+  button over its corner, `--corner-room: 0px` in `media/main.css`,
+  and `#app > .kiss-expand-btn` sits at `z-index: var(--z-float-top)`
+  so floating transcript controls at `--z-float` cannot cover it):
   the panel is not moved in the document but wears `kiss-expanded`
   (`<body>` wears `kiss-panel-expanded`) and hears a bubbling
   `kiss-panel-expand` event with `detail.expanded`; one panel fills
@@ -12381,7 +12720,8 @@ event of which carries a cost.
   near-duplicate families of every memory, connected groups of pages
   at cosine 0.9 or more from `kiss.core.memoryfield.consolidate.families`,
   that fit in one page together (`FIT_BYTES`, 8,192 less 700 bytes),
-  hold no page a merge wrote and none that is not UTF-8, hold no two
+  hold no page a merge wrote, no generated knowledge page (`writer:
+  knowledge`, `is_generated`) and none that is not UTF-8, hold no two
   pages of an undone merge and
   are not recorded as left alone with the same text, and examines up
   to 10 (`--limit N`), the most similar first, with up to four model
@@ -12417,7 +12757,10 @@ event of which carries a cost.
   pages back with a fresh `updated` time, with or without `--apply`
   (the replaced page only while the merged page is still what the
   merge wrote, by the SHA-256 in `merge.json`; one deleted since the
-  merge stays deleted), and `--memory <name>` narrows the run to one
+  merge stays deleted; after a merge or restore, `settle` and
+  `restore_merge` call `index.try_sync(...)` to attempt an immediate
+  update of the affected rows between full directory passes, logging
+  failures and leaving them for a later pass), and `--memory <name>` narrows the run to one
   memory, a `--restore` included: a merge of another memory is
   refused; one run at a time holds
   `<memory root>.consolidate.lock`, and no model call starts once 10%
@@ -12454,7 +12797,9 @@ event of which carries a cost.
   `quiz-<first 12 characters of the task id>` (`writer: quiz`, no
   `verified` time, `review_after` 21 days ahead, each fact with the
   passage of the report it came from), written with `expected=""` so an existing page of
-  that name is never overwritten), `/merge`
+  that name is never overwritten, followed by `index.try_sync([name])`
+  for best-effort immediate indexing; a failed attempt leaves the page
+  on disk for a later pass), `/merge`
   (resolves git merge conflicts and stages the resolved files; commits
   only when asked), `/recommendations` (a `WorkerSea` whose tools are
   `finish`, `recent_tasks`, `connected_apps`, `recent_messages`,
@@ -12728,7 +13073,18 @@ event of which carries a cost.
   another moment, `sync_db._merge_events`; a row whose events arrive
   is marked `has_events`, the mark its replay is offered by; and
   neither database is created by the sync, `existing_db_uri`, so one
-  moved away meanwhile does not come back as an empty file); memory
+  moved away meanwhile does not come back as an empty file; the
+  manifest also carries `totals` (`_copy_totals`) for live copies of
+  remote-origin tasks not self-charged by the receiving daemon
+  (`_not_self_charged`), deltas carry `task_totals` (`TOTALS_TABLE`,
+  reading live before archive), and `_raise_copies` calls
+  `carry_over_tables.raise_spend` to raise each matching live copy's
+  `tokens`, `cost` and `steps` (the delta's `model_costs` replaces the
+  copy's split only when non-empty and the delta is ahead on at least
+  one of `tokens`, `cost` and `steps` and behind on none) without
+  touching rows that ran on the target or are self-charged
+  through `remote_subtasks`, while `remote_subtasks` and
+  `remote_charges` themselves do not travel in deltas); memory
   pages by newest `updated` stamp with tombstones for deletions, and
   of a peer's pages only those whose content hash differs from this
   machine's (`memory_delta.differing`) or that another peer of the
@@ -12771,11 +13127,21 @@ event of which carries a cost.
   (`history.db` via `VACUUM INTO` plus the tables of `events.db`) as
   one self-contained file only when the local database is missing or a
   push falls back to replacing the remote database, while leaving
-  `history.old.db` and `events.old.db` untouched on each machine and
-  renaming replaced live files aside as `*.replaced-<time>` (since
-  12-26 it treats a remote database as `unreadable` — and replaceable
-  by a whole copy — only when SQLite raises `sqlite3.DatabaseError`
-  itself, meaning not a database or malformed; a remote database that
+  `history.old.db` and `events.old.db` untouched on each machine,
+  following a whole-DB download (`PULL_COMPLETE`) or fallback
+  whole-DB push (`WHOLE_COPY_SENT`) in the same run with
+  `merge_remote_archive` / `merge_local_archive` via `sync_db.py`
+  whenever the origin holds `history.old.db`, using the generated
+  `omit-live-tasks.py` helper (`$OMIT_LIVE_TASKS`) to remove
+  `remote_subtasks` whose parent is held back or descends from a
+  held-back task and `remote_charges` whose parent itself is held
+  back, and renaming replaced
+  live files aside as `*.replaced-<time>` (since 12-26 it treats a
+  remote database as `unreadable` — and replaceable by a whole copy —
+  only when SQLite raises `sqlite3.DatabaseError` itself, meaning not
+  a database or malformed, and treats a `history.db` holding an
+  `events` index whose companion `events.db` is missing as `cannot
+  read <events.db>` rather than replaceable; a remote database that
   cannot be opened, is locked or sits behind a dangling link ends the
   run with nothing synced and the database left untouched, reporting
   `Could not read the task database on <target> (...)`, and a local
@@ -12794,7 +13160,15 @@ event of which carries a cost.
   `kiss.scripts.carry_over_tables` lists non-history tables carried
   across wholesale replacements (since 12-26 an old database that
   cannot be looked at or opened raises `cannot read <old>: ...`
-  instead of returning nothing to carry over), `running_tasks` attaches
+  instead of returning nothing to carry over; `carry_over` also runs
+  `note_self_charged` and `raise_spend` for matching non-self-charged
+  tasks to take the larger value of each of `tokens`, `cost` and
+  `steps` (copying the old non-empty `model_costs` only if the old row
+  leads in at least one counter and trails in none), restores
+  `remote_subtasks` only for whole accounts via
+  `note_whole_accounts`, and inserts missing `remote_charges` for
+  matching non-self-charged parents while leaving an existing entry
+  with the same `parent_task_id` unchanged), `running_tasks` attaches
   `events.db`
   read-only as `evdb` standalone, and `cost_report`,
   `backfill_subtask_costs` and `backfill_task_metadata` open both the

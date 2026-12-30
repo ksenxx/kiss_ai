@@ -8,8 +8,8 @@
 // the rows they list, the page with the Chats drawer open (openList),
 // what the page asks the daemon for and what the daemon answers, how
 // the list reads (shape), and what moves a chat between projects: a
-// drag with the mouse (startDrag, drag) and the chat's menu
-// (menuToggles).
+// drag with the mouse (startDrag, drag) or with a finger (fingerOn,
+// holdFinger, touch) and the chat's menu (menuToggles).
 'use strict';
 
 const assert = require('assert');
@@ -20,6 +20,7 @@ const {
   byId,
   ofType,
   plain,
+  fireCapturedTimers,
 } = require('./simplify2_harness');
 const {
   groupedSession,
@@ -378,6 +379,57 @@ function menuToggles(win, menu, newState) {
   }
 }
 
+/**
+ * Put a finger on `target`, at (x, y) of the window: what a tap, a
+ * scroll or a long press begins with.  `second`: another finger is on
+ * the screen already.
+ */
+function fingerOn(win, target, x, y, second) {
+  target.dispatchEvent(
+    new win.PointerEvent('pointerdown', {
+      bubbles: true,
+      pointerId: second ? 3 : 2,
+      pointerType: 'touch',
+      isPrimary: !second,
+      clientX: x,
+      clientY: y,
+    }),
+  );
+}
+
+/**
+ * Fire the touch event `type` of the finger put on `target`, which is
+ * at (x, y) now, over `under`: jsdom lays nothing out, so the test
+ * says what is there (null: nothing of the page).  A lifted finger
+ * (touchend) says pointerup first, as in a browser.  Returns the
+ * touch event.
+ */
+function touch(win, target, type, x, y, under) {
+  win.document.elementFromPoint = () => under;
+  if (type === 'touchend') {
+    win.dispatchEvent(new win.PointerEvent('pointerup', {pointerId: 2, pointerType: 'touch'}));
+  }
+  const ev = new win.TouchEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    touches: type === 'touchend' ? [] : [{clientX: x, clientY: y}],
+  });
+  target.dispatchEvent(ev);
+  return ev;
+}
+
+/**
+ * The finger put down since `timers[from]` stays for the long press:
+ * the timer that waits for it fires now.  False when none waits.
+ */
+function holdFinger(win, timers, from) {
+  const waits = timers.slice(from).filter(t => t.ms === 500 && !t.cleared);
+  const held = waits.length;
+  assert.ok(held <= 1, 'one long press at most');
+  fireCapturedTimers(win, waits);
+  return held === 1;
+}
+
 module.exports = {
   answerMove,
   windows,
@@ -415,4 +467,7 @@ module.exports = {
   dropTargets,
   moves,
   menuToggles,
+  fingerOn,
+  touch,
+  holdFinger,
 };

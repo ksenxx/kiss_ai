@@ -20,6 +20,7 @@ import contextlib
 import functools
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -292,6 +293,15 @@ def request_text(request: dict[str, Any]) -> str:
                 ):
                     parts.append(block["text"])
     return "\n".join(parts)
+
+
+def asks_for(request: dict[str, Any], task: str) -> bool:
+    """Return whether the prompt of *request* gives the one-line *task* as its task.
+
+    The prompt need not end there: a note on the memories may follow.
+    """
+    heading = r"^# Task[^\n]*\n+"
+    return bool(re.search(heading + re.escape(task) + "$", request_text(request), re.MULTILINE))
 
 
 def tool_names(request: dict[str, Any]) -> list[str]:

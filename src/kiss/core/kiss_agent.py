@@ -112,6 +112,8 @@ from kiss.core.tool_verdict import (
     ToolRedirect,
     Verdict,
     followup_result,
+    parallel_bash_end_run,
+    parallel_bash_veto,
     refusal_result,
 )
 from kiss.core.utils import substitute_prompt_args
@@ -3438,6 +3440,40 @@ class KISSAgent(Base):
         if printer:
             printer.print(name, type="tool_call", tool_input=args, call_id=call_id)
 
+    def _parallel_bash_verdict(self, turn: NativeTurn | None, command: str) -> Verdict:
+        """Return the Bash verdict of one inner ``run_commands_parallel`` command.
+
+        Consults :meth:`_tool_call_verdict` with ``name="Bash"`` on the calling
+        agent thread so ``tool_call_hook`` and ``tool_call_guard`` run
+        sequentially with normal thread-local state, preserving ``end_run``
+        and ``allow_with_note`` verdicts for the pool to act on.
+
+        Args:
+            turn: The native turn the outer call belongs to, or ``None``.
+            command: One inner shell command string.
+
+        Returns:
+            The hook's or guard's ``Verdict`` on ``Bash(command=...)``.
+        """
+        return self._tool_call_verdict("Bash", {"command": command}, turn)
+
+    def _record_parallel_end_run(self, turn: NativeTurn | None, verdict: Verdict) -> None:
+        """Remember an inner ``Bash`` ``end_run`` verdict for the outer call's settlement.
+
+        Args:
+            turn: The native turn the outer call belongs to, or ``None``.
+            verdict: The run-ending inner verdict.
+        """
+        if turn is None:
+            self._store_parallel_end_run(turn, verdict)
+        else:
+            locked_call(turn.lock, self._store_parallel_end_run, turn, verdict)
+
+    def _store_parallel_end_run(self, turn: NativeTurn | None, verdict: Verdict) -> None:
+        """Store *verdict* on ``_redirect_ended`` unless *turn* has closed (under ``turn.lock``)."""
+        if turn is None or not turn.closed.is_set():
+            self._redirect_ended = verdict
+
     def _execute_tool(
         self,
         function_call: dict[str, Any],
@@ -3532,7 +3568,20 @@ class KISSAgent(Base):
             try:
                 if function_name not in function_map:  # pragma: no cover
                     raise KISSError(f"Function {function_name} is not a registered tool")
-                function_response = str(function_map[function_name](**function_args))
+                if function_name == "run_commands_parallel":
+                    veto_token = parallel_bash_veto.set(
+                        functools.partial(self._parallel_bash_verdict, turn)
+                    )
+                    end_token = parallel_bash_end_run.set(
+                        functools.partial(self._record_parallel_end_run, turn)
+                    )
+                    try:
+                        function_response = str(function_map[function_name](**function_args))
+                    finally:
+                        parallel_bash_end_run.reset(end_token)
+                        parallel_bash_veto.reset(veto_token)
+                else:
+                    function_response = str(function_map[function_name](**function_args))
             except ToolRedirect as redirect:
                 function_response = self._execute_redirected(redirect, turn)
             except BudgetExceededError:

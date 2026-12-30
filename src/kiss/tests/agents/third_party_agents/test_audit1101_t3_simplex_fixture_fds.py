@@ -21,13 +21,21 @@ _FD_DIR = Path("/proc/self/fd")
 
 
 def _open_fds() -> dict[int, str]:
-    """Return ``{fd: target}`` for every descriptor of this process."""
+    """Return ``{fd: target}`` for the descriptors of this process, the kernel's own files left out.
+
+    A thread that an earlier test of the process left reads those now
+    and then: the sampler of the machine's load (``machine_load``) has
+    ``/proc/stat``, ``/proc/meminfo`` or ``/proc/diskstats`` open for a
+    moment every few seconds.  The fixture opens pipes and sockets.
+    """
     found: dict[int, str] = {}
     for entry in _FD_DIR.iterdir():
         try:
-            found[int(entry.name)] = os.readlink(entry)
+            target = os.readlink(entry)
         except FileNotFoundError:
-            pass
+            continue
+        if not target.startswith(("/proc/", "/sys/")):
+            found[int(entry.name)] = target
     return found
 
 
@@ -44,6 +52,8 @@ def test_fixture_lifecycle_leaves_no_descriptor_behind() -> None:
         finally:
             lifecycle.close()
     gc.collect()
-    # By target too: a leaked pipe or socket may reuse a number closed meanwhile.
-    leaked = {fd: target for fd, target in _open_fds().items() if before.get(fd) != target}
+    # A kernel file that is open at this listing, as the load sampler's are, is not the fixture's.
+    with open("/proc/self/stat", "rb"):
+        # By target too: a leaked pipe or socket may reuse a number closed meanwhile.
+        leaked = {fd: target for fd, target in _open_fds().items() if before.get(fd) != target}
     assert leaked == {}

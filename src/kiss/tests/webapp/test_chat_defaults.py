@@ -55,6 +55,7 @@ from kiss.tests.remote_daemon import start_remote_daemon
 from kiss.tests.server.test_explorer_scm_commands import (
     _request,
     harness,  # noqa: F401  (module fixture used by param name)
+    inside_dir,  # noqa: F401  (fixture used by param name)
 )
 from kiss.tests.webapp.test_phone_machine_dropdown import _wait_for_count
 from kiss.tests.webapp.test_projects_page import (
@@ -219,14 +220,15 @@ def _show_tab(page, tab_id: str) -> None:
     page.wait_for_function("id => window._testApi.getActiveTabId() === id", arg=tab_id)
 
 
-def _open_in_a_new_chat(browser, harness):
+def _open_in_a_new_chat(browser, harness, owner: bool = False):
     """Open the page on a chat of its own; return ``(context, page, frames)``.
 
     The daemon keeps every chat's tab, with the folder and the model
     picked for it, after the page that opened it is gone.  A page opened
-    later starts on such a chat: not one that picked nothing.
+    later starts on such a chat: not one that picked nothing.  *owner*
+    is as for ``_open_page``.
     """
-    context, page, frames = _open_page(browser, harness)
+    context, page, frames = _open_page(browser, harness, owner=owner)
     try:
         _new_chat(page)
     except BaseException:
@@ -235,13 +237,13 @@ def _open_in_a_new_chat(browser, harness):
     return context, page, frames
 
 
-def _open_two_pages(browser, harness):
+def _open_two_pages(browser, harness, owner: bool = False):
     """Open the page in two browsers on one daemon; return the two
     ``(context, page, frames)``.  The first is closed when the second
-    cannot be opened."""
-    first = _open_page(browser, harness)
+    cannot be opened.  *owner* is as for ``_open_page``."""
+    first = _open_page(browser, harness, owner=owner)
     try:
-        return first, _open_page(browser, harness)
+        return first, _open_page(browser, harness, owner=owner)
     except BaseException:
         first[0].close()
         raise
@@ -287,11 +289,11 @@ def _close_settings(page) -> None:
 
 
 def test_a_chats_folder_is_its_own_pick_in_no_project_and_its_projects_default_in_a_project(
-    browser, harness,
+    browser, harness, inside_dir,  # noqa: F811
 ):
     """The folder in the strip's drop-down and in what a prompt is sent with."""
-    context, page, frames = _open_in_a_new_chat(browser, harness)
-    repo, plain = str(harness.work_dir), str(harness.plain_dir)
+    context, page, frames = _open_in_a_new_chat(browser, harness, owner=True)
+    repo, plain = str(harness.work_dir), str(inside_dir / "plain")
     nested = str(harness.work_dir / "dir")
     try:
         # The project's default folder is picked in its panel and stored by the daemon.
@@ -337,12 +339,12 @@ def test_a_chats_folder_is_its_own_pick_in_no_project_and_its_projects_default_i
 
 
 def test_two_chats_keep_their_folders_and_the_one_without_a_pick_follows_a_new_default(
-    browser, harness, settings_undone,
+    browser, harness, settings_undone, inside_dir,  # noqa: F811
 ):
     """Tab switches and a reload keep each chat's folder; Settings moves the chat with none."""
-    context, page, frames = _open_page(browser, harness)
-    repo, plain = str(harness.work_dir), str(harness.plain_dir)
-    new_default = os.path.join(harness.tmpdir, "new-default")
+    context, page, frames = _open_page(browser, harness, owner=True)
+    repo, plain = str(harness.work_dir), str(inside_dir / "plain")
+    new_default = str(inside_dir / "new-default")
     os.makedirs(new_default, exist_ok=True)
     try:
         picked = _new_chat(page)
@@ -403,16 +405,16 @@ _SETTINGS_PICKER_JS = """() => {
 
 
 def test_settings_default_folder_refuses_a_root_saves_nothing_cancelled_and_says_a_refusal(
-    browser, harness, settings_undone,
+    browser, harness, settings_undone, inside_dir,  # noqa: F811
 ):
     """The "Default working directory" of Settings: a root, a cancelled dialog, a folder gone.
 
     The dialog opens in the flow of the settings, under the row of its
     button, and an Escape in it cancels it alone.
     """
-    context, page, frames = _open_in_a_new_chat(browser, harness)
+    context, page, frames = _open_in_a_new_chat(browser, harness, owner=True)
     repo = str(harness.work_dir)
-    doomed = os.path.join(harness.tmpdir, "doomed")
+    doomed = str(inside_dir / "doomed")
     os.makedirs(doomed)
     try:
         _open_settings(page)
@@ -568,14 +570,18 @@ def test_two_chats_keep_their_models_and_the_one_without_a_pick_follows_a_new_de
             _save_settings(harness, default_model="")
 
 
-def test_a_folder_picked_in_one_browser_is_the_chats_in_every_browser(browser, harness):
+def test_a_folder_picked_in_one_browser_is_the_chats_in_every_browser(
+    browser, harness, inside_dir,  # noqa: F811
+):
     """Two browsers on one daemon: the folder shows in the other and its prompts go with it."""
     repo = str(harness.work_dir)
-    picked = os.path.join(harness.tmpdir, "picked-elsewhere")
+    picked = str(inside_dir / "picked-elsewhere")
     os.makedirs(picked, exist_ok=True)
     with open(os.path.join(picked, "there.txt"), "w") as there:
         there.write("there\n")
-    (context, page, _), (other_context, other, other_frames) = _open_two_pages(browser, harness)
+    (context, page, _), (other_context, other, other_frames) = _open_two_pages(
+        browser, harness, owner=True
+    )
     try:
         chat = _same_chat_in(page, other)
         other.wait_for_function(_HEADER_FOLDER_IS_JS, arg=repo)

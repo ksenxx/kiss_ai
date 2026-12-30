@@ -194,7 +194,9 @@ const GIVEN_UP_FRAMES = [...BATCHED_GIVEN_UP, ...HELD_GIVEN_UP];
 // Delete or a Force of a message the agent has read meanwhile, a sync
 // of the connectors with KISS Connect, which are then in step, the
 // documents the page made of the user's Google files, noted once
-// more.  These
+// more, a file of an Office of old converted once more (main.js sends
+// that command on the live connection alone, askOfficeConvert, and
+// drops the answer of a conversion it gave up at a drop).  These
 // travel in the batch, which is re-sent until a pong confirms it.
 const REPLAYABLE = [
   'interruptTool',
@@ -242,6 +244,7 @@ const REPLAYABLE = [
   'getAppsStatus',
   'connectSync',
   'googleSyncNote',
+  'officeConvert',
   'getSkills',
   'searchSkills',
   'getPackages',

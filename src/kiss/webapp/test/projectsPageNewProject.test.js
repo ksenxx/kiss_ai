@@ -88,8 +88,10 @@ test('the Projects row, between the "+ New" and Settings rows, opens the Project
   );
 
   // The rows, in order: the ones a build of the page puts first
-  // (pageVariant_helpers.js; hidden for a new project), the pin (set
-  // in the corner by main.css), the name, the description, the budget
+  // (pageVariant_helpers.js; hidden for a new project), the machine
+  // the project is on (hidden while the page knows of one machine
+  // only), the pin (set in the corner by main.css), the name, the
+  // description, the budget
   // with the model and the folder, the fallback model of a refused
   // request, the check boxes, the groups that fold, then Cancel and
   // Save.
@@ -105,6 +107,8 @@ test('the Projects row, between the "+ New" and Settings rows, opens the Project
     const row = rows.shift();
     assert.ok(row.classList.contains(leading) && row.hidden, leading);
   }
+  const machineLine = rows.shift();
+  assert.ok(machineLine.classList.contains('project-machine') && machineLine.hidden);
   assert.ok(rows[0].classList.contains('project-pin-btn'));
   assert.strictEqual(rows[0].getAttribute('aria-pressed'), 'false');
   assert.ok(rows[1].querySelector('input.project-name'));

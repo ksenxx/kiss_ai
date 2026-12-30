@@ -339,11 +339,15 @@ _NO_ROOTS_OF_THE_MACHINE = {"security.enterprise_roots.enabled": False}
 
 @contextlib.contextmanager
 def _chat_page(
-    live: _LiveServer, engine: str, prefs: dict[str, Any] | None = None
+    live: _LiveServer,
+    engine: str,
+    prefs: dict[str, Any] | None = None,
+    password: str = "",
 ) -> Iterator[Page]:
     """The chat page of *live* in *engine* (a Firefox set by *prefs*), its Explorer open.
 
-    No error may reach the console.
+    No error may reach the console.  With *password*, the page signs in with the
+    daemon's remote password instead of token-less loopback admission.
     """
     with sync_playwright() as p:
         if not Path(getattr(p, engine).executable_path).is_file():
@@ -357,6 +361,10 @@ def _chat_page(
                 ignore_https_errors=True, viewport={"width": 1400, "height": 900}
             )
             context.add_init_script(_PILL_SPY_JS)
+            if password:
+                context.add_init_script(
+                    f"localStorage.setItem('sorcar-remote-pwd', {json.dumps(password)});"
+                )
             page = context.new_page()
             errors: list[str] = []
             page.on("pageerror", lambda error: errors.append(str(error)))
@@ -377,6 +385,26 @@ def _chat_page(
 def page(request: pytest.FixtureRequest, live: _LiveServer) -> Iterator[Page]:
     """The chat page of *live* in one engine (_chat_page)."""
     with _chat_page(live, request.param) as chat:
+        yield chat
+
+
+@pytest.fixture(params=["chromium", "firefox", "webkit"])
+def owner_page(
+    request: pytest.FixtureRequest,
+    live: _LiveServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Page]:
+    """Password-authenticated owner page: a local PTY terminal needs password or token."""
+    from kiss.core import user_config
+
+    cfg_dir = tmp_path / "owner_cfg"
+    cfg_dir.mkdir(exist_ok=True)
+    monkeypatch.setattr(user_config, "CONFIG_DIR", cfg_dir)
+    monkeypatch.setattr(user_config, "CONFIG_PATH", cfg_dir / "config.json")
+    password = "TerminalDrag#2026!"
+    user_config.save_config({"remote_password": password})
+    with _chat_page(live, request.param, password=password) as chat:
         yield chat
 
 
@@ -743,9 +771,69 @@ def test_files_of_the_computer(page: Page, live: _LiveServer) -> None:
     ]
 
 
+# Paste into the text box what a clipboard holds, in a `DataTransfer` of
+# the browser's own with real strings and real `File` objects; whether
+# the page's listener cancelled the paste (a page that cancels it took
+# the paste for itself, one that does not leaves the text to the browser).
+_PASTE_JS = """([texts, files]) => {
+  const data = new DataTransfer();
+  for (const [type, text] of Object.entries(texts)) data.setData(type, text);
+  for (const file of files) {
+    data.items.add(new File([Uint8Array.from(file.bytes)], file.name, {type: file.type}));
+  }
+  const event = new Event('paste', {bubbles: true, cancelable: true});
+  Object.defineProperty(event, 'clipboardData', {value: data});
+  document.getElementById('task-input').dispatchEvent(event);
+  return event.defaultPrevented;
+}"""
+# Put text, markup and a picture on the browser's clipboard, as a
+# spreadsheet does with copied cells; without the text, a screenshot.
+_COPY_JS = """async ([text, markup, picture]) => {
+  const parts = {'image/png': new Blob([Uint8Array.from(picture)], {type: 'image/png'})};
+  if (text) {
+    parts['text/plain'] = new Blob([text], {type: 'text/plain'});
+    parts['text/html'] = new Blob([markup], {type: 'text/html'});
+  }
+  await navigator.clipboard.write([new ClipboardItem(parts)]);
+}"""
+_CELLS = "a\tb\n1\t2"
+_CELLS_HTML = "<table><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></table>"
+
+
+def test_copied_text_that_comes_with_a_picture_of_itself_is_pasted_as_text(
+    page: Page, live: _LiveServer
+) -> None:
+    """Cells copied in a spreadsheet are on the clipboard as text and as a picture of them:
+    the text is the browser's to paste and nothing is attached.  A screenshot is attached."""
+    picture = _file("image.png", "image/png", _png())
+    cells = {"text/plain": _CELLS, "text/html": _CELLS_HTML}
+    assert page.evaluate(_PASTE_JS, [cells, [picture]]) is False
+    _wait_for_chips(page, [])
+    browser = page.context.browser
+    assert browser is not None
+    if browser.browser_type.name == "chromium":
+        # The clipboard itself, and the keys: Chromium lets a test write a picture there.
+        page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+        page.click("#task-input")
+        page.evaluate(_COPY_JS, [_CELLS, _CELLS_HTML, list(_png())])
+        page.keyboard.press("ControlOrMeta+V")
+        _wait_for_text(page, _CELLS)
+        _wait_for_chips(page, [])
+        page.evaluate(_COPY_JS, ["", "", list(_png())])
+        page.keyboard.press("ControlOrMeta+V")
+        _wait_for_chips(page, [""])
+        assert page.input_value("#task-input") == _CELLS
+        page.click("#file-chips .fc-rm")
+        _wait_for_chips(page, [])
+    assert page.evaluate(_PASTE_JS, [{}, [picture]]) is True
+    _wait_for_chips(page, [""])
+    assert _chip_names(page) == ["image.png"]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="terminal tabs need a pty")
-def test_terminal_takes_the_paths_dropped_on_it(page: Page, live: _LiveServer) -> None:
+def test_terminal_takes_the_paths_dropped_on_it(owner_page: Page, live: _LiveServer) -> None:
     """A dropped file or folder is typed into the shell as a word; a tab opens under a drag."""
+    page = owner_page
     root = live.tmp_path
     # The Terminal's tile is in the Apps grid, which the back button brings back.
     page.click("#meta-app-back")

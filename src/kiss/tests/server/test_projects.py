@@ -53,6 +53,7 @@ from kiss.core.user_config import API_KEY_ENV_VARS, get_current_api_keys, load_c
 from kiss.core.utils import finish
 from kiss.server import agent_state, commands
 from kiss.server.agent_state import AgentState
+from kiss.server.autocomplete import ranked_function_calling_models
 from kiss.server.commands import _PROJECTS_PUBLISH_LOCK
 from kiss.server.server import AgentServer
 from kiss.server.task_runner import inject_keyboard_interrupt
@@ -626,6 +627,8 @@ def test_a_project_deleted_while_a_run_reads_it_overrides_nothing() -> None:
 def test_a_save_the_database_fails_is_answered_with_the_failure() -> None:
     """A create or an update the database fails is refused: its panel awaits an answer.
 
+    So are a pin, a delete and a move of a chat: the sender is told,
+    and a chat the page moved goes back (``chat_project_refused``).
     The form of a new project is locked until its create is answered.
     The table is renamed away over a connection of its own, as in a
     ``history.db`` put back from a copy that predates projects.
@@ -638,6 +641,7 @@ def test_a_save_the_database_fails_is_answered_with_the_failure() -> None:
     """
     server, events = make_capturing_server()
     project_id = th._save_project("", "Paper", "", {})
+    _task, chat = th._add_task("write the intro")
     join_orphan_sweeps()
     con = sqlite3.connect(th._DB_PATH)
     con.execute("ALTER TABLE projects RENAME TO projects_away")
@@ -647,6 +651,18 @@ def test_a_save_the_database_fails_is_answered_with_the_failure() -> None:
             "id": asked, "name": "Renamed"}}) == [{
                 "type": "projectError", "id": asked, "requestId": "r1",
                 "text": "Could not save the project: no such table: projects."}]
+    named = {"projectId": project_id}
+    for write, what, more in (
+        ({"type": "setProjectPinned", "pinned": True}, "pin the project", {}),
+        ({"type": "deleteProject"}, "delete the project", {}),
+        (
+            {"type": "setChatProject", "chatId": chat, "moveId": "m1"}, "move the chat",
+            {"code": "chat_project_refused", "chatId": chat, "moveId": "m1"},
+        ),
+    ):
+        assert _send(server, events, {**write, **named}) == [{
+            "type": "error", "command": write["type"], **more,
+            "text": f"Could not {what}: no such table: projects."}]
     con.execute("ALTER TABLE projects_away RENAME TO projects")
     con.commit()
     con.close()
@@ -1037,21 +1053,26 @@ def _run_unnamed(
     return (*agent.started[-1], told)
 
 
+@pytest.fixture
+def claude_models() -> Iterator[list[str]]:
+    """Keep the models available while each new chat refreshes the daemon's picker."""
+    with config_module.run_overlay() as overlay:
+        overlay["ANTHROPIC_API_KEY"] = _THESIS_KEY
+        yield [name for name in ranked_function_calling_models() if name.startswith("claude-")]
+
+
 def test_a_runs_folder_is_its_projects_else_its_own_then_its_tabs_and_its_model_its_own_first(
     daemon: tuple[AgentServer, CapturePrinter], tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, claude_models: list[str],
 ) -> None:
     server, printer = daemon
     usual, papers, own, picked = (
         tmp_path / name for name in ("usual", "papers", "own", "picked"))
     for folder in (usual, papers, own, picked):
         folder.mkdir()
-    with config_module.run_overlay() as overlay:
-        overlay["ANTHROPIC_API_KEY"] = _PAPER_KEY
-        usual_model, paper_model, own_model = [
-            name for name in get_available_models() if name.startswith("claude-")][:3]
-    # The defaults of every task: the folder a surface set and the model of
-    # the Settings sheet (the configured endpoint admits it without a key).
+    paper_model, usual_model, own_model = claude_models[:3]
+    # The picker needs the provider key to list these models. Tasks start with
+    # a fresh overlay and can run on the configured endpoint without that key.
     save_config({"custom_endpoint": "http://127.0.0.1:9/v1", "default_model": usual_model})
     server._handle_command({"type": "setWorkDir", "workDir": str(usual)})
     keys = {"api_keys": {"ANTHROPIC_API_KEY": _PAPER_KEY}}
@@ -1065,6 +1086,7 @@ def test_a_runs_folder_is_its_projects_else_its_own_then_its_tabs_and_its_model_
     server._handle_command({"type": "newChat", "tabId": "proj-one"})
     assert [e["model"] for e in printer.events_of_type("showWelcome")] == [usual_model]
     assert _run_unnamed(daemon, agent) == (str(usual), usual_model, str(usual))
+    assert agent.runs[-1]["key"] != _THESIS_KEY
     # In no project the folder is the one the command names, else the one picked
     # in the tab, which changes no default.
     assert _run_unnamed(daemon, agent, workDir=str(own)) == (str(own), usual_model, str(own))

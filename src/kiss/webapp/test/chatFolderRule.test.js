@@ -35,7 +35,9 @@
 // * A tab that comes to show another chat is on that chat's defaults once
 //   the daemon lists the tab without the pick.
 // * A chat of a registered machine runs in that machine's folder, which a
-//   pick there changes on that machine.
+//   pick there changes on that machine; in a project of that machine
+//   that has a folder of its own it runs in that folder, and the button
+//   is locked on it.
 
 'use strict';
 
@@ -187,6 +189,24 @@ function explorerShows(win) {
 function explorerAfterListing(win, posted, dir) {
   answerListing(win, posted, dir, '', []);
   return explorerShows(win);
+}
+
+/**
+ * gpu-box's `projects` event, as this daemon passes it on: Training,
+ * whose default folder is `folder`, and Eval, which has none, with
+ * gpu-box's chat c9 in project `of`.
+ */
+function sendGpuProjects(win, folder, of) {
+  send(win, {
+    type: 'projects',
+    machine: 'gpu-box',
+    forwarded: true,
+    projects: [
+      project('g1', 'Training', {default_work_dir: folder}, NOW),
+      project('g2', 'Eval', {}, NOW),
+    ],
+    chatProjects: {c9: of},
+  });
 }
 
 test('on a first installation the home directory is the folder selected in the strip, and tasks run in it', () => {
@@ -872,7 +892,7 @@ test('a tab that comes to show another chat is on that chat\u2019s defaults once
   assert.strictEqual(submitPrompt(win, posted, 'next').workDir, '/home/u');
 });
 
-test('a chat of a registered machine runs on that machine, in the folder the strip shows for it: a pick there is that machine\u2019s, and the submit names the machine and that folder as the machine\u2019s', () => {
+test('a chat of a registered machine runs on that machine, in the folder the strip shows for it: a pick there is that machine\u2019s, and the submit names the machine and that folder as the machine\u2019s; in a project of the machine that has a folder of its own the chat runs in that folder, the strip locked on it', () => {
   const {win, posted} = openPage();
   send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
   pickFolder(win, posted, '/work/other');
@@ -925,6 +945,39 @@ test('a chat of a registered machine runs on that machine, in the folder the str
     [sent.machine, sent.machineWorkDir, 'workDir' in sent],
     ['gpu-box', '/gpu/data', false],
   );
+  finishTask(win, tabId, 'c9', 'train');
+
+  // Another surface puts the chat in Training, a project of gpu-box
+  // that has a folder of its own: gpu-box's daemon starts the chat's
+  // tasks there whatever a submit names.  The strip is locked on that
+  // folder, which nobody selected on gpu-box, and the submit names it.
+  sendGpuProjects(win, '/gpu/train', 'g1');
+  assert.deepStrictEqual(stripShows(win), ['gpu-box', '/gpu/train']);
+  assert.deepStrictEqual(optionLabels(win), [
+    '/gpu/train',
+    '/gpu/data',
+    'Choose ...',
+  ]);
+  assert.ok(byId(win, 'chat-workdir').disabled);
+  assert.strictEqual(
+    stripButton(win, 'chat-workdir').title,
+    'This chat runs in the default working directory of its project: /gpu/train on gpu-box',
+  );
+  const more = submitPrompt(win, posted, 'more');
+  assert.strictEqual(more.machineWorkDir, '/gpu/train');
+  finishTask(win, tabId, 'c9', 'more');
+  // It is locked as well on a project's folder that is the one gpu-box
+  // is in: a pick would move gpu-box's folder, not the chat's.
+  sendGpuProjects(win, '/gpu/data', 'g1');
+  assert.deepStrictEqual(optionLabels(win), ['/gpu/data', 'Choose ...']);
+  assert.ok(byId(win, 'chat-workdir').disabled);
+  // In Eval, which has no folder, the chat runs in gpu-box's own again,
+  // which is the user's to change.
+  sendGpuProjects(win, '/gpu/train', 'g2');
+  assert.deepStrictEqual(stripShows(win), ['gpu-box', '/gpu/data']);
+  assert.ok(!byId(win, 'chat-workdir').disabled);
+  const last = submitPrompt(win, posted, 'eval');
+  assert.strictEqual(last.machineWorkDir, '/gpu/data');
 });
 
 test('a terminal opened from a chat starts in that chat\u2019s folder, and the paths of its transcript are looked up there', async () => {
@@ -943,14 +996,29 @@ test('a terminal opened from a chat starts in that chat\u2019s folder, and the p
   send(win, {type: 'tool_call', name: 'Read', path: 'src/b.py', tabId: one});
   click(win, byId(win, 'terminal-btn'));
   await settle();
+  // Then a chat of gpu-box, in a project there that has a folder.
+  win._testApi.createNewTab();
+  const three = win._testApi.getActiveTabId();
+  send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  send(win, {type: 'tabMachine', tabId: three, machine: 'gpu-box'});
+  send(win, {type: 'machineWorkDirs', machine: 'gpu-box', workDir: '/gpu/ws'});
+  sendGpuProjects(win, '/gpu/train', '');
+  pickProject(win, 'g1');
+  send(win, {type: 'tool_call', name: 'Read', path: 'src/c.py', tabId: three});
+  click(win, byId(win, 'terminal-btn'));
+  await settle();
 
   assert.deepStrictEqual(
     ofType(posted, 'terminalOpen').map(m => m.workDir),
-    ['/home/u', '/work/other'],
+    ['/home/u', '/work/other', '/gpu/train'],
   );
   assert.deepStrictEqual(
     ofType(posted, 'checkPaths').map(m => `${m.paths.join()} in ${m.workDir}`),
-    ['src/a.py in /home/u', 'src/b.py in /work/other'],
+    [
+      'src/a.py in /home/u',
+      'src/b.py in /work/other',
+      'src/c.py in /gpu/train',
+    ],
   );
 })
   .then(() => test(DROP_DOWN_CASE, dropDownCase))

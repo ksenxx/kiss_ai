@@ -403,6 +403,11 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("editTrick", required=("text", "newText"), guest=True, store=True),
     # The link that shows KISS Office to the sender (``kiss.server.office``).
     ApiCommand("officeOpen", guest=True),
+    # A .doc, .xls or .ppt file converted to what KISS Office opens
+    # (``kiss.server.office_convert``).
+    ApiCommand(
+        "officeConvert", required=("request", "name", "data"), handler="office_convert", guest=True,
+    ),
     # The link that shows KISS Connect to the sender, and the sender's connectors brought in
     # step with the accounts it has of the sender (``singularity.connect.hosted_client``).
     ApiCommand("connectOpen", guest=True, store=True),
@@ -683,10 +688,61 @@ def _request_origin(websocket: Any) -> str:
     return headers.get("Origin", "") if headers is not None else ""
 
 
-def _is_loopback_origin(origin: str) -> bool:
-    """Whether *origin* names a page served at ``localhost`` or a loopback address."""
-    host = urlsplit(origin).hostname or ""
-    return host == "localhost" or is_loopback_ip(host)
+def _is_loopback_origin(origin: str, port: int | None = None) -> bool:
+    """Whether *origin* is a plain ``http://`` origin of ``localhost`` or a loopback IP on *port*.
+
+    An origin is the tuple (scheme, host, port): a page served by another
+    local server on another port (``http://localhost:3000``) does not skip
+    the password, and neither does an ``https://`` page even on this port
+    (:meth:`ServerApi._is_loopback_browser`).  *port* is the local TCP port
+    of the connection; ``None`` skips the port check.
+    """
+    try:
+        parsed = urlsplit(origin)
+        origin_port = parsed.port
+    except ValueError:
+        return False
+    if origin_port is None:
+        origin_port = 80 if parsed.scheme == "http" else None
+    host = parsed.hostname or ""
+    return (
+        parsed.scheme == "http"
+        and (host == "localhost" or is_loopback_ip(host))
+        and (port is None or origin_port == port)
+    )
+
+
+def _is_daemon_origin(origin: str, port: int | None = None) -> bool:
+    """Whether *origin* is this daemon's own loopback web page (``http://`` or ``https://``).
+
+    The listener serves plain HTTP and TLS on the same loopback port, so
+    ``https://127.0.0.1:<port>`` is this daemon's own page just as
+    ``http://127.0.0.1:<port>`` is, while another port is another local
+    server.  Unlike :func:`_is_loopback_origin`, this never decides who
+    skips a configured password; it only tells this daemon's own pages
+    apart from foreign ones when no password is set.
+    """
+    try:
+        parsed = urlsplit(origin)
+        origin_port = parsed.port
+    except ValueError:
+        return False
+    if origin_port is None:
+        origin_port = {"http": 80, "https": 443}.get(parsed.scheme)
+    host = parsed.hostname or ""
+    return (
+        parsed.scheme in ("http", "https")
+        and (host == "localhost" or is_loopback_ip(host))
+        and (port is None or origin_port == port)
+    )
+
+
+def _local_port(websocket: Any) -> int | None:
+    """Return the local TCP port of *websocket*'s accepted socket, or ``None``."""
+    addr = getattr(websocket, "local_address", None)
+    if isinstance(addr, tuple) and len(addr) >= 2 and isinstance(addr[1], int):
+        return addr[1]
+    return None
 
 
 AuthKind = Literal["local", "loopback", "remote"]
@@ -1300,8 +1356,9 @@ class ServerApi:
             none of them names, and no branch of :meth:`_dispatch_now`,
             is answered in order with its sender's later commands.
         history_writes: The forwarded commands that write the
-            machine's history: every page refetches the merged history
-            after one.
+            machine's history or its projects: every page refetches
+            the merged history after one, and with it the projects of
+            the machines.
         own_actions: The forwarded commands that are a user's own
             action: answered in the background, never dropped.
         polls: The forwarded commands a page repeats: one that is on
@@ -1319,9 +1376,10 @@ class ServerApi:
     forwarders: Mapping[str, Callable[[str, dict[str, Any]], dict[str, Any] | None]] = (
         sidebar_panels.MACHINE_FORWARDERS
     )
-    history_writes: frozenset[str] = frozenset(
-        {*sidebar_panels.MACHINE_HISTORY_WRITES, "setTaskTags"},
-    )
+    history_writes: frozenset[str] = frozenset({
+        *sidebar_panels.MACHINE_HISTORY_WRITES, *sidebar_panels.MACHINE_PROJECT_WRITES,
+        "setTaskTags",
+    })
     own_actions: frozenset[str] = frozenset({
         "cronAction", "machineAction", "appAction",
         "startCodexLogin", "recordFileUsage", "recommendationClicked", "recommendationSeen",
@@ -1681,6 +1739,12 @@ class ServerApi:
         cmd.pop("userEpoch", None)
         cmd.pop("daemonsOwn", None)
         nobodys = bool(state.get("machineKey")) and "user" not in cmd
+        cmd["localClient"] = ctx.is_local
+        cmd["authKind"] = str(state.get("authKind") or "")
+        cmd["baseWorkDir"] = str(state.get("baseWorkDir") or "")
+        if state.get("authKind") == "loopback":
+            # A token-less loopback client never names a script file to execute.
+            cmd.pop("seaPath", None)
         if nobodys:
             cmd.pop("tabUser", None)
             if self.commands[cmd["type"]].daemon and not cmd.get("tabId"):
@@ -1688,12 +1752,21 @@ class ServerApi:
         forwarded = peer and "user" in cmd
         stamped = str_field(cmd, "user").strip().lower() if peer else ""
         cmd["isOwner"] = not nobodys and (not forwarded or self._names_owner(stamped, cmd))
+        owner_address = str(state.get("user", ""))
         if cmd["isOwner"] and _sent_by_nobody(cmd, ctx):
             cmd["user"] = ""
-        elif stamped:
+        elif stamped and (
+            not cmd["isOwner"]
+            or bool(state.get("machineKey"))
+            or stamped == owner_address
+            or stamped == users.owner_now()
+        ):
             cmd["user"] = stamped
         else:
-            cmd["user"] = state.get("user", "") if cmd["isOwner"] else ""
+            # Owner status without a matching owner address (e.g. a peer's
+            # arbitrary forwarded name when this daemon is signed in
+            # nowhere) keeps the connection's own user, never a forged name.
+            cmd["user"] = owner_address if cmd["isOwner"] else ""
         if not (cmd["isOwner"] and (ctx.is_local or peer)):
             cmd.pop("parentTaskId", None)
             cmd.pop("parentTabId", None)
@@ -1795,6 +1868,23 @@ class ServerApi:
         return any(
             cmd.get(need.field) not in (None, "") for need in self.commands[name].needs
         )
+
+    def _goes_to_machine(self, cmd: dict[str, Any]) -> bool:
+        """Whether *cmd* is answered by the registered machine it names, never by this daemon.
+
+        The folder such a command names (``workDir``) is a folder of
+        that machine.  Only a command that cannot come back to this
+        daemon counts: one of :attr:`forwarders` stamped ``machine``
+        (:meth:`_dispatch_in_turn` sends it there, or answers that no
+        machine has that name) and the ``terminalOpen`` of a shell
+        there (:meth:`RemoteViews.route`).  A task command follows its
+        tab's binding and may be this daemon's to run.
+
+        Args:
+            cmd: The validated, stamped command.
+        """
+        name = cmd["type"]
+        return bool(cmd.get("machine")) and (name in self.forwarders or name == "terminalOpen")
 
     def _access_refusal(self, cmd: dict[str, Any]) -> str:
         """Return why the sender of *cmd* may not do it to what it names; ``""`` when they may.
@@ -1902,6 +1992,28 @@ class ServerApi:
             # @-mention file scan at the whole disk.  The command is
             # then one that names no folder.
             cmd["workDir"] = ""
+        if (
+            not ctx.is_local
+            and ctx.conn_state.get("authKind") == "loopback"
+            and cmd.get("type") not in ("setWorkDir", "saveConfig")
+            and not self._goes_to_machine(cmd)
+            and isinstance(raw_wd, str)
+            and Path(raw_wd).is_absolute()
+        ):
+            # A token-less loopback client may only name folders inside the
+            # workspace it was admitted to (or its own tab's worktree).
+            # ``setWorkDir``/``saveConfig`` are refused by _work_dir_pick_allowed
+            # instead of silently re-rooting the global working directory.
+            # The folder of a command that a registered machine answers is
+            # that machine's: this daemon's workspace says nothing about it.
+            base = str(ctx.conn_state.get("baseWorkDir") or "")
+            if base:
+                roots = [Path(base).resolve()]
+                wt = self._backend._printer.worktree_dir_for_tab(str(cmd.get("tabId") or ""))
+                if wt:
+                    roots.append(Path(str(wt)).resolve())
+                if not any(Path(raw_wd).resolve().is_relative_to(r) for r in roots):
+                    cmd = {**cmd, "workDir": base}
         if self._dispatch_detached(cmd, tab_id, ctx):
             return
         await self._dispatch_now(cmd, ctx)
@@ -2678,7 +2790,8 @@ class ServerApi:
         (the upgrade request carried no forwarded client IP), AND the
         request's ``Origin`` header names a loopback host -- the page
         the browser loaded from ``http://127.0.0.1:<port>`` or
-        ``http://localhost:<port>``.  A visitor relayed by the local
+        ``http://localhost:<port>`` -- on this connection's own local
+        port (not another local server's port).  A visitor relayed by the local
         cloudflared tunnel also arrives from loopback, but with
         ``Cf-Connecting-Ip`` / ``X-Forwarded-For`` set; a program on
         this machine (another daemon's machine link, the Python
@@ -2693,7 +2806,7 @@ class ServerApi:
             True for a browser page served at a loopback address.
         """
         return self._is_direct_loopback(websocket) and _is_loopback_origin(
-            _request_origin(websocket),
+            _request_origin(websocket), _local_port(websocket),
         )
 
     def _is_foreign_page(self, websocket: Any) -> bool:
@@ -2705,13 +2818,18 @@ class ServerApi:
         by this machine's own browser therefore arrives as a direct
         loopback peer, and its origin (``null`` for a sandboxed frame
         or a file) is all that tells it from the web app opened here.
-        A program sends no ``Origin``.
+        A program sends no ``Origin``.  This daemon's own page is the
+        one at its own loopback port, over either ``http`` or ``https``
+        (:func:`_is_daemon_origin`); a page on another local port or a
+        non-loopback site is foreign.  Being non-foreign only avoids the
+        no-password refusal below -- skipping a configured password
+        still requires :meth:`_is_loopback_browser`.
 
         Args:
             websocket: The connection to classify.
         """
         origin = _request_origin(websocket)
-        return bool(origin) and not _is_loopback_origin(origin)
+        return bool(origin) and not _is_daemon_origin(origin, _local_port(websocket))
 
     async def _admit_loopback_browser(
         self, msg: Any, websocket: Any, token: str
@@ -3325,6 +3443,23 @@ class ServerApi:
 
         Args:
             cmd: The ``worktreeAction`` command.
+            ctx: The transport context of the current call (unused).
+        """
+        self._spawn_reply(self._forward_detached(cmd))
+
+    async def office_convert(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Convert a legacy office file for KISS Office in the background.
+
+        The backend's ``officeConvert`` handler has LibreOffice convert
+        the file and answers the sender with ``officeConverted``.  That
+        takes seconds for a common file and up to two minutes for a
+        huge one, and each connection's commands are dispatched one at a
+        time, so the command runs as a background task, as
+        :meth:`worktree_action` does: what the page sends next is not
+        held up behind the conversion.
+
+        Args:
+            cmd: The ``officeConvert`` command.
             ctx: The transport context of the current call (unused).
         """
         self._spawn_reply(self._forward_detached(cmd))
@@ -4736,6 +4871,19 @@ class ServerApi:
                 ``cols``, ``rows``, ``workDir``).
             ctx: The transport context of the current call.
         """
+        if ctx.conn_state.get("authKind") == "loopback" and not str_field(cmd, "machine"):
+            # A token-less loopback client holds no local privileges: no
+            # unsandboxed shell running as the daemon's OS user.
+            await self._backend._reply_direct(
+                ctx.endpoint,
+                {
+                    "type": "terminalError",
+                    "tab_id": str(cmd["tab_id"]),
+                    "text": "Local terminals require the local token or password.",
+                },
+                "terminalOpen",
+            )
+            return
         # Off the event loop: opening forks the shell (a fork of the
         # whole daemon process), during which nothing else would be
         # served — no fan-out to any connection, no other dispatch.

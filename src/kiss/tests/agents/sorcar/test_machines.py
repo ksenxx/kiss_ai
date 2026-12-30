@@ -203,6 +203,16 @@ def test_ssh_addresses_are_recognised_normalised_and_named() -> None:
     assert mach.is_ssh_address("ksen@10.0.0.5") and mach.is_ssh_address("ssh://box")
     assert not mach.is_ssh_address("https://box") and not mach.is_ssh_address("box:8787")
     assert mach.normalize_ssh("ksen@10.0.0.5") == "ksen@10.0.0.5"
+    for bad in (
+        "-oProxyCommand=touch /tmp/pwn", "ssh://-oProxyCommand=touch",
+        "-oProxyCommand=touch /tmp/pwn@127.0.0.1",
+        "ssh://-oProxyCommand=touch /tmp/pwn@127.0.0.1",
+        " -oProxyCommand=touch /tmp/pwn", "user@ -oProxyCommand=x",
+    ):
+        with pytest.raises(mach.MachineError):
+            mach.normalize_ssh(bad)
+        with pytest.raises(mach.MachineError):
+            mach.ssh_command(bad)
     assert mach.normalize_ssh(" ssh://ksen@box.example.org:2222/") == "ksen@box.example.org:2222"
     assert mach.normalize_ssh("ssh://box") == "box"
     assert mach.normalize_ssh("ksen@[::1]:22") == "ksen@[::1]:22"
@@ -223,6 +233,9 @@ def test_ssh_addresses_are_recognised_normalised_and_named() -> None:
     assert cmd.index("-N") < cmd.index("ksen@box")
     assert mach.ssh_command("box")[-1] == "box" and "-p" not in mach.ssh_command("box")
     assert mach.ssh_command("ksen@[::1]:22")[-1] == "ksen@::1"
+    for bad_cmd in ("root@::1", "box:notaport", "box:99999", "box/subpath"):
+        with pytest.raises(mach.MachineError, match="not an SSH address"):
+            mach.ssh_command(bad_cmd)
     assert mach.Machine("b", ssh="ksen@box").address() == "ssh ksen@box"
     assert mach.Machine("b", "https://h:1").address() == "https://h:1"
     assert mach.ssh_host("ksen@127.0.0.1:2222") == "127.0.0.1"

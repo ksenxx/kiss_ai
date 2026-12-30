@@ -1613,14 +1613,16 @@ def test_cli_in_process_covers_every_subcommand(
     code, out = cli("write-page", str(repo), "faq", "--file", str(body))
     assert code == 1 and out.startswith(f"{not_run}'utf-8' codec can't decode byte 0xff")
     code, out = cli("write-page", str(repo), "faq", "--file", f"{body}\0")
-    assert (code, out) == (1, f"{not_run}embedded null byte\n")
-    gone = tmp_path / "gone"
-    gone.mkdir()
-    monkeypatch.chdir(gone)
-    gone.rmdir()
-    code, out = cli("status", "a-relative-path")
-    monkeypatch.chdir(tmp_path)
-    assert code == 1 and out.startswith("Error: knowledge_status was not run: [Errno 2] ")
+    # Python calls it a byte or, on Windows, a character.
+    assert code == 1 and out.startswith(f"{not_run}embedded null ")
+    if not IS_WINDOWS:  # the directory a process is in can be deleted
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+        code, out = cli("status", "a-relative-path")
+        monkeypatch.chdir(tmp_path)
+        assert code == 1 and out.startswith("Error: knowledge_status was not run: [Errno 2] ")
     if not IS_WINDOWS:  # a link to a directory needs no privilege
         # A relative path is taken as it is written: ``..`` after a link is the directory
         # above what the link names, not the one the link is in, which was answered for.
@@ -3126,7 +3128,8 @@ def test_tools_answer_a_database_error_with_an_error(repo: Path, tmp_path: Path)
         partial(sea.knowledge_read_file, spec, "\udcff.py"),
         partial(sea.knowledge_symbol, spec, "\udcff"),
         partial(sea.knowledge_sql, spec, "SELECT '\udcff'"),
-        partial(sea.knowledge_export, spec, str(tmp_path / "out\ud800")),
+        # Windows takes half a pair in a file name.
+        *([] if IS_WINDOWS else [partial(sea.knowledge_export, spec, str(tmp_path / "out\ud800"))]),
         partial(sea.write_knowledge_page, spec, "overview", "x", title="\udcff"),
         partial(sea.delete_knowledge_page, spec, "\udcff"),
     ):
@@ -3244,7 +3247,7 @@ def test_tools_answer_a_file_system_error_of_the_store_with_an_error(
     finally:
         lock.rmdir()
     assert refused.startswith(f"Error: the nightly job of {spec!r} could not be scheduled: ")
-    assert str(lock) in refused
+    assert repr(str(lock)) in refused
     assert not [job for job in load_jobs() if job["name"] == sea.JOB_NAME_PREFIX + "ledger"]
 
 
@@ -3487,10 +3490,13 @@ def _make_folder(root: Path, name: str = "shop") -> Path:
     folder = root / name
     (folder / "data").mkdir(parents=True)
     (folder / "docs").mkdir()
-    (folder / "shop.py").write_text(SHOP_PY)
-    (folder / "data" / "sales.csv").write_text("region,amount\nnorth,10.5\nsouth,4\nnorth,2\n")
-    (folder / "docs" / "guide.md").write_text("# Shop guide\n\n## Totals\nRun `total(rows)`.\n")
-    (folder / "todo.txt").write_text("restock\n")
+    for name, text in (
+        ("shop.py", SHOP_PY),
+        ("data/sales.csv", "region,amount\nnorth,10.5\nsouth,4\nnorth,2\n"),
+        ("docs/guide.md", "# Shop guide\n\n## Totals\nRun `total(rows)`.\n"),
+        ("todo.txt", "restock\n"),
+    ):
+        (folder / name).write_text(text, newline="\n")  # of the same size on Windows
     return folder
 
 

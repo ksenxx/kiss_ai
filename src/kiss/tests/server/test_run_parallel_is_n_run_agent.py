@@ -26,6 +26,7 @@ from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     IsolatedKissHome,
     StandInModelServer,
+    asks_for,
     finish_response,
     request_text,
     tool_call_response,
@@ -54,9 +55,8 @@ def test_children_are_sub_tasks_sharing_the_budget_and_results_keep_task_order(
     children: list[str] = []
 
     def responder(request: dict[str, Any]) -> dict[str, Any]:
-        text = request_text(request)
         for marker in ("KID-1", "KID-2", "KID-3"):
-            if text.rstrip().endswith(f"{marker} say done"):
+            if asks_for(request, f"{marker} say done"):
                 children.append(marker)
                 return finish_response(f"done-{marker}")
         parent_requests.append(request)
@@ -107,9 +107,8 @@ def test_timeout_returns_job_notices_without_stopping_the_children(
     finished: list[str] = []
 
     def responder(request: dict[str, Any]) -> dict[str, Any]:
-        text = request_text(request)
         for marker in ("KID-1", "KID-2"):
-            if text.rstrip().endswith(f"{marker} wait"):
+            if asks_for(request, f"{marker} wait"):
                 # The child blocks past the parent's one-second wait and
                 # finishes only once the parent has seen the job notices.
                 assert release.wait(timeout=120)

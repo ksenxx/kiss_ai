@@ -6983,11 +6983,12 @@ async function main() {
     eq(jobNames(win), ['GPU job']);
   });
 
-  await test('Machines: a file tab shown in place of its chat has no machine of its own', () => {
-    // The stacked layout, where a content tab replaces the chat (and
-    // its hidden header).  The drop-down reads this machine while the
-    // file is shown; once its chat is closed elsewhere, the file's Task
-    // Info describes where a new chat would run: the global pick.
+  await test('Machines: a file tab shown in place of its chat has no machine of its own: the header stays on its chat\u2019s', () => {
+    // The stacked layout, where a content tab replaces the chat under
+    // the header, which stays.  The drop-down goes on reading the
+    // machine of the chat behind the file, as the file's Task Info
+    // does; once that chat is closed elsewhere, both describe where a
+    // new chat would run: the global pick.
     const {win} = pageShowingThisMachine({desktop: false});
     const home = win._testApi.getActiveTabId();
     // The chat is still new: the pick keeps it, on gpu-box.
@@ -7008,7 +7009,7 @@ async function main() {
     const file = win._testApi.openTabs().find(t => t.isContentTab);
     win._testApi.switchToTab(file.id);
     send(win, {type: 'machines', machines: MACHINES, checkedAt: 2});
-    assert.strictEqual(el(win, 'chat-machine').value, '');
+    assert.strictEqual(el(win, 'chat-machine').value, 'gpu-box');
     assert.strictEqual(el(win, 'meta-machine').textContent, 'gpu-box');
     send(win, {type: 'tabs_state', tabs: []});
     assert.strictEqual(win._testApi.getActiveTabId(), file.id);
@@ -7019,7 +7020,7 @@ async function main() {
     });
     // The new global pick, by its label.
     assert.strictEqual(el(win, 'meta-machine').textContent, 'office-pc');
-    assert.strictEqual(el(win, 'chat-machine').value, '');
+    assert.strictEqual(el(win, 'chat-machine').value, 'office');
   });
 
   // ---- The machine drop-down lists this daemon's registry, whatever machine is picked ----

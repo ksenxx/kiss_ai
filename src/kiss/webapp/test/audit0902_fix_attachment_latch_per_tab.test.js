@@ -56,7 +56,12 @@ const {
   sendTabsState,
   openRunningTask,
 } = require('./simplify2_harness');
-const {pick, answerWorkDirCheck} = require('./workdir_helpers');
+const {
+  pick,
+  answerWorkDirCheck,
+  project,
+  pickProject,
+} = require('./workdir_helpers');
 const {MACHINES} = require('./settings_helpers');
 
 const NOW = Date.now() / 1000;
@@ -456,6 +461,43 @@ async function defaultFolderMovedWhileThePhotoIsRead() {
 }
 
 /**
+ * A chat of gpu-box in a project there that has a folder of its own
+ * runs in that folder, whatever gpu-box's own is: the send that waits
+ * for its PNG goes out though gpu-box's folder moved meanwhile (the
+ * pick of another surface), and names the project's folder.
+ */
+async function projectChatOfAMachineKeepsItsFolder() {
+  const {win, posted} = pageInWorkOne();
+  send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  pickMachine(win, 'gpu-box');
+  const dirs = {
+    type: 'machineWorkDirs',
+    machine: 'gpu-box',
+    workDir: '/gpu/ws',
+  };
+  send(win, dirs);
+  send(win, {
+    type: 'projects',
+    machine: 'gpu-box',
+    forwarded: true,
+    projects: [
+      project('g1', 'Training', {default_work_dir: '/gpu/train'}, NOW),
+    ],
+    chatProjects: {},
+  });
+  pickProject(win, 'g1');
+  const read = pastePng(win);
+  typeAndEnter(win, 'train it');
+  send(win, {...dirs, workDir: '/gpu/data'});
+  await settle(read);
+  assert.deepStrictEqual(
+    submits(posted).map(m => [m.prompt, m.machineWorkDir]),
+    [['train it', '/gpu/train']],
+  );
+  win.close();
+}
+
+/**
  * Second review (W6-RR1, W6-RR2): the send that waits for its photo
  * keeps the route of its Enter.  A folder picked on another machine
  * since, or the late listing of a folder picked there before, is not
@@ -691,6 +733,7 @@ async function main() {
   await machineFolderWaitsWithThePhotos();
   await machinePickedWhileThePhotoIsRead();
   await defaultFolderMovedWhileThePhotoIsRead();
+  await projectChatOfAMachineKeepsItsFolder();
   await waitingSendKeepsItsRoute();
   console.log(
     'audit0902_fix_attachment_latch_per_tab: all tests passed',

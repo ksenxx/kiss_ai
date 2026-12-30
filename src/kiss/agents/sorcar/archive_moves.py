@@ -499,10 +499,14 @@ def delete_unit_rows(conn: sqlite3.Connection, table: Table, live: bool) -> int:
 
 
 _ARCHIVED_ONLY = (
-    "(SELECT id FROM temp.unit_tasks WHERE id IN (SELECT id FROM old.task_history) "
-    "AND id NOT IN (SELECT id FROM main.task_history))"
+    "(SELECT u.id FROM temp.unit_tasks u WHERE u.id IN (SELECT id FROM old.task_history) "
+    "AND NOT EXISTS (SELECT 1 FROM main.task_history m WHERE m.id = u.id))"
 )
-"""The tasks of the unit whose row is in the archive and not in the live history file."""
+"""The tasks of the unit whose row is in the archive and not in the live history file.
+
+``NOT EXISTS`` and not ``NOT IN``: a history file can hold a row whose
+id is NULL, and ``NOT IN`` a list with a NULL is true of no id at all.
+"""
 
 
 def purge_live_events(conn: sqlite3.Connection, limit: int) -> int:
@@ -682,15 +686,19 @@ def empty_live_logs(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA busy_timeout = {int(BUSY_TIMEOUT_S * 1000)}")
 
 
+_NO_ROW_SQL = (
+    "NOT EXISTS (SELECT 1 FROM old.task_history o WHERE o.id = task_id) "
+    "AND NOT EXISTS (SELECT 1 FROM main.task_history m WHERE m.id = task_id)"
+)
+"""That the task ``task_id`` has a row in neither history file (see :data:`_ARCHIVED_ONLY`)."""
+
 _OWNERLESS_SQL = (
     # Each task that has events in the archive, one index seek per task.
     "WITH RECURSIVE seen(task_id) AS ("
     f"SELECT min(task_id) FROM {EVENTS.old()} UNION ALL "
     f"SELECT (SELECT min(task_id) FROM {EVENTS.old()} WHERE task_id > seen.task_id) "
     "FROM seen WHERE seen.task_id IS NOT NULL) "
-    "SELECT task_id FROM seen WHERE task_id IS NOT NULL "
-    "AND task_id NOT IN (SELECT id FROM old.task_history) "
-    "AND task_id NOT IN (SELECT id FROM main.task_history)"
+    f"SELECT task_id FROM seen WHERE task_id IS NOT NULL AND {_NO_ROW_SQL}"
 )
 
 
@@ -707,8 +715,5 @@ def drop_ownerless_archived_events(conn: sqlite3.Connection) -> int:
     tasks = [str(row[0]) for row in conn.execute(_OWNERLESS_SQL).fetchall()]
     for task in tasks:
         conn.execute(f"DELETE FROM {EVENTS.old()} WHERE task_id = ?", (task,))
-    conn.execute(
-        f"DELETE FROM {STUBS.old()} WHERE task_id NOT IN (SELECT id FROM old.task_history) "
-        "AND task_id NOT IN (SELECT id FROM main.task_history)"
-    )
+    conn.execute(f"DELETE FROM {STUBS.old()} WHERE {_NO_ROW_SQL}")
     return len(tasks)

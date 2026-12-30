@@ -77,6 +77,14 @@ and sign-ins), so the **same plain-language prompts work everywhere**:
    identified as a language other than English: its transcript may leave the
    name out or spell it in that language's script ("हे सरकार"), which the check
    does not read, so it runs as written on the word of the two recognizers.
+   When no `voice_languages` are listed (the default), a wake the first
+   transcript confirms (with words after it) is also dropped if a concurrent
+   second transcript requested without telling the model to expect a wake word
+   is available when the first transcript confirms the wake or arrives within
+   the next 3 s as English words that do not begin with the wake phrase
+   (catching transcripts where the model added a wake word nobody said;
+   if the second transcript fails, times out, or returns another language or no
+   words, the first transcript stands).
    Every task spoken after the wake word runs in one dedicated voice chat, whichever
    chat is on screen (its id is `voice_chat_id` in `~/.kiss/config.json`, drawn on
    first use and shared by every surface of the daemon). Words spoken while that
@@ -1072,13 +1080,22 @@ you are asking about (`{task_id}`, filled in by the daemon from the run's parent
 id, which for a side-channel run is the task asked about) and telling the agent to call
 `task_context` on it. The answering session has exactly two tools: `task_context(task_id)`
 and `finish`. `task_context` (over `kiss.agents.sorcar.task_digest.context`) returns the
-whole context in one call: the task's status, model, spend and the sub-agents it
-dispatched, the newest 8k characters of the task's progress log (`<scratch dir>/PROGRESS.md`,
+whole context in one call: the task's status, model, spend, the sub-agents it
+dispatched (running rows omit `steps`/`cost`, which are recorded only at finish), what
+running sub-agents and their nested running sub-agents are doing (up to 16 selected
+breadth-first and printed with each worker's children indented under it, targeting
+14,000 characters shared across them and capped at 1,600 characters each, keeping the
+newest action even past that target with headings and indentation extra: elapsed time,
+latest own-task `steps`/`cost` from step-counter `usage_info` events, last event age
+and kind, task text, latest round plan, newest `SUMMARY`, and up to 5 newest actions), the newest
+8k characters of the task's progress log (`<scratch dir>/PROGRESS.md`,
 rebuilt from its persisted `Write` and `Edit` calls to a `PROGRESS.md` or `PROGRESS_LOG.md`
 file, and from the here-document copies into one that the exit status of a `Bash` call
 proves were made, rather than read from disk, newest write wins), and its digested
-transcript entries oldest first, the whole text capped at 60k characters by dropping the
-oldest entries (the newest entry is always kept). The class's `system_prompt()` swaps the system prompt for the compact SYSTEM_LITE prompt (the
+transcript entries oldest first, targeting 60,000 characters by dropping the oldest
+transcript entries (the full header, including the sub-agent activity section and
+progress log, and the newest transcript entry are always kept even when they exceed that
+target). The class's `system_prompt()` swaps the system prompt for the compact SYSTEM_LITE prompt (the
 bundled `seas/ask/_ask_system_lite.md`, a copy of the ablation prompt with the brand
 identity as a `{{IDENTITY}}` placeholder) followed by a no-internet, answer-quickly
 directive and a playbook asking for two or three plain sentences drawn only from the
@@ -1104,8 +1121,10 @@ same model where there is one (`run_speed`: the Anthropic API's fast mode, and
 OpenRouter's fast tier for Claude models) and for no prompt cache of the session's own
 (`enable_cache: False`). The answer says what the task has done and ends with the time
 left, a range and a most likely value that the SEA corrects with how earlier finished tasks'
-estimates turned out (`EtaSea.corrected` filters the calibration history with
-`own=access.caller_rows_sql()`, fits an age-weighted regression across finished tasks, and
+estimates turned out (`EtaSea.corrected` awaits a shared single-thread history read
+(requested in `llm_call_hook` before the model call when the prompt named a target so it
+can run while the model answers, or started on demand in `corrected` otherwise) via
+`eta_observations.reading(access.caller_rows_sql())`, passes shallow `dict` copies to `EtaSea.calibrate`, fits an age-weighted regression across finished tasks, and
 then favors similar tasks of the same SEA alongside a machine-neutral `KIND_WEIGHT`
 background; in that same-SEA similarity term, other machines count at `0.1`
 (`OTHER_MACHINE`, counting older records without a machine as the local machine) for the

@@ -142,6 +142,7 @@
     'terminalClose',
     'officeOpen',
     'officeAi',
+    'officeConvert',
     'connectOpen',
     'connectSync',
     'googleSync',

@@ -47,9 +47,18 @@
   types in meanwhile: the list of addresses that is open under a
   description glides down with it, and a tap in the description puts
   the caret there.
+* With a registered machine in the top strip, New project makes the
+  project on that machine: its panel names the machine and shows that
+  machine's settings as the defaults, and that machine's daemon stores
+  it.  The Chats list names the machine under the project's name, and
+  a chat of that machine is dragged into the project and out of it.
+  Once the project has a folder of its own, the strip of a chat in it
+  is locked on that folder.
 
 Real ``RemoteAccessServer`` + headless Chromium; the projects are stored
-by the daemon.  ``test/projectsPage.test.js`` covers the page's logic.
+by the daemon, those of the registered machine by a second daemon
+(:mod:`kiss.tests.remote_daemon`).  ``test/projectsPage.test.js`` and
+``test/projectsPageMachine.test.js`` cover the page's logic.
 """
 
 from __future__ import annotations
@@ -62,21 +71,28 @@ import time
 
 import pytest
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import expect
 
 from kiss.agents.sorcar import local_endpoint
+from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar.persistence import _delete_project
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.server.commands import _PROJECTS_PUBLISH_LOCK, _CommandsMixin
 from kiss.tests.conftest import (
     goto_retrying_network_change,
     mark_version_seen,
+    pick_in_strip,
     reload_retrying_network_change,
 )
+from kiss.tests.remote_daemon import forget_machines, start_remote_daemon
 from kiss.tests.server.test_explorer_scm_commands import (
     _request,
     harness,  # noqa: F401  (module fixture used by param name)
+    inside_dir,  # noqa: F401  (fixture used by param name)
+    sign_in_as_owner,
 )
 from kiss.tests.webapp.test_chat_presence import BEFORE_START_JS
+from kiss.tests.webapp.test_history_chat_move import _drag
 from kiss.tests.webapp.test_phone_machine_dropdown import _IPHONE_UA
 from kiss.tests.webapp.test_workspace_sections import (
     browser,  # noqa: F401  (module fixture used by param name)
@@ -237,7 +253,7 @@ def _watch_socket(answers, socket):
     socket.on("framereceived", functools.partial(_note_projects_answer, answers))
 
 
-def _open_page(browser, harness, **context_options):  # noqa: F811
+def _open_page(browser, harness, owner: bool = False, /, **context_options):  # noqa: F811
     """A page of the daemon that has the answers to what it asks on its own; ``(context, page)``.
 
     A page that connects sends ``ready`` and then ``getProjects``, and is on
@@ -246,11 +262,14 @@ def _open_page(browser, harness, **context_options):  # noqa: F811
     ahead of the page's own traffic: ``getProjects`` takes the lock a project
     is stored under, so with a test holding that lock to keep a create on its
     way it would wait for the lock, and the page's ``saveProject`` behind it
-    would not reach the daemon.
+    would not reach the daemon.  An *owner*'s page may leave the daemon's
+    folder.
     """
     context = browser.new_context(ignore_https_errors=True, **context_options)
     try:
         mark_version_seen(context)
+        if owner:
+            sign_in_as_owner(context, harness)
         page = context.new_page()
         answers: list[dict] = []
         page.on("websocket", functools.partial(_watch_socket, answers))
@@ -437,10 +456,10 @@ async def _drop_page_sockets(harness):  # noqa: F811
 
 
 def test_new_project_saved_or_cancelled_closes_tab_and_content_window(
-    browser, harness,  # noqa: F811
+    browser, harness, inside_dir,  # noqa: F811
 ):
     """Cancel and Save of a new project both leave the chat alone on screen."""
-    context, page = _open_page(browser, harness, viewport={"width": 1400, "height": 900})
+    context, page = _open_page(browser, harness, True, viewport={"width": 1400, "height": 900})
     try:
         assert page.evaluate("() => document.body.classList.contains('remote-desktop')")
         before = page.evaluate(_HEADER_PROJECTS_JS)["options"]
@@ -464,7 +483,7 @@ def test_new_project_saved_or_cancelled_closes_tab_and_content_window(
         # is the one of the button under the text box, which opens it again.
         _open_projects(page)
         page.click(".projects-new-btn")
-        _pick_folder(page, f"{_NEW} .project-workdir", str(harness.plain_dir))
+        _pick_folder(page, f"{_NEW} .project-workdir", str(inside_dir / "plain"))
         model = f"{_NEW} .project-model"
         _open_list(page, model)
         picked = page.locator("#model-list .model-item .model-item-name").last.inner_text()
@@ -698,10 +717,10 @@ def test_a_setting_left_alone_is_not_stored_when_another_connection_changed_it(
 
 
 def test_a_project_given_the_folder_of_the_settings_sheet_stores_none(
-    browser, harness,  # noqa: F811
+    browser, harness, inside_dir,  # noqa: F811
 ):
     """A project's folder is stored while it is another than the Settings sheet's default."""
-    context, page = _open_page(browser, harness, viewport={"width": 1400, "height": 900})
+    context, page = _open_page(browser, harness, True, viewport={"width": 1400, "height": 900})
     try:
         _save_new_project(page, "Own folder")
         _open_projects(page)
@@ -715,7 +734,7 @@ def test_a_project_given_the_folder_of_the_settings_sheet_stores_none(
         assert _shown(page, folder) == default
         assert "same as" not in page.inner_text(".projects-tab-view").lower()
 
-        own = str(harness.plain_dir)
+        own = str(inside_dir / "plain")
         _pick_folder(page, folder, own)
         page.click(f"{panel} .project-save")
         _wait_for_stored_settings(harness, "Own folder", {"default_work_dir": own})
@@ -1341,5 +1360,158 @@ def test_a_refused_save_takes_the_list_of_addresses_along_with_its_description(
             "(el.getBoundingClientRect())",
         )
         assert (left[:3], len(left), last_line) == ([], 0, True), len(frames)
+    finally:
+        context.close()
+
+
+# What a project's panel says of its machine: the machine it is of, the line that names it
+# (drawn, over the project's name) and the budget it shows.
+_PANEL_MACHINE_JS = """(panel) => {
+  const line = panel.querySelector('.project-machine');
+  const drawn = line.getBoundingClientRect();
+  return {
+    machine: panel.dataset.machine,
+    line: line.textContent,
+    overTheName: drawn.height > 0
+      && drawn.bottom <= panel.querySelector('.project-name').getBoundingClientRect().top,
+    budget: panel.querySelector('.project-max-budget').value,
+  };
+}"""
+# How the Chats list names the machine of a project's panel: the line's text, where it lies
+# against the project's name and inside the panel's header, whether it is drawn as the line
+# under a chat's title is, and what the panel's menu ends with.
+_LISTED_MACHINE_JS = """(panel) => {
+  const header = panel.querySelector(':scope > .history-project-header');
+  const box = el => el.getBoundingClientRect();
+  const look = el => getComputedStyle(el).fontSize + ' ' + getComputedStyle(el).color;
+  const line = header.querySelector('.history-project-machine');
+  const title = header.querySelector('.history-project-title');
+  const chatLine = document.querySelector('#history-list .history-chat-header > .sidebar-item-sub');
+  return {
+    text: line.textContent,
+    under: box(line).top - box(title).bottom,
+    left: box(line).left - box(title).left,
+    inside: box(line).height > 0 && box(line).bottom <= box(header).bottom + 0.5,
+    asUnderAChat: look(line) === look(chatLine),
+    menuEnds: header.querySelector('.sidebar-item-actions').lastElementChild.textContent,
+  };
+}"""
+
+
+# Whether the strip's folder drop-down is locked (disabled) on the folder given.
+_STRIP_LOCKED_ON_JS = """(folder) => {
+  const select = document.getElementById('chat-workdir');
+  return select.disabled && select.value === folder;
+}"""
+
+
+@pytest.fixture
+def box(harness, tmp_path):  # noqa: F811
+    """A second daemon registered here as machine ``box``; yields its default folder.
+
+    Its settings are its own (that folder, a budget of 7), and it has one chat.
+    """
+    folder = tmp_path / "box-work"
+    folder.mkdir()
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(forget_machines)
+        daemon = start_remote_daemon(
+            tmp_path / "box-home", password="pw-box",
+            seed=[{"chat_id": "box-chat-1", "task": "Box task one", "result": "done"}],
+            config={"work_dir": str(folder), "max_budget": 7},
+        )
+        cleanup.callback(daemon.stop)
+        forget_machines()
+        mach.add_and_introduce("box", daemon.url, "pw-box")
+        yield str(folder)
+
+
+def _box_projects(harness):  # noqa: F811
+    """What box's daemon stores, asked through this daemon: its projects and their chats."""
+    reply = _request(harness, {"type": "getProjects", "machine": "box"}, "projects")
+    assert reply.get("machine") == "box" and "error" not in reply, reply
+    return reply
+
+
+def _wait_for_box_chats(harness, chats):  # noqa: F811
+    """Block until box's daemon has exactly *chats* (chat id to project id) in its projects."""
+    deadline = time.monotonic() + 30
+    while True:
+        stored = _box_projects(harness)["chatProjects"]
+        if stored == chats:
+            return
+        assert time.monotonic() < deadline, f"box stores {stored}, not {chats}"
+        time.sleep(0.1)
+
+
+def test_a_project_is_made_on_the_machine_the_strip_shows_and_takes_that_machines_chats(
+    browser, harness, box, tmp_path,  # noqa: F811
+):
+    """New project, with a registered machine in the top strip, makes the project there.
+
+    Its panel names the machine and shows that machine's settings as the
+    defaults; that machine's daemon stores the project and this one does
+    not.  The Chats list names the machine under the project's name, set as
+    the line under a chat's title, and a chat of that machine is dragged
+    into the project and out of it, which that machine stores.  Once the
+    project has a folder of its own, the strip of a chat in it is locked
+    on that folder.
+    """
+    context, page = _open_page(browser, harness, viewport={"width": 1400, "height": 900})
+    try:
+        errors: list[object] = []
+        page.on("pageerror", functools.partial(errors.append))
+        pick_in_strip(page, "chat-machine", "box")
+        _open_projects(page)
+        page.click(".projects-new-btn")
+        # box's settings come with its answer: its default folder and its budget.
+        page.wait_for_function(
+            f"folder => document.querySelector('{_NEW} .project-workdir').dataset.value === folder",
+            arg=box,
+        )
+        assert page.eval_on_selector(_NEW, _PANEL_MACHINE_JS) == {
+            "machine": "box", "line": "box", "overTheName": True, "budget": "7",
+        }
+        page.fill(f"{_NEW} .project-name", "On box")
+        page.click(f"{_NEW} .project-save")
+        page.wait_for_function(_NO_CONTENT_TAB_JS)
+        page.wait_for_function(_BLEND_OVER_JS)
+
+        # box stores the project, with no setting of its own: its defaults stay box's.
+        (stored,) = _box_projects(harness)["projects"]
+        assert stored["name"] == "On box"
+        assert not {"max_budget", "default_work_dir", "default_model"} & stored["settings"].keys()
+        assert "On box" not in [project["name"] for project in _stored_projects(harness)]
+
+        # The Chats list: the machine under the project's name, as under a chat's title.
+        panel = page.locator(f'#history-list .history-project[data-project-id="{stored["id"]}"]')
+        expect(panel).to_have_attribute("data-machine", "box")
+        listed = panel.evaluate(_LISTED_MACHINE_JS)
+        assert 0 <= listed.pop("under") <= 4, "the line lies right under the name"
+        assert abs(listed.pop("left")) <= 1, "from the name's left edge"
+        assert listed == {"text": "box", "inside": True, "asUnderAChat": True, "menuEnds": "box"}
+
+        # The chat of box into the project, and out of it by the bar under the list.
+        chat = page.locator(
+            '#history-list .history-chat-group[data-chat-id="box-chat-1"] > .history-chat-header'
+        )
+        _drag(page, chat, panel.locator(":scope > .history-project-header"), panel)
+        _wait_for_box_chats(harness, {"box-chat-1": stored["id"]})
+        panel.locator(".history-project-collapse").click()
+        bar = page.locator(".history-drop-bar")
+        _drag(page, chat, bar, bar)
+        _wait_for_box_chats(harness, {})
+        expect(panel.locator(".history-chat-group")).to_have_count(0)
+
+        # Another connection gives the project a folder of its own: the chat on screen,
+        # put in the project, runs there, and the strip's folder is locked on it.
+        train = tmp_path / "box-train"
+        train.mkdir()
+        project = {**stored, "settings": {"default_work_dir": str(train)}}
+        change = {"project": project, "changed": ["settings.default_work_dir"]}
+        _request(harness, {"type": "saveProject", "machine": "box", **change}, "projectSaved")
+        pick_in_strip(page, "chat-project", stored["id"])
+        page.wait_for_function(_STRIP_LOCKED_ON_JS, arg=str(train))
+        assert not errors, errors
     finally:
         context.close()

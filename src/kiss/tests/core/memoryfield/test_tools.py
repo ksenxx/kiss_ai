@@ -562,6 +562,11 @@ def test_pull_does_not_show_a_page_rewritten_since_it_was_indexed(tmp_path: Path
     assert tools.memory_read("cooking/spices").endswith("\nbananas\n")
     assert pulled.startswith("### paella.md  (score ") and pulled.count("### ") == 1
     assert "bananas" not in pulled
+    # A pull whose every hit was rewritten shows nothing.
+    tools.memory_write("cooking/spices", "- saffron threads are expensive", title="Spices")
+    hook = RewritesPageOnceFound(MemoryDir(tmp_path / "cooking"), "cooking/spices", "pears")
+    with profiled(hook):
+        assert tools.memory_pull("saffron threads", memory="cooking") == "No matches."
 
 
 @live_api

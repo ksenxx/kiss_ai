@@ -53,7 +53,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import IsolatedAsyncioTestCase
 from urllib.parse import urlsplit
 
@@ -1168,7 +1168,7 @@ def test_a_two_daemons_test_is_not_met_by_a_daemons_look_at_its_tasks(
             ]
             self.assertEqual(len(opened), 1, f"the tabs under the caller's: {opened}")
             self.assertEqual(_DelegatingModel.calls, 3, "an answer went to no task of the test")
-            self.assertIn("--no-updates", self.remote.process.args)
+            self.assertIn("--no-updates", cast(list[str], self.remote.process.args))
 
     monkeypatch.setattr(web_server, "_TASK_ETA_SWEEP_S", 0.05)
     result = unittest.TestResult()

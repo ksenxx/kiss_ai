@@ -4862,8 +4862,7 @@ def _long_context_uplift(
     $60/$270; gpt-5.4-mini/nano have no long-context tier) and https://ai.google.dev/gemini-api/docs/pricing
     (gemini-3.1-pro-preview $2/$12/$0.20 -> $4/$18/$0.40 over 200K
     prompt tokens; OpenRouter publishes the same ``min_prompt_tokens:
-    200000`` override, and the one of its ``gemini-2.5-pro-preview``,
-    which those entries carry as ``prompt_tiers``.  Google's own
+    200000`` override, which its entries carry as ``prompt_tiers``.  Google's
     ``gemini-2.5-pro`` has had no such tier since 2026-12-01: its
     requests are served and billed as gemini-3.8-flash, flat at
     $0.75/$3.75).  Gemini 4

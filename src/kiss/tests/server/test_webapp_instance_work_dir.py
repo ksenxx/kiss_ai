@@ -233,10 +233,16 @@ class TestWebappInstanceWorkDirOverWss(IsolatedAsyncioTestCase):
                 pass
 
     async def _connect_instance(self) -> ClientConnection:
-        """Open + authenticate one WSS connection (one webapp instance)."""
+        """Open + authenticate one WSS connection (one webapp instance).
+
+        Instances use the local token: switching the daemon-wide directory to
+        any folder is reserved to local clients, whereas token-less loopback
+        sessions are confined to their admitted workspace.
+        """
         ws = await connect(self.url, ssl=self.ctx)
         self._sockets.append(ws)
-        await ws.send(json.dumps({"type": "auth", "password": ""}))
+        token = json.loads(Path(self.server._local_endpoint_file).read_text())["token"]
+        await ws.send(json.dumps({"type": "auth", "token": token}))
         resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
         self.assertEqual(resp["type"], "auth_ok")
         return ws

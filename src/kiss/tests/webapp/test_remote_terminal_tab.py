@@ -2,9 +2,6 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-# ruff: noqa: F811  (the `harness` module fixture is imported from
-#   kiss.tests.server.test_explorer_scm_commands and is intentionally
-#   shadowed by test parameters of the same name)
 """E2E: the remote webapp's terminal tab, in a real browser.
 
 The Apps tab of the task-info panel has a "Terminal" tile (remote
@@ -18,7 +15,9 @@ same shell, and a theme switch recolours the terminal.
 
 Driven against the production ``RemoteAccessServer`` + daemon of
 ``ExplorerHarness`` with headless Chromium; xterm.js is downloaded from
-jsDelivr as in production.  The shell is the dotfile-free bash of
+jsDelivr as in production.  The daemon has a remote password and the
+pages sign in with it: a page the daemon admits with no credential is
+refused a shell (``ServerApi.terminal_open``).  The shell is the dotfile-free bash of
 ``tests/server/test_terminal_tab_service.py`` (``hermetic_shell``), so
 the ``pwd`` and ``$``-prompt assertions do not depend on the
 developer's own shell and rc files.
@@ -27,20 +26,20 @@ developer's own shell and rc files.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sys
 import threading
 import time
+from collections.abc import Iterator
 
 import pytest
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
+from kiss.core.user_config import save_config
 from kiss.tests.conftest import goto_retrying_network_change
-from kiss.tests.server.test_explorer_scm_commands import (
-    ExplorerHarness,
-    harness,  # noqa: F401  (module fixture used by param name)
-)
+from kiss.tests.server.test_explorer_scm_commands import ExplorerHarness
 from kiss.tests.server.test_terminal_tab_service import hermetic_shell, session_count
 from kiss.tests.webapp.test_content_tab_editing import _dismiss_toasts
 from kiss.tests.webapp.test_workspace_sections import _set_work_dir, _show_view
@@ -62,6 +61,7 @@ def bash_without_dotfiles(tmp_path_factory: pytest.TempPathFactory):
         patch.setenv("SHELL", str(hermetic_shell(tmp_path_factory.mktemp("shell"))))
         yield
 
+_PASSWORD = "terminal-tab-tests"
 _XTERM = ".terminal-tab-view .xterm"
 _SCREEN_TEXT = (
     "Array.from(document.querySelectorAll('.terminal-tab-view'))"
@@ -76,6 +76,20 @@ def browser():
         b = p.chromium.launch(headless=True, args=["--ignore-certificate-errors"])
         yield b
         b.close()
+
+
+@pytest.fixture(scope="module")
+def harness() -> Iterator[ExplorerHarness]:
+    """One shared real server + git repo, whose daemon has a remote password.
+
+    The harness's ``config.json`` is its own and is discarded with it.
+    """
+    h = ExplorerHarness()
+    try:
+        save_config({"remote_password": _PASSWORD})
+        yield h
+    finally:
+        h.stop()
 
 
 @pytest.fixture(autouse=True)
@@ -103,11 +117,20 @@ def _hang_up_all(harness: ExplorerHarness) -> None:
         time.sleep(0.05)
 
 
-def _open_page(browser, harness: ExplorerHarness):
+def _open_page(browser, harness: ExplorerHarness, password: str = ""):
+    """Open the daemon's page in a context of its own.
+
+    With *password* the page signs in with it, as a browser that kept
+    the daemon's remote password does (``transport.js``).
+    """
     context = browser.new_context(
         ignore_https_errors=True, viewport={"width": 1300, "height": 800},
     )
     try:
+        if password:
+            context.add_init_script(
+                f"localStorage.setItem('sorcar-remote-pwd', {json.dumps(password)})",
+            )
         page = context.new_page()
         for attempt in range(3):
             goto_retrying_network_change(page, harness.base_url + "/")
@@ -262,7 +285,7 @@ def test_terminal_tile_opens_a_shell_in_the_work_dir(browser, harness):
     """The Terminal tile of the Apps tab opens a tab titled "Terminal"
     whose shell runs in the chat's work dir and whose pty is sized by
     xterm's fit."""
-    context, page = _open_page(browser, harness)
+    context, page = _open_page(browser, harness, _PASSWORD)
     try:
         _open_terminal(page)
         tab = page.locator("#content-tab-list .active")
@@ -300,17 +323,21 @@ def test_terminal_tile_opens_a_shell_in_the_work_dir(browser, harness):
 def test_shell_starts_in_the_workspace_the_page_browses(browser, harness):
     """After the chat header's working directory drop-down points the
     page at another folder, a new terminal starts there (and the daemon's own folder is
-    restored afterwards for the module's other tests)."""
-    context, page = _open_page(browser, harness)
+    restored afterwards for the module's other tests).  The folder is
+    one inside the daemon's: a page that signed in with the password
+    narrows its folder within the daemon's workspace and is kept in it
+    (``_cmd_work_dir``)."""
+    folder = harness.work_dir / "dir"
+    context, page = _open_page(browser, harness, _PASSWORD)
     # The restore covers the pick itself: the daemon may have persisted
     # it before one of _set_work_dir's own waits fails.
     try:
-        _set_work_dir(page, str(harness.plain_dir))
+        _set_work_dir(page, str(folder))
         _open_terminal(page)
         page.keyboard.type("pwd; echo marker-$((40+2))\n")
         text = _unwrapped(_wait_for_output(page, "marker-42"))
-        assert str(harness.plain_dir) in text
-        assert str(harness.work_dir) not in text
+        # What ``pwd`` printed ends at the marker: the folder, not the daemon's above it.
+        assert re.search(re.escape(str(folder)) + r"\s*marker-42", text), text
         _close_active_tab(page)
         _wait_sessions(harness, 0)
     finally:
@@ -333,7 +360,7 @@ def _restore_work_dir(browser, harness: ExplorerHarness, context, page) -> None:
         context.close()
     if restored:
         return
-    context, page = _open_page(browser, harness)
+    context, page = _open_page(browser, harness, _PASSWORD)
     try:
         _set_work_dir(page, str(harness.work_dir))
     finally:
@@ -341,7 +368,7 @@ def _restore_work_dir(browser, harness: ExplorerHarness, context, page) -> None:
 
 
 def test_resizing_the_window_resizes_the_pty(browser, harness):
-    context, page = _open_page(browser, harness)
+    context, page = _open_page(browser, harness, _PASSWORD)
     try:
         _open_terminal(page)
         page.keyboard.type("stty size\n")
@@ -352,12 +379,19 @@ def test_resizing_the_window_resizes_the_pty(browser, harness):
         page.set_viewport_size({"width": 900, "height": 500})
         # The resize reaches the pty asynchronously (ResizeObserver,
         # debounced fit, WebSocket frame): the shell polls its size until
-        # it changes (20 s of sleeps at most, more on a loaded machine)
+        # its rows and its columns have both changed (20 s of sleeps at
+        # most, more on a loaded machine)
         # and then prints it behind a marker (the first answer may have
         # scrolled out of the smaller screen); the wait outlasts that loop
         # so a slow resize fails on the size check, not on a wait racing it.
+        # Both, because the pty may get a size in between: the page lays
+        # its panes out in its ``resize`` handler, and a fit that runs
+        # after the browser took the new size and before that event (the
+        # debounced fit of the terminal's first layout, 100 ms after its
+        # start) sees the new height with the panes' old widths.
         page.keyboard.type(
-            f'for i in $(seq 200); do [ "$(stty size)" != "{rows} {cols}" ] && break;'
+            'for i in $(seq 200); do set -- $(stty size);'
+            f' [ "$1" != "{rows}" ] && [ "$2" != "{cols}" ] && break;'
             ' sleep 0.1; done; echo "pty-size=$(stty size)"\n'
         )
         pattern = r"pty-size=(\d+) (\d+)"
@@ -411,7 +445,7 @@ def test_a_slow_xterm_download_says_that_the_terminal_is_loading(browser, harnes
     note of the page.  When the terminal is there the line fades out
     where it stood, over the terminal that fades in with its room taken
     at once (the line went in one frame, before the terminal showed)."""
-    context, page = _open_page(browser, harness)
+    context, page = _open_page(browser, harness, _PASSWORD)
     held: list = []  # the download, kept waiting until the line was seen
     context.route("**/lib/xterm.js", lambda route: held.append(route))
     try:
@@ -442,7 +476,7 @@ def test_a_failed_download_blends_into_its_note_and_leaves_a_closed_tab_alone(br
     went in one frame and the note came on an empty tab).  A tab that
     was closed before the downloads failed is left as it was (the note
     was written into it)."""
-    context, page = _open_page(browser, harness)
+    context, page = _open_page(browser, harness, _PASSWORD)
     held: list = []  # the downloads both tabs wait for
     context.route("**/npm/@xterm/**", lambda route: held.append(route))
     try:
@@ -482,7 +516,7 @@ _WATCH_XTERMS_JS = """() => {
 
 
 def test_second_terminal_gets_its_own_tab_and_shell(browser, harness):
-    context, page = _open_page(browser, harness)
+    context, page = _open_page(browser, harness, _PASSWORD)
     try:
         page.evaluate(_WATCH_XTERMS_JS)
         _open_terminal(page)
@@ -522,7 +556,7 @@ def test_second_terminal_gets_its_own_tab_and_shell(browser, harness):
 
 
 def test_exited_shell_is_reported_and_enter_starts_a_new_one(browser, harness):
-    context, page = _open_page(browser, harness)
+    context, page = _open_page(browser, harness, _PASSWORD)
     try:
         _open_terminal(page)
         page.keyboard.type("exit 7\n")
@@ -552,7 +586,7 @@ def test_dropped_websocket_reattaches_the_same_shell(browser, harness):
     with the reconnect's batch it reached the daemon ahead of the
     ``terminalOpen``, from a connection that did not own the shell yet,
     and was dropped)."""
-    context, page = _open_page(browser, harness)
+    context, page = _open_page(browser, harness, _PASSWORD)
     try:
         _open_terminal(page)
         page.keyboard.type("KEEP=alive-$$; echo set-$KEEP\n")
@@ -587,7 +621,7 @@ def test_enter_during_an_outage_starts_a_shell_that_runs_the_command_typed_for_i
     for, taking it for a shell the daemon replaced behind the page's
     back, so the command was lost (W9 F2).  What is typed for the ended
     shell before that Enter goes nowhere, as on a connected page."""
-    context, page = _open_page(browser, harness)
+    context, page = _open_page(browser, harness, _PASSWORD)
     try:
         _open_terminal(page)
         page.keyboard.type("exit 7\n")
@@ -615,7 +649,7 @@ def test_enter_during_an_outage_starts_a_shell_that_runs_the_command_typed_for_i
 
 
 def test_theme_switch_recolours_the_terminal(browser, harness):
-    context, page = _open_page(browser, harness)
+    context, page = _open_page(browser, harness, _PASSWORD)
     try:
         _open_terminal(page)
         colour = "getComputedStyle(document.querySelector('.terminal-tab-view .xterm-rows')).color"
@@ -641,7 +675,7 @@ def test_closing_the_page_keeps_the_shell_for_the_grace_period(browser, harness)
     from kiss.server.terminal_tab import GRACE_SECONDS
 
     terminals = harness.server._agent_server.terminals
-    context, page = _open_page(browser, harness)
+    context, page = _open_page(browser, harness, _PASSWORD)
     try:
         _open_terminal(page)
         assert _sessions(harness) == 1

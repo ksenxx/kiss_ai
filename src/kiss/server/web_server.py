@@ -2026,6 +2026,10 @@ def _reply_frames(reply: dict[str, Any]) -> Iterator[dict[str, Any]]:
 # Their bytes travel base64-encoded inside the fileContent reply, so
 # the cap keeps one reply well under the 64 MiB WebSocket frame limit.
 _OPEN_BINARY_MAX_BYTES = 24 * 1024 * 1024
+# The largest file the Explorer takes in one ``fsAction`` ``upload``: above
+# the 25 MiB a file of the users' chat has by default, so one dragged out of
+# a chat is stored.  In base64 it is 43 MiB of the 64 MiB frame limit.
+_UPLOAD_MAX_BYTES = 32 * 1024 * 1024
 _INLINE_BINARY_MIMES: frozenset[str] = frozenset(
     {
         "application/pdf",
@@ -9572,8 +9576,15 @@ class RemoteAccessServer:
         # ``link``: a daemon-link peer, told only the replies to its own
         # requests and the global events of its user; one a machine's key
         # admitted, the replies alone (see ``WebPrinter.add_client``).
+        ws_base = (
+            getattr(getattr(self, "_agent_server", None), "work_dir", "")
+            or getattr(self, "work_dir", "")
+            or os.getcwd()
+        )
         conn_state: dict[str, Any] = {
             "conn_id": uuid.uuid4().hex, "link": auth.link, "token": auth.token,
+            "authKind": auth.kind,
+            "baseWorkDir": os.path.realpath(ws_base),
             "tabUser": tab_user,
             # Another daemon's connection: its commands keep the user that
             # daemon stamped them with (``ServerApi.dispatch``).  Every
@@ -11390,7 +11401,96 @@ class RemoteAccessServer:
         folder = guest.work_dir(self._cmd_str(cmd, "workDir"))
         if folder and guest.another_users(folder):
             folder = ""
-        return folder or self._agent_server.work_dir
+        base = self._agent_server.work_dir
+        if (
+            folder
+            and cmd.get("authKind") == "remote"
+            and not cmd.get("localClient", True)
+            and not guest.active()
+        ):
+            # A non-local password client's workDir may narrow within the
+            # daemon's workspace, never re-root confinement outside it.
+            if not self._inside(os.path.realpath(folder), os.path.realpath(base)):
+                return base
+        return folder or base
+
+    def _file_cmd_root(self, cmd: dict[str, Any]) -> str:
+        """The workspace root confining this file read/write or ``fsAction`` command.
+
+        For a non-local ``loopback`` or ``remote`` session, an explicit ``workDir``
+        (or a global ``work_dir`` changed by ``setWorkDir``) is honoured only when it
+        lies inside the allowed roots pinned at connection admission; otherwise the
+        pinned root itself is used, never an outside folder.
+
+        Args:
+            cmd: The stamped command.
+
+        Returns:
+            The folder paths in this command resolve and confine against.
+        """
+        work_dir = self._cmd_work_dir(cmd)
+        roots = self._nonlocal_file_roots(cmd)
+        if roots is None:
+            return work_dir
+        real_wd = os.path.realpath(work_dir)
+        if any(self._inside(real_wd, r) for r in roots):
+            return real_wd
+        return roots[0]
+
+    def _nonlocal_file_roots(self, cmd: dict[str, Any]) -> list[str] | None:
+        """Real folders a ``local: false`` file command is confined to, or ``None`` if not.
+
+        Returns ``None`` for local-token clients and guests (governed by the
+        guest door checks) and for non-file internal commands.  For non-local
+        ``loopback`` and ``remote`` sessions the root is ``baseWorkDir`` — the
+        daemon workspace pinned at connection admission by ``_ws_handler`` and
+        stamped by ``_stamp_sender``, never a client ``workDir`` and never a
+        later global ``work_dir`` moved by ``setWorkDir``/``saveConfig``.  A
+        loopback client may also reach its own tab's worktree folder.
+
+        Args:
+            cmd: The stamped command.
+
+        Returns:
+            Allowed real folders, or ``None`` when no extra confinement applies.
+        """
+        if cmd.get("localClient", True) or guest.active():
+            return None
+        kind = cmd.get("authKind")
+        if kind not in ("loopback", "remote"):
+            return None
+        server_wd = str(getattr(self._agent_server, "work_dir", "") or os.getcwd())
+        base = os.path.realpath(self._cmd_str(cmd, "baseWorkDir") or server_wd)
+        roots = [base]
+        if kind == "loopback":
+            wt = self._printer.worktree_dir_for_tab(self._cmd_str(cmd, "tabId"))
+            if wt:
+                wt_real = os.path.realpath(wt)
+                if wt_real not in roots:
+                    roots.append(wt_real)
+        return roots
+
+    def _nonlocal_file_error(self, cmd: dict[str, Any], target: str) -> str:
+        """Why a non-local client may not read or write *target*, or ``""`` when it may.
+
+        Args:
+            cmd: The stamped command.
+            target: The resolved target path.
+
+        Returns:
+            A refusal message for the reply's ``error``, or ``""`` if allowed.
+        """
+        if cmd.get("localClient", True):
+            return ""
+        endpoint_file = self._local_endpoint_file
+        if endpoint_file and os.path.realpath(target) == os.path.realpath(str(endpoint_file)):
+            return "The daemon's local endpoint file is private."
+        roots = self._nonlocal_file_roots(cmd)
+        if roots is not None and not any(
+            self._inside(os.path.realpath(target), r) for r in roots
+        ):
+            return f"Not inside the workspace: {self._cmd_str(cmd, 'path') or target}"
+        return ""
 
     def _resolve_tab_file(
         self,
@@ -11649,7 +11749,7 @@ class RemoteAccessServer:
         raw_path = self._cmd_str(cmd, "path")
         if not raw_path:
             return
-        work_dir = self._cmd_work_dir(cmd)
+        work_dir = self._file_cmd_root(cmd)
         tab_id = self._cmd_str(cmd, "tabId")
         token = self._cmd_str(cmd, "token")
         download = cmd.get("download") is True
@@ -11682,6 +11782,9 @@ class RemoteAccessServer:
                 if path is None:
                     reply["error"] = f"File not found: {raw_path}"
                     return reply
+                refusal = self._nonlocal_file_error(cmd, str(path))
+                if refusal:
+                    raise guest.Refused(refusal)
                 if path.is_dir():
                     # A clicked directory link: reply with a plain-text
                     # listing instead of file content.  isDirectory
@@ -11911,7 +12014,7 @@ class RemoteAccessServer:
         if not raw_path:
             return
         content = cmd.get("content")
-        work_dir = self._cmd_work_dir(cmd)
+        work_dir = self._file_cmd_root(cmd)
         tab_id = self._cmd_str(cmd, "tabId")
         token = self._cmd_str(cmd, "token")
         expected_version = self._cmd_str(cmd, "version")
@@ -11945,6 +12048,16 @@ class RemoteAccessServer:
                 path = self._resolve_tab_file(raw_path, work_dir, tab_id)
                 if path is None:
                     reply["error"] = f"File not found: {raw_path}"
+                    return reply
+                refusal = self._nonlocal_file_error(cmd, str(path))
+                if refusal:
+                    reply["error"] = refusal
+                    return reply
+                if not cmd.get("localClient", True) and (
+                    ".git" in Path(str(path)).parts
+                    or ".git" in Path(os.path.realpath(str(path))).parts
+                ):
+                    reply["error"] = "Git metadata folders cannot be changed from here."
                     return reply
                 reply["path"] = str(path)
                 reply["name"] = path.name
@@ -12463,7 +12576,7 @@ class RemoteAccessServer:
         # applies a reply whose workDir matches.  Echo what the CLIENT
         # sent, or a tab that sent "" would never see its links promoted.
         raw_work_dir = self._cmd_str(cmd, "workDir")
-        work_dir = self._cmd_work_dir(cmd)
+        work_dir = self._file_cmd_root(cmd)
         tab_id = self._cmd_str(cmd, "tabId")
 
         def _check_paths() -> dict[str, bool]:
@@ -12473,6 +12586,8 @@ class RemoteAccessServer:
                     continue
                 try:
                     found = self._resolve_tab_file(raw_path, work_dir, tab_id)
+                    if found is not None and self._nonlocal_file_error(cmd, str(found)):
+                        found = None
                 except guest.Refused:
                     found = None
                 results[raw_path] = found is not None
@@ -12681,7 +12796,7 @@ class RemoteAccessServer:
         from kiss.server.explorer import list_directory
 
         raw_path = self._cmd_str(cmd, "path")
-        work_dir = self._cmd_work_dir(cmd)
+        work_dir = self._file_cmd_root(cmd)
         tab_id = self._cmd_str(cmd, "tabId")
         token = self._cmd_str(cmd, "token")
         sort = self._cmd_str(cmd, "sort")
@@ -12702,6 +12817,10 @@ class RemoteAccessServer:
                     reply["error"] = (
                         f"Directory not found: {raw_path or work_dir}"
                     )
+                    return reply
+                refusal = self._nonlocal_file_error(cmd, str(path))
+                if refusal:
+                    reply["error"] = refusal
                     return reply
                 reply["path"] = str(path)
                 reply.update(list_directory(path, sort, work_dir))
@@ -12754,6 +12873,15 @@ class RemoteAccessServer:
             "token": self._cmd_str(cmd, "token"),
             **fields,
         }
+        if cmd.get("authKind") == "loopback" and not cmd.get("localClient", True):
+            roots = self._nonlocal_file_roots(cmd) or [
+                os.path.realpath(self._agent_server.work_dir)
+            ]
+            if not any(self._inside(os.path.realpath(work_dir), r) for r in roots):
+                reply["workDir"] = roots[0]
+                reply["error"] = f"Not inside the workspace: {work_dir}"
+                await self._reply_direct(endpoint, reply, reply_type)
+                return
         try:
             reply.update(await asyncio.to_thread(_git_provider_result, provider, work_dir, *args))
         except guest.Refused as exc:
@@ -12984,8 +13112,7 @@ class RemoteAccessServer:
         / move), Find in Folder... and Compare Selected, and for each
         file of the viewer's computer dropped on one of its folders
         (``upload``: ``data`` is the file's bytes in base64, at most
-        :data:`_OPEN_BINARY_MAX_BYTES` of them once decoded, the most
-        a download carries); see
+        :data:`_UPLOAD_MAX_BYTES` of them once decoded); see
         :func:`kiss.server.fs_actions.fs_action`.  ``path`` (and
         ``dest`` for ``copy`` / ``move`` / ``compare``) must name
         existing entries; ``rename``'s ``dest`` is the new path.  Paths
@@ -13007,7 +13134,7 @@ class RemoteAccessServer:
         """
         from kiss.server.fs_actions import FS_ACTIONS, fs_action
 
-        work_dir = self._cmd_work_dir(cmd)
+        work_dir = self._file_cmd_root(cmd)
         tab_id = self._cmd_str(cmd, "tabId")
         action = self._cmd_str(cmd, "action")
         raw_path = self._cmd_str(cmd, "path")
@@ -13060,6 +13187,30 @@ class RemoteAccessServer:
                         return {
                             "error": f"Not inside the workspace: {raw_dest}",
                         }
+                if not cmd.get("localClient", True) and self._local_endpoint_file:
+                    ep_real = os.path.realpath(str(self._local_endpoint_file))
+                    probes = [os.path.realpath(path)]
+                    if dest:
+                        probes.append(os.path.realpath(dest))
+                    name = self._cmd_str(cmd, "name")
+                    if name and action in ("newFile", "upload"):
+                        probes.append(os.path.realpath(os.path.join(path, name)))
+                    if ep_real in probes:
+                        return {"error": "The daemon's local endpoint file is private."}
+                if not cmd.get("localClient", True) and action not in ("findInFolder", "compare"):
+                    name = self._cmd_str(cmd, "name")
+                    targets = [path]
+                    if dest:
+                        targets.append(dest)
+                    if name:
+                        targets.append(os.path.join(path, name))
+                    for target in targets:
+                        if (
+                            ".git" in Path(target).parts
+                            or ".git" in Path(os.path.normpath(target)).parts
+                            or ".git" in Path(os.path.realpath(target)).parts
+                        ):
+                            return {"error": "Git metadata folders cannot be changed from here."}
                 data = b""
                 if action == "upload":
                     raw_data = cmd.get("data")
@@ -13071,8 +13222,8 @@ class RemoteAccessServer:
                         data = base64.b64decode(raw_data, validate=True)
                     except ValueError:  # binascii.Error, or a character beyond ASCII
                         return {"error": "upload failed: the data is not base64"}
-                    if len(data) > _OPEN_BINARY_MAX_BYTES:
-                        limit = _OPEN_BINARY_MAX_BYTES // (1024 * 1024)
+                    if len(data) > _UPLOAD_MAX_BYTES:
+                        limit = _UPLOAD_MAX_BYTES // (1024 * 1024)
                         return {
                             "error": f"File too large to upload: {self._cmd_str(cmd, 'name')}"
                             f" (the limit is {limit} MB)",
@@ -14347,8 +14498,16 @@ class RemoteAccessServer:
             # tab's submits this answers (kiss/server/remote_tabs.py).
             opened["promptId"] = cmd["promptId"]
         await self._reply_direct(endpoint, opened, "submit")
+        # Delegate with the submit's server stamps (localClient, authKind,
+        # baseWorkDir) so openFile's non-local limits apply to this sender too.
         await self._handle_open_file(
-            {**_sender_stamps(cmd), "path": str(path), "workDir": work_dir, "tabId": tab_id},
+            {
+                **cmd,
+                "type": "openFile",
+                "path": str(path),
+                "workDir": work_dir,
+                "tabId": tab_id,
+            },
             endpoint,
         )
         return True

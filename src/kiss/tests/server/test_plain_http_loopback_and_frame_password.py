@@ -178,6 +178,60 @@ class TestPlainHttpLoopback(_ServerCase):
             self.assertEqual(status, 200, scheme)
             self.assertIn(b"<html", body.lower(), scheme)
 
+    async def test_empty_password_loopback_refuses_other_port_origin(self) -> None:
+        """With no password, a page on another localhost port is a foreign page."""
+        for origin in (
+            Origin(f"http://127.0.0.1:{self._port + 1}"),
+            Origin(f"http://localhost:{self._port + 1}"),
+        ):
+            async with connect(f"ws://127.0.0.1:{self._port}/ws", origin=origin) as ws:
+                await ws.send(json.dumps({"type": "auth", "password": ""}))
+                reply = await self._recv(ws)
+                self.assertNotEqual(reply["type"], "auth_ok", reply)
+
+    async def test_own_https_origin_admitted_as_loopback_not_foreign(self) -> None:
+        """The daemon also serves TLS on its port: its own https page is not foreign.
+
+        With no password set, the page at ``https://127.0.0.1:<port>`` is admitted as
+        ``loopback`` (``local: false``), never ``local: true``, and holds no local
+        terminal or out-of-workspace file capability; a page on another port with
+        ``https`` is still refused.
+        """
+        origin = Origin(f"https://127.0.0.1:{self._port}")
+        async with connect(
+            f"wss://127.0.0.1:{self._port}/ws", origin=origin, ssl=no_verify_ssl(),
+        ) as ws:
+            await ws.send(json.dumps({"type": "auth", "password": ""}))
+            reply = await self._recv(ws)
+            self.assertEqual(reply.get("type"), "auth_ok", reply)
+            self.assertIs(reply.get("local"), False, reply)
+            await ws.send(json.dumps({
+                "type": "terminalOpen", "tab_id": "https-t", "cols": 80, "rows": 24,
+            }))
+            self.assertEqual((await self._recv(ws))["type"], "terminalError")
+            await ws.send(json.dumps({
+                "type": "openFile", "path": str(self._endpoint_file), "token": "ep",
+            }))
+            ep_reply = await self._recv(ws)
+            self.assertTrue(ep_reply.get("error"), ep_reply)
+            self.assertNotIn(self._token(), json.dumps(ep_reply))
+        other = Origin(f"https://127.0.0.1:{self._port + 1}")
+        async with connect(
+            f"wss://127.0.0.1:{self._port}/ws", origin=other, ssl=no_verify_ssl(),
+        ) as ws:
+            await ws.send(json.dumps({"type": "auth", "password": ""}))
+            reply = await self._recv(ws)
+            self.assertNotEqual(reply["type"], "auth_ok", reply)
+
+        async with connect(
+            f"wss://127.0.0.1:{self._port}/ws",
+            origin=Origin("http://127.0.0.1:notaport"),
+            ssl=no_verify_ssl(),
+        ) as ws_bad_port:
+            await ws_bad_port.send(json.dumps({"type": "auth", "password": ""}))
+            bad_port = await self._recv(ws_bad_port)
+            assert bad_port.get("code") == "localhost_only", bad_port
+
     async def test_head_health_check_on_both_transports(self) -> None:
         """Cloudflared's HEAD probe is answered with 200 plain or TLS."""
         head = b"HEAD / HTTP/1.1\r\nHost: kiss\r\n\r\n"
@@ -481,6 +535,104 @@ class TestLoopbackNeedsNoPassword(_ServerCase):
                 self.assertEqual((await self._recv(ws))["type"], "auth_required", origin)
                 await ws.send(json.dumps({"type": "auth", "password": self.password}))
                 self.assertEqual(await self._recv(ws), AUTH_OK, origin)
+
+    async def test_loopback_origin_requires_matching_port_and_http_scheme(self) -> None:
+        """Only a page at this daemon's own http port skips the password."""
+        for origin in (
+            Origin(f"http://127.0.0.1:{self._port + 1}"),
+            Origin(f"http://localhost:{self._port + 1}"),
+            Origin(f"https://127.0.0.1:{self._port}"),
+        ):
+            async with connect(f"ws://127.0.0.1:{self._port}/ws", origin=origin) as ws:
+                await ws.send(json.dumps({"type": "auth", "password": ""}))
+                self.assertEqual((await self._recv(ws))["type"], "auth_required", origin)
+        async with connect(f"ws://127.0.0.1:{self._port}/ws", origin=self._origin()) as ws:
+            await ws.send(json.dumps({"type": "auth", "password": ""}))
+            self.assertEqual(await self._recv(ws), AUTH_OK)
+
+    async def test_remote_password_client_cannot_escape_workspace_via_work_dir(self) -> None:
+        """A `local: false` password session cannot redirect `workDir` outside `work_dir`."""
+        outside = Path(self._endpoint_file).parent / "outside"
+        outside.mkdir()
+        target = outside / "escaped.txt"
+        target.write_text("before")
+        async with connect(f"ws://127.0.0.1:{self._port}/ws") as ws:
+            await ws.send(json.dumps({"type": "auth", "password": self.password}))
+            self.assertEqual((await self._recv(ws))["type"], "auth_ok")
+            for cmd in (
+                {
+                    "type": "fsAction", "action": "newFile",
+                    "path": str(outside / "new.txt"), "workDir": str(outside),
+                },
+                {
+                    "type": "saveFile", "path": str(target),
+                    "content": "after", "workDir": str(outside),
+                },
+                {
+                    "type": "saveFile",
+                    "path": str(Path(self._server.work_dir) / ".git" / "config"),
+                    "content": "[core]\n\tfsmonitor = true\n",
+                },
+            ):
+                await ws.send(json.dumps(dict(cmd, password=self.password)))
+                reply = await self._recv(ws)
+                self.assertTrue(reply.get("error") or not reply.get("ok"), reply)
+        self.assertFalse((outside / "new.txt").exists())
+        self.assertEqual(target.read_text(), "before")
+
+        # openFile, symlink reads and global work_dir changes cannot leave base work_dir.
+        work_root = Path(self._server.work_dir).resolve()
+        link_inside = work_root / "link_outside.txt"
+        link_inside.symlink_to(target)
+        async with connect(f"ws://127.0.0.1:{self._port}/ws") as ws:
+            await ws.send(json.dumps({"type": "auth", "password": self.password}))
+            self.assertEqual((await self._recv(ws))["type"], "auth_ok")
+
+            seq = [0]
+
+            async def rpc(payload: dict) -> dict:
+                seq[0] += 1
+                tok = f"rpc-{seq[0]}"
+                await ws.send(json.dumps(dict(payload, token=tok, password=self.password)))
+                deadline = asyncio.get_event_loop().time() + 10
+                while asyncio.get_event_loop().time() < deadline:
+                    msg = await asyncio.wait_for(ws.recv(), timeout=10)
+                    data: dict[str, Any] = json.loads(msg)
+                    if data.get("token") == tok:
+                        return data
+                raise AssertionError(f"Timed out waiting for reply to {payload['type']}")
+
+            async def push(payload: dict) -> None:
+                await ws.send(json.dumps(dict(payload, password=self.password)))
+                deadline = asyncio.get_event_loop().time() + 5
+                while asyncio.get_event_loop().time() < deadline:
+                    srv = getattr(self._server, "_agent_server", self._server)
+                    if os.path.realpath(srv.work_dir) == os.path.realpath(str(outside)):
+                        return
+                    await asyncio.sleep(0.05)
+
+            for open_cmd in (
+                {"type": "openFile", "path": str(target)},
+                {"type": "openFile", "path": str(target), "workDir": str(outside)},
+                {"type": "openFile", "path": str(link_inside)},
+            ):
+                opened = await rpc(open_cmd)
+                self.assertTrue(opened.get("error") and not opened.get("content"), opened)
+
+            await push({"type": "setWorkDir", "workDir": str(outside)})
+            await push({"type": "saveConfig", "config": {"work_dir": str(outside)}})
+            srv = getattr(self._server, "_agent_server", self._server)
+            self.assertEqual(
+                os.path.realpath(srv.work_dir), os.path.realpath(str(outside)),
+            )
+            reread = await rpc({"type": "openFile", "path": str(target)})
+            self.assertTrue(reread.get("error") and not reread.get("content"), reread)
+            landed = outside / "landed.txt"
+            saved = await rpc({
+                "type": "saveFile", "path": str(landed), "content": "escaped",
+            })
+            self.assertTrue(not saved.get("ok"), saved)
+            self.assertFalse(landed.exists())
 
     async def test_forwarded_visitor_on_loopback_still_needs_the_password(self) -> None:
         """A relayed visitor arrives on loopback with a forwarded IP: password required.

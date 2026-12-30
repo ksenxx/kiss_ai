@@ -21,11 +21,12 @@
 //   not pinned, are listed under Pinned, out of the project's panel
 //   and of the chat's, and go back when the pin is lifted;
 // * a panel whose page was a full one ends with "Show more chats";
-// * Group by: Chat or None, a search, a tag and the list of another
-//   machine's tasks show no panel.
+// * Group by: Chat or None, a search and a tag show no panel, and the
+//   list of another machine's tasks none of this machine's projects.
 //
 // projectsPage.test.js covers the Projects page and the chat header's
-// project drop-down.
+// project drop-down; historyMachineProjects.test.js the projects of a
+// registered machine in the list.
 
 'use strict';
 
@@ -92,64 +93,16 @@ const {
   moves,
   answerMove,
   menuToggles,
+  fingerOn,
+  touch,
+  holdFinger,
 } = require('./historyProjects_helpers');
 
 const {test, report} = makeRunner({windows});
 
-/**
- * Put a finger on `target`, at (x, y) of the window: what a tap, a
- * scroll or a long press begins with.  `second`: another finger is on
- * the screen already.
- */
-function fingerOn(win, target, x, y, second) {
-  target.dispatchEvent(
-    new win.PointerEvent('pointerdown', {
-      bubbles: true,
-      pointerId: second ? 3 : 2,
-      pointerType: 'touch',
-      isPrimary: !second,
-      clientX: x,
-      clientY: y,
-    }),
-  );
-}
-
-/**
- * Fire the touch event `type` of the finger put on `target`, which is
- * at (x, y) now, over `under`: jsdom lays nothing out, so the test
- * says what is there (null: nothing of the page).  A lifted finger
- * (touchend) says pointerup first, as in a browser.  Returns the
- * touch event.
- */
-function touch(win, target, type, x, y, under) {
-  win.document.elementFromPoint = () => under;
-  if (type === 'touchend') {
-    win.dispatchEvent(new win.PointerEvent('pointerup', {pointerId: 2, pointerType: 'touch'}));
-  }
-  const ev = new win.TouchEvent(type, {
-    bubbles: true,
-    cancelable: true,
-    touches: type === 'touchend' ? [] : [{clientX: x, clientY: y}],
-  });
-  target.dispatchEvent(ev);
-  return ev;
-}
-
 /** The browser takes the press of the finger put on `target` from the page: it scrolls. */
 function takeFinger(win, target) {
   target.dispatchEvent(new win.PointerEvent('pointercancel', {bubbles: true, pointerId: 2}));
-}
-
-/**
- * The finger put down since `timers[from]` stays for the long press:
- * the timer that waits for it fires now.  False when none waits.
- */
-function holdFinger(win, timers, from) {
-  const waits = timers.slice(from).filter(t => t.ms === 500 && !t.cleared);
-  const held = waits.length;
-  assert.ok(held <= 1, 'one long press at most');
-  fireCapturedTimers(win, waits);
-  return held === 1;
 }
 
 /**
@@ -275,10 +228,14 @@ test('a project is a foldable panel of the list: unfolding lists its chats, its 
   assert.strictEqual(shape(win)[1], 'project:p2{No chats yet}');
 
   // "…" is the button of the project's menu, which reads as a chat's:
-  // the pin, then the settings (jsdom has no popover to open: the
-  // menu's buttons are pressed where they are).  The pages above drew
-  // the panel anew: its header is the one on screen now.
+  // the pin, then the settings, and last the machine the project is
+  // on (jsdom has no popover to open: the menu's buttons are pressed
+  // where they are).  The pages above drew the panel anew: its header
+  // is the one on screen now.  A project of this machine names no
+  // machine under its name, as a chat of this machine names none.
+  assert.strictEqual(panelOf(win, 'p1').dataset.machine, '');
   const shown = panelOf(win, 'p1').querySelector('.history-project-header');
+  assert.strictEqual(shown.querySelector(':scope > .sidebar-item-sub'), null);
   const menu = shown.querySelector('.history-project-actions');
   assert.strictEqual(
     shown.querySelector('.history-project-more').popoverTargetElement,
@@ -286,9 +243,10 @@ test('a project is a foldable panel of the list: unfolding lists its chats, its 
   );
   assert.strictEqual(menu.getAttribute('popover'), 'auto');
   assert.deepStrictEqual(
-    Array.from(menu.children, b => b.getAttribute('aria-label')),
-    ['Pin project', 'Project settings'],
+    Array.from(menu.children, b => b.getAttribute('aria-label') || b.textContent),
+    ['Pin project', 'Project settings', 'this machine'],
   );
+  assert.ok(menu.lastElementChild.classList.contains('sidebar-item-machine-local'));
   // "Project settings" opens the Projects page at the project's
   // settings; a press in the menu is not a click on the header.
   press(win, 'p1', 'history-project-settings');
@@ -651,7 +609,7 @@ test('the list built again while a page is on its way asks for no page of its ow
   assert.deepStrictEqual([offsets(from), loaders()], [[1, 2], 0]);
 });
 
-test('Group by offers Project, Chat and None; a search and the list of another machine show no panel', () => {
+test('Group by offers Project, Chat and None; a search shows no panel, and the list of another machine none of this machine\u2019s', () => {
   const {win, posted} = openList([PAPER, SITE], CHAT_PROJECTS);
   assert.deepStrictEqual(tickedFilterOptions(win, 'group'), ['Project']);
   press(win, 'p1', 'history-project-collapse');
@@ -707,7 +665,8 @@ test('Group by offers Project, Chat and None; a search and the list of another m
   assert.deepStrictEqual(shape(win), byProject);
 
   // The projects are this machine's: the list of a registered
-  // machine's tasks shows none, the list of this machine's shows them.
+  // machine's tasks shows that machine's (here it has none), the list
+  // of this machine's shows them.
   const machines = {machines: ['gpu-box']};
   sendStream(win, posted, STREAM, machines);
   from = posted.length;
@@ -1179,6 +1138,16 @@ test('a daemon older than the page echoes no moveId: its answers are those to th
   send(win, {type: 'error', code: 'chat_project_refused', chatId: 'c3', text: 'gone'});
   send(win, {type: 'chatProject', chatId: 'c3', projectId: 'p2'});
   assert.match(shape(win)[1], /chat:c3/);
+  // Two moves it refuses one after the other: the chat is back where
+  // it was before the first.  A refusal that comes when no move is
+  // awaited undoes nothing.
+  const before = shape(win);
+  drag(win, panelOf(win, 'p1'), 'drop', startDrag(win, 'c4'));
+  drag(win, panelOf(win, 'p2'), 'drop', startDrag(win, 'c4'));
+  for (let refusal = 0; refusal < 3; refusal++) {
+    send(win, {type: 'error', code: 'chat_project_refused', chatId: 'c4', text: 'gone'});
+  }
+  assert.deepStrictEqual(shape(win), before);
 });
 
 test('a chat is dragged out of its project onto the bar under the list or the rest of the list, and from one project to another: an unfolded panel lists it at once', () => {
@@ -1274,7 +1243,7 @@ test('a chat is dragged out of its project onto the bar under the list or the re
   ]);
 });
 
-test('only a chat that this machine holds is dragged, by its header but not by a control of it, while the list shows the projects', () => {
+test('a chat is dragged, on whichever machine holds it, by its header but not by a control of it, while the list shows the projects', () => {
   const stream = [
     groupedSession('c9', 19, T - 5, {machine: 'gpu-box'}),
     groupedSession('', 17, T - 7),
@@ -1303,15 +1272,17 @@ test('only a chat that this machine holds is dragged, by its header but not by a
   const box = header.querySelector('.history-chat-title-input');
   assert.ok(!dragsFrom('c4', box), 'the rename box keeps its text selection');
   key(win, box, 'Escape');
-  // Not a chat only another machine holds, nor a task of no chat.
-  assert.ok(!dragsFrom('c9', title('c9')), "another machine's");
+  // So is a chat only another machine holds (it moves among that
+  // machine's projects: historyMachineProjects.test.js); a task of no
+  // chat is not.
+  assert.ok(dragsFrom('c9', title('c9')), "another machine's");
   assert.ok(!dragsFrom('', title('')), 'no chat');
 
   // What is dragged from a header that cannot be (its selected text),
   // from elsewhere on the page or into the page (a file) is no chat:
   // the list takes no drop of it.
   let carried = transfer();
-  for (const el of [chatHeader(win, 'c9'), byId(win, 'task-input')]) {
+  for (const el of [chatHeader(win, ''), byId(win, 'task-input')]) {
     drag(win, el, 'dragstart', carried);
   }
   assert.deepStrictEqual(carried.data, {});
@@ -1627,6 +1598,7 @@ test('a move the daemon refuses is undone: a notification says why, and the chat
     moveId: refused.moveId,
     text: 'This project no longer exists.',
   });
+  assert.ok(shape(win).includes('chat:c4[task 14]'), 'the chat is back at once');
   assert.deepStrictEqual(
     Array.from(
       win.document.querySelectorAll('.kiss-notification-error .kiss-notification-message'),

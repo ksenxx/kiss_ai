@@ -225,8 +225,9 @@ def test_run_parallel_children_inherit_the_parent_and_a_broken_child_fails_alone
     assert result.success is True, result
     assert set(children) == {"KID-A"}, children
     child = children["KID-A"]
-    assert "[picky] KID-A say done" in child["text"], child["text"][-400:]
-    assert child["text"].rstrip().endswith("PARENT-PROMPT-SUFFIX"), child["text"][-200:]
+    # The suffix follows the task; a note on the memories may come after it.
+    _, task, rest = child["text"].partition("[picky] KID-A say done")
+    assert task and "PARENT-PROMPT-SUFFIX" in rest, child["text"][-400:]
     assert "parent_probe" in child["tools"], child["tools"]
     # The parent saw one success and one per-child failure.
     fanout_result = request_text(parent_requests[1])

@@ -516,6 +516,19 @@ def disabled_blink_features(unattended: bool) -> str:
     return "--disable-blink-features=" + ",".join(features)
 
 
+# Switches of the driver's default command line that Chromium is started
+# without.  ``--disable-field-trial-config`` turns off the experiments a
+# Chromium build runs with when started by hand (its
+# ``fieldtrial_testing_config.json``).  Chromium 156 then leaves one
+# extension out of its TLS ClientHello and sends ``Accept-Language`` after
+# ``Accept-Encoding`` instead of before ``Upgrade-Insecure-Requests``:
+# requests no Chromium that a person starts makes.  On 29 Dec 2026
+# html.duckduckgo.com answered a Chromium started by hand with this one
+# switch with its picture puzzle on both searches with quoted terms, and
+# the same Chromium without it with results on all seven.
+DROPPED_DRIVER_SWITCHES = ("--disable-field-trial-config",)
+
+
 #: Name, under the KISS home, of the directory of the stand-in below.
 SHIM_DIR_NAME = "browser-shims"
 
@@ -1315,6 +1328,14 @@ AWS_WAF_CAPTCHA = "AWS WAF CAPTCHA puzzle"
 # centre, cloud and VPN addresses for visitors who are not logged in.
 STACK_OVERFLOW_CAPTCHA = "Stack Overflow 'Human verification' CAPTCHA"
 REDDIT_BLOCK = "Reddit network-policy block"
+GOOGLE_UNUSUAL_TRAFFIC = "Google 'unusual traffic' page"
+# DuckDuckGo's answer to a search it rates automated, on all its front
+# ends: "Unfortunately, bots use DuckDuckGo too" over a grid of pictures,
+# "Select all squares containing a duck", posted to ``/anomaly.js``.
+# A query asked again and again from one address gets it in any browser
+# (a Chromium nobody drove: 4 of 6 asks, 29 Dec 2026), so it stays
+# possible with a stock request fingerprint.
+DUCKDUCKGO_PUZZLE = "DuckDuckGo picture puzzle"
 
 _TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (CLOUDFLARE_BLOCK, re.compile(r"^Attention Required! \| Cloudflare$", re.I)),
@@ -1334,7 +1355,7 @@ _TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # (vendor label, both patterns must match the body head)
 _BODY_PATTERNS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
     (
-        "Google 'unusual traffic' page",
+        GOOGLE_UNUSUAL_TRAFFIC,
         re.compile(r"unusual traffic from your computer network", re.I),
         re.compile(r"IP address:", re.I),
     ),
@@ -1421,6 +1442,13 @@ _PAGE_PATTERNS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
         re.compile(r"^Blocked$", re.I),
         re.compile(r"^\s*whoa there, pardner!", re.I),
     ),
+    (
+        # The bare title (results are titled "<query> at DuckDuckGo") over
+        # the sentence, which follows nothing but the logo's link.
+        DUCKDUCKGO_PUZZLE,
+        re.compile(r"^DuckDuckGo$"),
+        re.compile(r"^\s*(?:DuckDuckGo\s+)?Unfortunately, bots use DuckDuckGo too\."),
+    ),
 )
 # AWS WAF's interstitials carry no vendor name in their text: the
 # Challenge action's page has an empty title and no text at all, only the
@@ -1468,6 +1496,37 @@ def _aws_waf_scripts(scripts: str) -> set[str]:
     return seen
 
 
+# Anubis' proof-of-work page under any name.  A site can give it a title
+# and wording of its own (https://anubis.techaro.lol/docs/admin/botstopper;
+# netcup.com's read "Verifying that you're not a bot..." and "protected by
+# Anexia Cloud Solutions" on 28 Dec 2026) and the stock title is
+# translated, but the page always loads its solver from this path under
+# the site's own address.  Anubis' other pages do not load it.
+_ANUBIS_SOLVER_PATH = "/.within.website/x/cmd/anubis/static/js/main.mjs"
+
+
+def _has_anubis_solver(scripts: str) -> bool:
+    """Whether one of *scripts* is Anubis' proof-of-work solver.
+
+    Args:
+        scripts: Space-separated script URLs; one that does not parse (a
+            bad port, an unclosed ``[``) is skipped.
+
+    Returns:
+        True when the path of a URL ends with :data:`_ANUBIS_SOLVER_PATH`
+        (a mention in a query string does not count).
+    """
+    for url in scripts.split():
+        try:
+            parts = urlsplit(url)
+            parts.port  # noqa: B018 — raises ValueError on a bad port
+        except ValueError:
+            continue
+        if parts.path.endswith(_ANUBIS_SOLVER_PATH):
+            return True
+    return False
+
+
 def challenge_vendor(title: str, body_head: str, scripts: str = "") -> str | None:
     """Recognise a bot-protection interstitial from what the page shows.
 
@@ -1496,6 +1555,8 @@ def challenge_vendor(title: str, body_head: str, scripts: str = "") -> str | Non
         return AWS_WAF_CAPTCHA
     if "challenge.js" in aws and not stripped and not body_head.strip():
         return AWS_WAF_CHALLENGE
+    if _has_anubis_solver(scripts):
+        return ANUBIS_CHECK
     return None
 
 
@@ -1531,7 +1592,8 @@ def challenge_wait_secs(vendor: str) -> float:
         Seconds; longer for Anubis, whose proof-of-work is CPU-bound,
         shorter for AWS WAF's puzzle, which no wait clears, and for
         Cloudflare's block page, where only a clearance cookie is
-        waited for, none for Reddit's static 403 page.
+        waited for, none for Reddit's static 403 page and DuckDuckGo's
+        picture puzzle.
     """
     if vendor == ANUBIS_CHECK:
         return _ANUBIS_WAIT_SECS
@@ -1539,7 +1601,7 @@ def challenge_wait_secs(vendor: str) -> float:
         return _PUZZLE_WAIT_SECS
     if vendor == CLOUDFLARE_BLOCK:
         return _BLOCK_WAIT_SECS
-    if vendor == REDDIT_BLOCK:
+    if vendor in (REDDIT_BLOCK, DUCKDUCKGO_PUZZLE):
         return 0.0
     return _CHALLENGE_WAIT_SECS
 
@@ -1978,38 +2040,73 @@ def front_page_url(blocked: str, wanted: str) -> str | None:
 
 
 _GOOGLE_SEARCH_HOST_RE = re.compile(r"^(www\.)?google\.[a-z.]+$", re.I)
+# DuckDuckGo's front ends: the scripted one at ``/`` and the two plain
+# ones, ``html.duckduckgo.com/html/`` and ``lite.duckduckgo.com/lite/``.
+_DUCKDUCKGO_SEARCH_HOST_RE = re.compile(r"^(?:www\.|html\.|lite\.)?duckduckgo\.com$", re.I)
+_DUCKDUCKGO_SEARCH_PATHS = frozenset({"", "/", "/html", "/html/", "/lite", "/lite/"})
+# Why a search engine's block page is answered on Bing, by vendor label:
+# the opening of the ``Note:`` that says so.
+_SEARCH_BLOCK_REASONS: dict[str, str] = {
+    GOOGLE_UNUSUAL_TRAFFIC: (
+        "Google answered with its 'unusual traffic' page. It rates this network's IP "
+        "address as automated traffic, which no browser setting changes"
+    ),
+    DUCKDUCKGO_PUZZLE: (
+        "DuckDuckGo answered with its picture puzzle ('bots use DuckDuckGo too'), which "
+        "only a person solves"
+    ),
+}
+
+
+def search_block_reason(vendor: str) -> str | None:
+    """Why *vendor*'s page is answered by the same search on Bing.
+
+    Args:
+        vendor: A label returned by :func:`challenge_vendor`.
+
+    Returns:
+        The sentence(s) the ``Note:`` opens with, without the final
+        full stop, or ``None`` for a page that is not a search engine's
+        block of the search.
+    """
+    return _SEARCH_BLOCK_REASONS.get(vendor)
 
 
 def search_fallback_url(url: str) -> str | None:
-    """Return a Bing URL for the same query when *url* is a Google search.
+    """Return a Bing URL for the same query when *url* is a Google or DuckDuckGo search.
 
     Google answers search traffic from cloud / VPN address space with its
     ``/sorry/`` "unusual traffic" page regardless of how human the
     browser looks (https://support.google.com/websearch/answer/86640),
     and from a cloud VM it usually shows no solvable CAPTCHA at all.
     Bing served 72 of 73 searches in the task history from this network,
-    so a blocked Google query is retried there.
+    so a blocked Google query is retried there.  So is a DuckDuckGo
+    query answered with its picture puzzle (over 130 times in the task
+    history up to 29 Dec 2026), whose address keeps the terms in ``q``
+    unless the search was POSTed.
 
     Args:
         url: The URL that was navigated to.
 
     Returns:
         ``https://www.bing.com/search?q=...`` or ``None`` when *url* is
-        not a Google search with a query.
+        not a Google or DuckDuckGo search with a query.
     """
     parsed = urlparse(url)
-    if not _GOOGLE_SEARCH_HOST_RE.match(parsed.netloc):
-        return None
     query = parse_qs(parsed.query)
-    if parsed.path.startswith("/sorry/"):
-        # /sorry/index?continue=<original search url>&q=<opaque token>:
-        # the search terms live in the ``continue`` URL, not in ``q``.
-        parsed = urlparse((query.get("continue") or [""])[0])
-        query = parse_qs(parsed.query)
-    if parsed.path != "/search":
+    if _DUCKDUCKGO_SEARCH_HOST_RE.match(parsed.netloc):
+        searched = parsed.path in _DUCKDUCKGO_SEARCH_PATHS
+    elif _GOOGLE_SEARCH_HOST_RE.match(parsed.netloc):
+        if parsed.path.startswith("/sorry/"):
+            # /sorry/index?continue=<original search url>&q=<opaque token>:
+            # the search terms live in the ``continue`` URL, not in ``q``.
+            parsed = urlparse((query.get("continue") or [""])[0])
+            query = parse_qs(parsed.query)
+        searched = parsed.path == "/search"
+    else:
         return None
     terms = query.get("q") or []
-    if not terms:
+    if not searched or not terms:
         return None
     return "https://www.bing.com/search?q=" + quote_plus(terms[0])
 

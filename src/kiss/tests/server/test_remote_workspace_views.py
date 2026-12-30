@@ -33,7 +33,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from kiss.server.web_server import _OPEN_BINARY_MAX_BYTES
+from kiss.server.web_server import _UPLOAD_MAX_BYTES
 from kiss.tests.server.test_explorer_scm_commands import _git
 from kiss.tests.server.test_remote_machine_settings import REPLY_SECONDS, RemoteMachineCase
 
@@ -106,10 +106,10 @@ class TestRemoteWorkspaceViews(RemoteMachineCase):
             [e["name"] for e in reverse["entries"]], ["made-here.txt", "also-here.txt"],
         )
         # A file dropped on a folder of the machine's Explorer travels to
-        # the machine whole, one of the largest size too (about 32 MiB of
+        # the machine whole, one of the largest size too (about 43 MiB of
         # base64 in one frame of the link), and is written there; one
         # byte more is the machine's to refuse.
-        data = os.urandom(_OPEN_BINARY_MAX_BYTES)
+        data = os.urandom(_UPLOAD_MAX_BYTES)
         dropped = self.box_work / "box-dir" / "dropped.bin"
         for sent, error in ((data, ""), (data + b"!", "File too large to upload: dropped.bin")):
             uploaded = await self._ask(self._on_box({

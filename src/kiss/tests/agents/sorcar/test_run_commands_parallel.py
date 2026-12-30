@@ -425,3 +425,186 @@ class TestRegistration:
         assert "Bash" in names
         assert "run_commands_parallel" in names
         assert names.index("Bash") < names.index("run_commands_parallel")
+
+
+class TestParallelHookScope:
+    """Inner shell commands of ``run_commands_parallel`` pass the agent's Bash hook."""
+
+    @staticmethod
+    def _agent_with_parallel_tool(tmp_path: Path):
+        from kiss.core.kiss_agent import KISSAgent
+
+        agent = KISSAgent("parallel-hook-boundary-test")
+        agent.model = None  # type: ignore[assignment]  # no LLM is called
+        ut = UsefulTools(work_dir=str(tmp_path))
+        agent._add_functions([ut.run_commands_parallel, ut.Bash])
+        return agent
+
+    def test_inner_commands_consult_bash_hook(self, tmp_path: Path) -> None:
+        from kiss.core.tool_verdict import ALLOW, parallel_bash_veto, refuse
+
+        agent = self._agent_with_parallel_tool(tmp_path)
+        seen: list[tuple[str, dict]] = []
+
+        def hook(name: str, args: dict):
+            seen.append((name, args))
+            if name == "Bash" and "blocked_cmd" in str(args.get("command", "")):
+                return refuse("scope policy refused Bash")
+            return ALLOW
+
+        agent.tool_call_hook = hook
+        blocked = tmp_path / "blocked_cmd"
+        allowed = tmp_path / "allowed_cmd"
+        out = agent._guarded_execute_tool({
+            "name": "run_commands_parallel",
+            "arguments": {
+                "commands": json.dumps(
+                    [f"touch {blocked.as_posix()}", f"touch {allowed.as_posix()}"]
+                ),
+                "description": "touch two files",
+            },
+        })
+        assert parallel_bash_veto.get() is None
+        assert any(n == "Bash" and "blocked_cmd" in str(a.get("command")) for n, a in seen)
+        assert not blocked.exists(), out
+        assert allowed.exists(), out
+
+    def test_inner_hooks_run_sequentially_on_caller_thread_and_keep_notes(
+        self, tmp_path: Path,
+    ) -> None:
+        import threading
+        import time
+
+        from kiss.core.tool_verdict import ALLOW, allow_with_note
+
+        agent = self._agent_with_parallel_tool(tmp_path)
+        caller_thread = threading.get_ident()
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        thread_ids: set[int] = set()
+
+        def hook(name: str, args: dict):
+            nonlocal active, max_active
+            if name != "Bash":
+                return ALLOW
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+                thread_ids.add(threading.get_ident())
+            time.sleep(0.02)
+            with lock:
+                active -= 1
+            if "with-note" in str(args.get("command", "")):
+                return allow_with_note("\n[NOTE: reviewed inner command]")
+            return ALLOW
+
+        agent.tool_call_hook = hook
+        out = agent._guarded_execute_tool({
+            "name": "run_commands_parallel",
+            "arguments": {
+                "commands": json.dumps(
+                    [f"echo with-note-{i}" for i in range(6)]
+                ),
+                "description": "run six noted commands",
+            },
+        })[1]
+        assert max_active == 1, f"inner Bash hooks overlapped: max_active={max_active}"
+        assert thread_ids == {caller_thread}, (thread_ids, caller_thread)
+        assert out.count("[NOTE: reviewed inner command]") == 6, out
+
+    def test_inner_end_run_stops_remaining_commands_and_ends_outer_run(
+        self, tmp_path: Path,
+    ) -> None:
+        from kiss.core.tool_verdict import ALLOW, end_run
+
+        agent = self._agent_with_parallel_tool(tmp_path)
+
+        def hook(name: str, args: dict):
+            if name == "Bash" and "cmd_two" in str(args.get("command", "")):
+                return end_run("FINAL_INNER_END_RUN_RESULT", success=False)
+            return ALLOW
+
+        agent.tool_call_hook = hook
+        m1, m2, m3 = (tmp_path / name for name in ("m1", "cmd_two_marker", "m3"))
+        _, response, blocked = agent._guarded_execute_tool({
+            "name": "run_commands_parallel",
+            "arguments": {
+                "commands": json.dumps([
+                    f"touch {m1.as_posix()}",
+                    f"touch {m2.as_posix()} && echo cmd_two",
+                    f"touch {m3.as_posix()}",
+                ]),
+                "description": "touch three markers",
+            },
+        })
+        assert blocked is not None and blocked.ends_run, (response, blocked)
+        assert "FINAL_INNER_END_RUN_RESULT" in response
+        assert m2.exists() is False and m3.exists() is False
+
+    # Not driven here: _store_parallel_end_run's ``not turn.closed.is_set()`` False branch
+    # needs another thread to close the turn between the inner veto and lock acquisition
+    # (or a closed turn to run its tool, which _guarded_execute_tool refuses up front).
+
+    def test_end_run_veto_without_end_callback_still_stops_remaining(self, tmp_path: Path) -> None:
+        from kiss.agents.sorcar.useful_tools import UsefulTools
+        from kiss.core.tool_verdict import (
+            ALLOW,
+            end_run,
+            parallel_bash_end_run,
+            parallel_bash_veto,
+        )
+
+        ut = UsefulTools(work_dir=str(tmp_path))
+        m1, m2, m3 = (tmp_path / name for name in ("m1", "second_cmd", "m3"))
+
+        def veto(command: str):
+            if "second_cmd" in command:
+                return end_run("stop without callback", success=False)
+            return ALLOW
+
+        assert parallel_bash_end_run.get() is None
+        token = parallel_bash_veto.set(veto)
+        try:
+            response = ut.run_commands_parallel(
+                commands=json.dumps([
+                    f"touch {m1.as_posix()}",
+                    f"touch {m2.as_posix()} && echo second_cmd",
+                    f"touch {m3.as_posix()}",
+                ]),
+                description="three markers",
+            )
+        finally:
+            parallel_bash_veto.reset(token)
+        assert m1.exists() is True
+        assert m2.exists() is False and m3.exists() is False, response
+
+    def test_end_run_veto_with_native_turn_locks_and_records(self, tmp_path: Path) -> None:
+        from kiss.core.kiss_agent import NativeTurn
+        from kiss.core.tool_verdict import ALLOW, end_run
+
+        agent = self._agent_with_parallel_tool(tmp_path)
+        turn = NativeTurn(agent.printer)
+        m2, m3 = tmp_path / "m2", tmp_path / "m3"
+
+        def hook(name: str, args: dict):
+            if name == "Bash" and "stop_inner" in str(args.get("command", "")):
+                return end_run("native turn inner stop", success=False)
+            return ALLOW
+
+        agent.tool_call_hook = hook
+        _, response, blocked = agent._guarded_execute_tool(
+            {
+                "name": "run_commands_parallel",
+                "arguments": {
+                    "commands": json.dumps(["echo stop_inner", f"touch {m2}", f"touch {m3}"]),
+                    "description": "stop inside native turn",
+                },
+            },
+            turn=turn,
+        )
+        assert m2.exists() is False and m3.exists() is False, response
+        ended = (blocked is not None and blocked.ends_run) or (
+            agent._redirect_ended is not None and agent._redirect_ended.ends_run
+        )
+        assert ended, (response, blocked, agent._redirect_ended)

@@ -9,8 +9,10 @@ and append :meth:`MemoryTools.protocol` to the system prompt. Every search
 first runs an incremental index sync, so pages written by any process (the
 agent, a human in an editor, a sync script) are searchable without a
 separate reindex, and indexes again the pages it finds changed since (a
-large memory is gone through only now and then).  A write indexes the page
-it wrote at once and names the pages that nearly duplicate it, and stamps
+large memory is gone through only now and then).  A search waits for that
+sync :data:`SYNC_SECONDS` at most: one that takes longer goes on in the
+background, and the search finds what is indexed by then.  A write indexes
+the page it wrote at once and names the pages that nearly duplicate it, and stamps
 the page with its provenance (the writing task, the kind of writer, when an
 agent last verified it); a delete removes the page's row at once.
 
@@ -27,6 +29,7 @@ import importlib
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -35,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from kiss.core import config as config_module
-from kiss.core import guest, tool_interrupt
+from kiss.core import guest, tool_interrupt, user_context
 from kiss.core.memoryfield.index import Embedder, SearchHit, VectorIndex, embedding_text
 from kiss.core.memoryfield.pages import (
     AGENT,
@@ -117,6 +120,18 @@ STATEMENT_CHARS = 240
 # upgrade): the rest waits for later searches or a memory_refresh, and the
 # search ranks by page embeddings meanwhile.
 BACKFILL_SECONDS = 5.0
+
+# Longest a search waits, per memory, for the sync before it.  A memory that
+# got many pages at once (a copy from another machine, a first search with
+# another embedding model) is embedded for minutes: 8 of them for 9,231 pages
+# on 2026-12-29, before the first model call of a task.  Such a sync goes on
+# in the background and the search finds what is indexed by then.
+SYNC_SECONDS = 10.0
+# What a search prints while a sync of one of its memories goes on.
+INDEXING_NOTE = (
+    "[The search index of these memories is still being built: {memories}. Pages it "
+    "does not hold yet are missing here; search again in a few minutes.]"
+)
 
 # Times a search indexes the pages it found by a row that is no longer the
 # page (rewritten or deleted since, between two passes over a large memory)
@@ -212,16 +227,127 @@ def _import_numpy() -> None:
     tool_interrupt.call_without_injection(importlib.import_module, "numpy")
 
 
-def _sync_for_search(index: VectorIndex, cancel: threading.Event) -> None:
-    """Bring *index* in line with its pages before a search, as far as that is cheap.
+_SYNCS: dict[Path, "_Sync"] = {}
+"""The sync that the searches of this process wait for, of each index file, by the file's path."""
+_SYNCS_LOCK = threading.Lock()
+"""Held to change ``_SYNCS``, and for the ``waiters`` and the ``error`` of a :class:`_Sync`."""
 
-    The pass over the whole directory, which finds the pages changed by
-    something other than the memory tools, is made when
-    :meth:`VectorIndex.full_pass_due` says so: before every search of a
-    small memory, now and then in one of a million pages.
+
+class _Sync(threading.Thread):
+    """The sync of one index before a search, on a thread of its own.
+
+    A search waits for it :data:`SYNC_SECONDS` at most
+    (:func:`_sync_for_search`).  After that the sync goes on in the
+    background, on this daemon thread, which process exit does not wait
+    for: a build that is cut keeps the batches it wrote.  The searches of
+    several tasks wait for the same sync of an index file, so they embed a
+    page once; beside it only cancelled syncs run, each to the end of its
+    current batch.
+
+    Args:
+        index: The index to sync.
+        cancel: The ``cancel`` of the search that starts the sync.  It is
+            set when that search is stopped, or one of its workers fails,
+            while it waits for them: the sync is cancelled then and
+            starts no further embedding batch.
     """
-    names = None if index.full_pass_due() else ()
-    index.sync(cancel=cancel, names=names, backfill_seconds=BACKFILL_SECONDS)
+
+    def __init__(self, index: VectorIndex, cancel: threading.Event) -> None:
+        super().__init__(name="memory-sync", daemon=True)
+        self.index = index
+        self.cancel = cancel
+        self.started = time.monotonic()
+        self.waiters: list[threading.Event] = []  # the ``cancel`` of each search that waits now
+        self.error: Exception | None = None
+        self.in_background = False  # a search went on without it (:func:`_sync_for_search`)
+
+    def run(self) -> None:
+        """Sync the index as far as that is cheap, keep what that raised and leave ``_SYNCS``.
+
+        The pass over the whole directory, which finds the pages changed by
+        something other than the memory tools, is made when
+        :meth:`VectorIndex.full_pass_due` says so: before every search of a
+        small memory, now and then in one of a million pages.  A failure
+        is raised to the searches that wait for the sync
+        (:func:`_sync_for_search`).  When none of them has a reader left
+        (no search waits, or each one that does was stopped by then) it
+        is logged instead, for a guest without the text of the error
+        (:func:`kiss.core.user_context.log_failure`).  The next search
+        starts a sync again.
+        """
+        index = self.index
+        try:
+            names = None if index.full_pass_due() else ()
+            index.sync(cancel=self.cancel, names=names, backfill_seconds=BACKFILL_SECONDS)
+        except Exception as error:
+            with _SYNCS_LOCK:
+                self.error = error
+                heard = not all(cancel.is_set() for cancel in self.waiters)
+            if not heard:
+                user_context.log_failure(
+                    logger, "The index of the memory %s was not brought up to date",
+                    index.memory.root,
+                )
+        finally:
+            with _SYNCS_LOCK:
+                if _SYNCS.get(index.path) is self:
+                    del _SYNCS[index.path]
+
+
+def _syncing(index: VectorIndex) -> bool:
+    """Whether a sync of the file of *index* goes on in the background in this process.
+
+    That is a sync a search went on without (:func:`_sync_for_search`), whose
+    pages that search may lack.  A sync that every search which found it still
+    waits for is none: the search of another task, which started it a moment
+    ago, hides no page from a search that waited for the sync before it (three
+    sub-agents started together were each told that the index of an empty
+    memory was still being built).
+    """
+    sync = _SYNCS.get(index.path)
+    return sync is not None and sync.in_background and sync.is_alive()
+
+
+def _sync_for_search(index: VectorIndex, cancel: threading.Event) -> None:
+    """Bring *index* in line with its pages before a search, in :data:`SYNC_SECONDS` at most.
+
+    The search waits for the sync under way of the index file
+    (:class:`_Sync`), which is started here when there is none, until that
+    sync is ``SYNC_SECONDS`` old, and then goes on without it: a sync that
+    old is in the background, and a search that finds it there does not
+    wait at all.  The search that leaves a sync marks it so
+    (``in_background``, what :func:`_syncing` tells).  A cancelled sync
+    (:class:`_Sync`) brought the index in line for nobody: a search that
+    finds it, or that waited for it, starts its own.
+
+    Args:
+        index: The index to sync.
+        cancel: The ``cancel`` of the calling search (see :class:`_Sync`);
+            once it is set no sync is started.
+
+    Raises:
+        Exception: What the sync raised, when it failed before the search left it.
+    """
+    deadline = time.monotonic() + SYNC_SECONDS
+    while not cancel.is_set():
+        with _SYNCS_LOCK:
+            sync = _SYNCS.get(index.path)
+            if sync is None or sync.cancel.is_set():
+                sync = _Sync(index, cancel)
+                sync.start()
+                _SYNCS[index.path] = sync
+            sync.waiters.append(cancel)
+        sync.join(max(0.0, min(deadline, sync.started + SYNC_SECONDS) - time.monotonic()))
+        with _SYNCS_LOCK:
+            sync.waiters.remove(cancel)
+            error = sync.error
+        if error is not None:
+            raise error
+        if sync.is_alive():
+            sync.in_background = True
+            return
+        if not sync.cancel.is_set():
+            return
 
 
 def _index_and_compare(index: VectorIndex, name: str, compare: bool) -> list[tuple[str, float]]:
@@ -471,27 +597,32 @@ class MemoryTools:
 
         The query's embedding request runs on a worker thread while the
         sync scans the directory (and embeds any changed pages), so the
-        call costs about one embedding round trip instead of two.
+        call costs about one embedding round trip instead of two.  The
+        sync is waited for :data:`SYNC_SECONDS` at most
+        (:func:`_sync_for_search`); the search is then made in the index
+        as far as it is built.
         With *synced* (and a *k* above zero) neither is made here: the
         caller's search before this one synced the index and left it
         the query's vector (:meth:`recall`, :meth:`_merged`), which the
         index asks for again only once it no longer keeps it.  With
         *by_page* the pages are ranked by page embedding alone.
-        Once *cancel* is set the sync starts no further embedding batch
-        and the search is skipped: nobody reads an abandoned worker's
-        hits (see :meth:`search`), and the search would otherwise load
-        the index's codes on this thread, in the background, long after
-        the task thread has moved on.
+        Once *cancel* is set the sync that was started for this search
+        starts no further embedding batch and the search is skipped:
+        nobody reads an abandoned worker's hits (see :meth:`search`), and
+        the search would otherwise load the index's codes on this thread,
+        in the background, long after the task thread has moved on.
 
         The sync of a large memory looks at no page file between two
         passes over its directory, so the hits are compared with their
         pages (:meth:`VectorIndex.stale`): those rewritten or deleted
         since they were indexed, by an editor or a script, are indexed
         again and the search is repeated, up to :data:`STALE_ROUNDS`
-        times and not once *cancel* is set.  A hit that is still not its
-        page then is left out, and so are those of a sync that failed,
-        with a warning in the log: a changed page that cannot be embedded
-        must not fail a search that has its other hits.
+        times and not once *cancel* is set.  That repair embeds the hits
+        alone and is waited for, as the query's embedding is:
+        :data:`SYNC_SECONDS` bounds the sync of the memory.  A hit that
+        is still not its page then is left out, and so are those of a
+        sync that failed, with a warning in the log: a changed page that
+        cannot be embedded must not fail a search that has its other hits.
         """
         if k <= 0:
             _sync_for_search(index, cancel)
@@ -533,22 +664,35 @@ class MemoryTools:
         Each memory's sync-and-search runs on its own worker thread; the
         task thread waits in short slices
         (:func:`~kiss.core.tool_interrupt.result_interruptible`) and does not
-        join the pool, so a Stop injected into it propagates at once.  An
-        abandoned worker finishes only its current embedding batch in the
-        background (safe: the index writes each batch in its own
-        transaction) and then stops, so process exit, which joins pool
-        threads, waits for at most that batch.  It holds no store of a
-        guest, which may be sealed by then: the pages are listed and
-        read, the index and the memory's lock opened, and the guest's
-        key of the embedding model looked up, only in a store that is
-        open, held open for that long
+        join the pool, so a Stop injected into it propagates at once.  The
+        worker waits for the memory's sync, which runs on a thread of its
+        own (:class:`_Sync`), :data:`SYNC_SECONDS` at most: a sync that
+        takes longer (a memory that got thousands of pages at once) goes
+        on in the background, the search is made in what is indexed by
+        then, and the tools say that pages are missing
+        (:data:`INDEXING_NOTE`).  A Stop that lands while the search waits
+        for its workers, like the failure of one of them, cancels the
+        syncs that were started for it: such a sync finishes only its
+        current embedding batch (safe: the index writes each batch in its
+        own transaction) and then stops.  A worker ends once its wait for
+        the sync is over (with that batch, or when a sync that another
+        search started is :data:`SYNC_SECONDS` old) and the query's own
+        embedding request has answered; process exit, which joins pool
+        threads, waits for that.  A sync that has outlived the wait
+        belongs to no search: a Stop that lands later, during the
+        reranking or in the rest of the task, does not end it, and the
+        next search finds its pages indexed.  A sync holds
+        no store of a guest, which may be sealed by then: the pages are
+        listed and read, the index and the memory's lock opened, and the
+        guest's key of the embedding model looked up, only in a store
+        that is open, held open for that long
         (:func:`kiss.core.guest.store_open`), so in a sealed one the
-        worker's next step there raises: it reads nothing and makes no
+        sync's next step there raises: it reads nothing and makes no
         file.  The batch it was about to embed still goes to the
         model's provider, with text read before, where the model's
         client was made before (none is made in a sealed store); its
         vectors are written only if the store is open again when the
-        worker goes to write them, for a page that has not changed.
+        sync goes to write them, for a page that has not changed.
 
         Hit names come back qualified with the memory they were found in.
         A memory whose statement vectors are still being written ranks by
@@ -613,8 +757,13 @@ class MemoryTools:
                 for index in selected.values()
             ]
             return [tool_interrupt.result_interruptible(future) for future in futures]
-        finally:
+        except BaseException:
+            # A Stop, or the failure of a worker: the other workers search no more, and
+            # the syncs started for them begin no further batch.  A search that leaves
+            # with its hits sets nothing: a sync that outlived its wait goes on.
             cancel.set()
+            raise
+        finally:
             pool.shutdown(wait=False)
 
     def _merged(
@@ -693,9 +842,20 @@ class MemoryTools:
     def _no_hits(self, memory: str) -> str:
         return (
             "No memory pages yet."
-            if all(index.count() == 0 for index in self._selected(memory).values())
+            if all(
+                index.count() == 0 and not _syncing(index)
+                for index in self._selected(memory).values()
+            )
             else "No matches."
         )
+
+    def _indexing(self, memory: str = "") -> str:
+        """What a search adds to its output while a sync of a selected memory goes on, else ``""``.
+
+        :data:`INDEXING_NOTE` with the names of those memories, after a blank line.
+        """
+        names = [name for name, index in self._selected(memory).items() if _syncing(index)]
+        return "\n\n" + INDEXING_NOTE.format(memories=", ".join(names)) if names else ""
 
     def recall(self, task: str, k: int = RECALL_PAGES) -> str:
         """Return the block of pages relevant to *task* that is appended to the task message.
@@ -722,7 +882,10 @@ class MemoryTools:
         Returns:
             The Markdown block headed :data:`RECALL_HEADING`, or ``""``
             when nothing matches or the search fails (an embedding
-            outage must not block the task).
+            outage must not block the task).  While a sync of a memory
+            goes on (:meth:`search`) the block ends with
+            :data:`INDEXING_NOTE`, and is the heading and that note when
+            nothing matches yet.
         """
         if k <= 0:
             return ""
@@ -747,13 +910,14 @@ class MemoryTools:
             ][:RECALL_GENERATED_PAGES]
         except Exception:
             generated = []
+        indexing = self._indexing()
         if not hits and not generated:
-            return ""
+            return RECALL_HEADING + indexing if indexing else ""
         lines = [RECALL_HEADING, *map(_recall_line, hits)]
         if generated:
             lines += [RECALL_GENERATED_HEADING, *map(_recall_line, generated)]
         lines.append("Read a page with memory_read(name) or several with memory_pull(query).")
-        return "\n".join(lines)
+        return "\n".join(lines) + indexing
 
     def memory_search(self, query: str, k: int = 5, memory: str = "") -> str:
         """Semantic search over memory pages; returns the best-matching page names with scores.
@@ -768,9 +932,8 @@ class MemoryTools:
             hits = self.search(query, k, memory)
         except ValueError as e:
             return f"Error: {e}"
-        if not hits:
-            return self._no_hits(memory)
-        return self._format_hits(hits)
+        found = self._format_hits(hits) if hits else self._no_hits(memory)
+        return found + self._indexing(memory)
 
     def memory_pull(self, query: str, k: int = 3, memory: str = "") -> str:
         """Semantic search that returns the full contents of the matching pages in one call.
@@ -785,8 +948,9 @@ class MemoryTools:
             hits = self.search(query, k, memory)
         except ValueError as e:
             return f"Error: {e}"
+        indexing = self._indexing(memory)
         if not hits:
-            return self._no_hits(memory)
+            return self._no_hits(memory) + indexing
         chunks: list[str] = []
         used = 0
         vanished = 0
@@ -811,8 +975,8 @@ class MemoryTools:
             chunks.append(chunk)
             used += len(chunk)
         if not chunks:
-            return "No matches."
-        return "\n\n".join(chunks)
+            return "No matches." + indexing
+        return "\n\n".join(chunks) + indexing
 
     def memory_read(self, name: str) -> str:
         """Return the full text of one memory page.
