@@ -6,6 +6,11 @@
   <img alt="KISS Sorcar" src="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/KISS-Sorcar-Logo.png">
 </picture>
 
+<div align="center">
+  <img src="assets/KISS-Sorcar-tour.gif" alt="Animated tour of KISS Sorcar: asking a task, three sub-agents working in parallel, a progress report and a budget raised mid-run, the built-in browser full window, fixing a bug and opening a pull request, the editor and terminal, scheduled jobs, a Slack channel that takes tasks, one prompt sent to a cloud machine that builds a back-office app over nearly five days with 69 sub-agents, light and dark themes" width="100%">
+</div>
+
+
 <p>
   <a href="https://github.com/ksenxx/kiss_ai/raw/main/installers/KISS-Sorcar.pkg"><img alt="Download KISS Sorcar for Mac" src="https://raw.githubusercontent.com/ksenxx/kiss_ai/main/assets/download-for-mac.png" width="300"></a>
   <br>
@@ -32,7 +37,7 @@
   <sub>64-bit Linux &middot; x86-64 and ARM64 &middot; <a href="#linux-installer">how to install it</a></sub>
 </p>
 
-[![Version](https://img.shields.io/badge/version-2026.12.13-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
+[![Version](https://img.shields.io/badge/version-2026.12.14-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.15-blue?style=flat-square)](https://www.python.org/)
 [![Website](https://img.shields.io/badge/website-kisssorcar.github.io-1976d2?style=flat-square)](https://kisssorcar.github.io/)
@@ -83,10 +88,6 @@ ______________________________________________________________________
 - [Citation](#citation)
 
 </details>
-
-<div align="center">
-  <img src="assets/KISS-Sorcar-tour.gif" alt="Animated tour of KISS Sorcar: asking a task, three sub-agents working in parallel, a progress report and a budget raised mid-run, the built-in browser full window, fixing a bug and opening a pull request, the editor and terminal, scheduled jobs, a Slack channel that takes tasks, one prompt sent to a cloud machine that builds a back-office app over nearly five days with 69 sub-agents, light and dark themes" width="100%">
-</div>
 
 ## Terminal-Bench 2.0: KISS Sorcar vs Pi, Codex CLI, and Claude Code
 
